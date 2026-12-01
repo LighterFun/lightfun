@@ -1,0 +1,671 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/SpaceGrotesk-Latin.woff2") format("woff2");
+  font-weight: 300 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/SpaceGrotesk-LatinExt.woff2") format("woff2");
+  font-weight: 300 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Chainzy";
+  src: url("/fonts/Chainzy-Variable.woff2") format("woff2");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Chainzy";
+  src: url("/fonts/Chainzy-Black.woff2") format("woff2");
+  font-weight: 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Chainzy";
+  src: url("/fonts/Chainzy-RegularItalic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@theme {
+  --font-sans: "Space Grotesk", "Chainzy", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-mono: "Space Grotesk", "Chainzy", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-serif: "Space Grotesk", "Chainzy", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+
+  --color-bg: #06060c;
+  --color-surface: #0a0b11;
+  --color-panel: #0e1018;
+  --color-elevated: #141722;
+  --color-line: rgba(255, 255, 255, 0.075);
+  --color-line-strong: rgba(255, 255, 255, 0.16);
+  --color-ink: #f4f5f8;
+  --color-dim: #b4b8c8;
+  --color-muted: #7e8192;
+  --color-faint: #585c6e;
+  --color-cyan: #45f3ff;
+  --color-periwinkle: #45f3ff;
+  --color-lavender: #8df7ff;
+  --color-buy: #3cffb2;
+  --color-buy-ink: #032615;
+  --color-sell: #ff335c;
+  --color-warn: #f5c95c;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    font-synthesis-weight: none;
+    font-variant-ligatures: none;
+    font-variant-numeric: proportional-nums lining-nums;
+    font-feature-settings: "calt" 0, "clig" 0, "dlig" 0, "hlig" 0, "liga" 0, "tnum" 0, "lnum" 1;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  button,
+  input,
+  select,
+  textarea,
+  code,
+  pre {
+    font-variant-ligatures: none;
+    font-feature-settings: inherit;
+  }
+
+  * {
+    border-color: var(--color-line);
+  }
+
+  /* Kill native browser white up/down spinner arrows on all number inputs */
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+}
+
+.tabular-nums {
+  font-variant-ligatures: none;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-feature-settings: "calt" 0, "clig" 0, "dlig" 0, "hlig" 0, "liga" 0, "tnum" 1, "lnum" 1;
+  font-synthesis-weight: none;
+}
+
+/* Lighter signature L-shaped 50% white corner crosshairs */
+.lighter-corners {
+  position: relative;
+}
+
+.lighter-corners::before,
+.lighter-corners::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.lighter-corners::before {
+  background:
+    linear-gradient(to right, rgba(255, 255, 255, 0.48) 7px, transparent 7px) 0 0 / 100% 1px no-repeat,
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.48) 7px, transparent 7px) 0 0 / 1px 100% no-repeat,
+    linear-gradient(to left, rgba(255, 255, 255, 0.48) 7px, transparent 7px) 100% 0 / 100% 1px no-repeat,
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.48) 7px, transparent 7px) 100% 0 / 1px 100% no-repeat;
+}
+
+.lighter-corners::after {
+  background:
+    linear-gradient(to right, rgba(255, 255, 255, 0.48) 7px, transparent 7px) 0 100% / 100% 1px no-repeat,
+    linear-gradient(to top, rgba(255, 255, 255, 0.48) 7px, transparent 7px) 0 100% / 1px 100% no-repeat,
+    linear-gradient(to left, rgba(255, 255, 255, 0.48) 7px, transparent 7px) 100% 100% / 100% 1px no-repeat,
+    linear-gradient(to top, rgba(255, 255, 255, 0.48) 7px, transparent 7px) 100% 100% / 1px 100% no-repeat;
+}
+
+/* Clean terminal row hover without colored edge bar */
+.market-row {
+  transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.market-row:hover {
+  background-color: rgba(255, 255, 255, 0.032);
+}
+
+/* Real-time trade & tape flash animations */
+@keyframes flashCyan {
+  0% {
+    background-color: rgba(69, 243, 255, 0.17);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes flashBuy {
+  0% {
+    background-color: rgba(60, 255, 178, 0.16);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes flashSell {
+  0% {
+    background-color: rgba(255, 51, 92, 0.16);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes tapeSlideIn {
+  0% {
+    opacity: 0;
+    transform: translateX(-24px);
+    background-color: rgba(69, 243, 255, 0.16);
+  }
+  45% {
+    opacity: 1;
+    transform: translateX(0);
+    background-color: rgba(69, 243, 255, 0.08);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+    background-color: transparent;
+  }
+}
+
+.animate-flash-cyan {
+  animation: flashCyan 800ms ease-out;
+}
+
+.animate-flash-buy {
+  animation: flashBuy 800ms ease-out;
+}
+
+.animate-flash-sell {
+  animation: flashSell 800ms ease-out;
+}
+
+@keyframes tradeRowBuy {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px);
+    background-color: rgba(60, 255, 178, 0.2);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: rgba(60, 255, 178, 0.12);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: transparent;
+  }
+}
+
+@keyframes tradeRowSell {
+  0% {
+    opacity: 0;
+    transform: translateY(-6px);
+    background-color: rgba(255, 51, 92, 0.2);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: rgba(255, 51, 92, 0.12);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    background-color: transparent;
+  }
+}
+
+.animate-trade-buy {
+  animation: tradeRowBuy 560ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-trade-sell {
+  animation: tradeRowSell 560ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.animate-tape-in {
+  animation: tapeSlideIn 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Near-graduation (>=90%) Lighter LED hardware pulse — GPU-light CSS only */
+@keyframes ledSurge {
+  0%,
+  100% {
+    opacity: 0.62;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes ledBeacon {
+  0%,
+  100% {
+    opacity: 0.14;
+  }
+  50% {
+    opacity: 0.65;
+  }
+}
+
+@keyframes gradBorderPulse {
+  0%,
+  100% {
+    border-color: rgba(60, 255, 178, 0.22);
+    box-shadow: inset 0 0 0 1px rgba(60, 255, 178, 0.05);
+  }
+  50% {
+    border-color: rgba(60, 255, 178, 0.52);
+    box-shadow: inset 0 0 0 1px rgba(60, 255, 178, 0.14);
+  }
+}
+
+.animate-led-surge {
+  animation: ledSurge 1.15s ease-in-out infinite;
+}
+
+.animate-led-beacon {
+  animation: ledBeacon 0.9s ease-in-out infinite;
+}
+
+.animate-grad-card {
+  animation: gradBorderPulse 1.8s ease-in-out infinite;
+}
+
+/* Diagonal hatch texture inspired by lighter.xyz gutters */
+.lighter-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.025) 0px,
+    rgba(255, 255, 255, 0.025) 1px,
+    transparent 1px,
+    transparent 8px
+  );
+}
+
+/* Pin-header circuit rack separator */
+.lighter-pins {
+  height: 10px;
+  background-image: repeating-linear-gradient(
+    to right,
+    rgba(69, 243, 255, 0.25) 0px,
+    rgba(69, 243, 255, 0.25) 2px,
+    transparent 2px,
+    transparent 6px
+  );
+}
+
+/* Terminal bevel highlight matching app.lighter.xyz */
+.lighter-panel {
+  background-color: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.lighter-btn-secondary {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 0 0 0.5px #000, inset 0 0.5px 0 rgba(255, 255, 255, 0.1);
+  transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+    border-color 120ms cubic-bezier(0.2, 0, 0, 1),
+    transform 80ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.lighter-btn-secondary:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.lighter-btn-secondary:active {
+  transform: scale(0.96);
+}
+
+/* Custom ultra-thin dark scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #06060c;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 1px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(69, 243, 255, 0.38);
+}
+
+/* Token header silk diagonal OLED wave (pure CSS GPU, zero JS animation frames) */
+.oled-fade-mask {
+  -webkit-mask-image: linear-gradient(
+    to left,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 0.92) 32%,
+    rgba(0, 0, 0, 0.34) 66%,
+    rgba(0, 0, 0, 0) 100%
+  );
+  mask-image: linear-gradient(
+    to left,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 0.92) 32%,
+    rgba(0, 0, 0, 0.34) 66%,
+    rgba(0, 0, 0, 0) 100%
+  );
+}
+
+@keyframes oledDotWave {
+  0%,
+  100% {
+    opacity: 0.18;
+    transform: scale(0.76);
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.22);
+  }
+  80% {
+    opacity: 0.26;
+    transform: scale(0.84);
+  }
+}
+
+.oled-dot-wave {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: oledDotWave 3.2s ease-in-out infinite;
+}
+
+/* Tactile Lighter-styled Buy / Sell CTA button (machined bevel + subtle edge pixel dots + GPU hover sheen) */
+.trade-cta-btn {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  transition:
+    transform 120ms cubic-bezier(0.2, 0, 0, 1),
+    filter 160ms ease,
+    box-shadow 180ms ease;
+}
+
+.trade-cta-btn:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+.trade-cta-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+/* Subtle Lighter micro-dot matrix texture along outer button edges (clears center text completely) */
+.trade-cta-btn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image: radial-gradient(currentColor 1px, transparent 1px);
+  background-size: 6px 6px;
+  opacity: 0.16;
+  -webkit-mask-image: linear-gradient(
+    to right,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 0) 28%,
+    rgba(0, 0, 0, 0) 72%,
+    rgba(0, 0, 0, 1) 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    rgba(0, 0, 0, 1) 0%,
+    rgba(0, 0, 0, 0) 28%,
+    rgba(0, 0, 0, 0) 72%,
+    rgba(0, 0, 0, 1) 100%
+  );
+}
+
+/* Silky diagonal specular sheen gliding across on hover (0% idle CPU) */
+.trade-cta-btn::after {
+  content: "";
+  position: absolute;
+  inset: -40% auto -40% -30%;
+  width: 42%;
+  pointer-events: none;
+  z-index: 1;
+  background: linear-gradient(
+    110deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.34) 50%,
+    transparent 100%
+  );
+  transform: translate3d(-120%, 0, 0) skewX(-16deg);
+  transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.trade-cta-btn:hover:not(:disabled)::after {
+  transform: translate3d(380%, 0, 0) skewX(-16deg);
+}
+
+.trade-cta-buy {
+  background: linear-gradient(180deg, #56ffc2 0%, #3cffb2 55%, #23e698 100%);
+  color: #032615;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.52),
+    inset 0 -1px 0 rgba(0, 56, 18, 0.24),
+    0 8px 22px -8px rgba(60, 255, 178, 0.48);
+}
+
+.trade-cta-buy:hover:not(:disabled) {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.62),
+    inset 0 -1px 0 rgba(0, 56, 18, 0.24),
+    0 10px 26px -6px rgba(60, 255, 178, 0.6);
+}
+
+.trade-cta-sell {
+  background: linear-gradient(180deg, #ff3e5e 0%, #ff1a45 55%, #e00c36 100%);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    inset 0 -1px 0 rgba(82, 0, 18, 0.38),
+    0 8px 22px -8px rgba(255, 26, 69, 0.48);
+}
+
+.trade-cta-sell:hover:not(:disabled) {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.4),
+    inset 0 -1px 0 rgba(82, 0, 18, 0.38),
+    0 10px 26px -6px rgba(255, 26, 69, 0.62);
+}
+
+.trade-cta-connect {
+  background: linear-gradient(180deg, #ffffff 0%, #ededf2 100%);
+  color: #06060c;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.12),
+    0 6px 18px -8px rgba(255, 255, 255, 0.25);
+}
+
+/* Quick Buy card/table button: never dims or disappears on click — smooth GPU energy sweep + green confirm */
+@keyframes quickBuySweep {
+  0% {
+    transform: translate3d(-110%, 0, 0) skewX(-18deg);
+  }
+  100% {
+    transform: translate3d(260%, 0, 0) skewX(-18deg);
+  }
+}
+
+@keyframes quickBuyConfirmPop {
+  0% {
+    transform: scale(0.94);
+  }
+  55% {
+    transform: scale(1.04);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.quick-buy-btn {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: linear-gradient(180deg, rgba(69, 243, 255, 0.13) 0%, rgba(69, 243, 255, 0.06) 100%);
+  border: 1px solid rgba(69, 243, 255, 0.36);
+  color: #45f3ff;
+  box-shadow: inset 0 1px 0 rgba(69, 243, 255, 0.22);
+  transition:
+    background 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    box-shadow 180ms ease,
+    transform 100ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.quick-buy-btn:hover:not(:disabled) {
+  background: linear-gradient(180deg, #6ef7ff 0%, #45f3ff 100%);
+  border-color: #6ef7ff;
+  color: #05060b;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.55),
+    0 0 18px -4px rgba(69, 243, 255, 0.6);
+}
+
+.quick-buy-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.quick-buy-btn--busy {
+  background: linear-gradient(180deg, rgba(69, 243, 255, 0.26) 0%, rgba(69, 243, 255, 0.14) 100%);
+  border-color: #45f3ff;
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    0 0 16px -4px rgba(69, 243, 255, 0.55);
+  cursor: wait;
+}
+
+.quick-buy-btn--busy::after {
+  content: "";
+  position: absolute;
+  inset: -20% auto -20% 0;
+  width: 55%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(110, 247, 255, 0.55) 50%,
+    transparent 100%
+  );
+  animation: quickBuySweep 650ms linear infinite;
+  will-change: transform;
+}
+
+.quick-buy-btn--done {
+  background: linear-gradient(180deg, #56ffc2 0%, #3cffb2 60%, #24e598 100%);
+  border-color: #56ffc2;
+  color: #032615;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.52),
+    0 0 20px -4px rgba(60, 255, 178, 0.68);
+  animation: quickBuyConfirmPop 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.quick-buy-btn--done:hover:not(:disabled) {
+  background: linear-gradient(180deg, #6effca 0%, #3cffb2 100%);
+  border-color: #6effca;
+  color: #032615;
+}
+
+/* Stacked bottom-right trade toasts: smooth push-up expansion + staggered cascade exit */
+@keyframes toastDrain {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.toast-slot {
+  display: grid;
+  grid-template-rows: 0fr;
+  margin-top: 0px;
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin-top 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.toast-slot[data-expanded="true"] {
+  grid-template-rows: 1fr;
+  margin-top: 7px;
+}
+
+.toast-slot[data-expanded="true"][data-first="true"] {
+  margin-top: 0px;
+}
+
+.toast-card {
+  transition:
+    opacity 210ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 140ms ease;
+}
+
+.toast-card[data-state="entering"] {
+  opacity: 0;
+  transform: translate3d(0, 10px, 0) scale(0.96);
+}
+
+.toast-card[data-state="entered"] {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+.toast-card[data-state="exiting"] {
+  opacity: 0;
+  transform: translate3d(16px, 0, 0) scale(0.97);
+}
+
+.toast-progress {
+  animation-name: toastDrain;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+  will-change: transform;
+}

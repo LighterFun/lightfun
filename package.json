@@ -1,0 +1,21 @@
+{
+  "name": "lighter-launchpad",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Backend-first token launchpad for Lighter EVM & Lighter Core (Go API + React Terminal)",
+  "scripts": {
+    "dev:api": "go -C apps/api run .",
+    "dev:web": "pnpm --filter @lighter-pad/web dev",
+    "build:api": "go -C apps/api build -trimpath -ldflags=\"-s -w\" -o bin/lightfun-api .",
+    "build:web": "pnpm --filter @lighter-pad/shared build && pnpm --filter @lighter-pad/web build",
+    "build": "pnpm build:web && pnpm build:api",
+    "typecheck": "pnpm -r typecheck && go -C apps/api vet ./...",
+    "contracts:compile": "pnpm --filter @lighter-pad/contracts compile",
+    "contracts:deploy:devnet": "pnpm --filter @lighter-pad/contracts deploy:devnet",
+    "test:api": "go -C apps/api test ./..."
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "packageManager": "pnpm@9.12.3+sha512.cce0f9de9c5a7c95bef944169cc5dfe8741abfb145078c0d508b868056848a87c81e626246cb60967cbd7fd29a6c062ef73ff840d96b3c86c40ac92cf4a813ee"
+}

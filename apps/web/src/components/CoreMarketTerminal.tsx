@@ -1,0 +1,2103 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CandlestickSeries,
+  ColorType,
+  CrosshairMode,
+  HistogramSeries,
+  LineStyle,
+  createChart,
+  type CandlestickData,
+  type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
+  type UTCTimestamp,
+} from "lightweight-charts";
+import type {
+  CorePortfolio,
+  LighterCandle,
+  LighterPerpMarket,
+  LighterSpotMarket,
+  MarketTrade,
+  OrderBookSnapshot,
+} from "@lighter-pad/shared";
+import {
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  Star,
+} from "lucide-react";
+import { api } from "../lib/api";
+import {
+  CORE_TF_SECONDS,
+  applyLiveCandleToCache,
+  fetchAndCacheCandles,
+  getCachedCandles,
+  getCachedMarketDetail,
+  markCachedSeriesHasMore,
+  normalizeClientCandles,
+  prefetchMarketBundle,
+  prefetchMarketCandles,
+  setCachedCandles,
+  setCachedMarketDetail,
+  type CoreCandleTF,
+} from "../lib/candleCache";
+import {
+  PositionLineLabelsPrimitive,
+  type ChartPositionLabel,
+} from "../lib/chartPositionPrimitive";
+import {
+  fmtAgo,
+  fmtBookPrice,
+  fmtChange24h,
+  fmtFundingPct,
+  fmtMarketPrice,
+  fmtNum,
+  fmtPanelUsd,
+  fmtPctInt,
+  fmtTradeValue,
+  fmtUsd,
+} from "../lib/format";
+import { topicStream } from "../lib/stream";
+import { DotMatrixIcon } from "./DotMatrixIcon";
+import { HeaderOledWave } from "./HeaderOledWave";
+import { MarketAvatar } from "./MarketAvatar";
+import type { ToastKind } from "./ToastStack";
+import {
+  TradeMarketsPanel,
+  getPerpLivePrice,
+  getSpotLivePrice,
+  makeMarketFavKey,
+  type TradeSelectorTab,
+} from "./TradeMarketsPanel";
+
+type CoreTF = CoreCandleTF;
+const CORE_TFS: readonly CoreTF[] = ["1m", "5m", "15m", "1h", "4h", "1d"];
+const FAVORITES_STORAGE_KEY = "lightfun_trade_favorites_v1";
+const MARKETS_OPEN_STORAGE_KEY = "lightfun_trade_markets_open_v1";
+const BOOK_OPEN_STORAGE_KEY = "lightfun_trade_book_open_v1";
+const BOTTOM_HEIGHT_STORAGE_KEY = "lightfun_core_bottom_height_v1";
+const QUICK_AMOUNTS = [50, 100, 250, 500] as const;
+const CHART_RIGHT_OFFSET_BARS = 15;
+
+interface OhlcLegend {
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+interface CoreMarketTerminalProps {
+  marketId: number;
+  kind: "PERP" | "SPOT";
+  fallbackSymbol?: string;
+  perp: LighterPerpMarket | null;
+  spot: LighterSpotMarket | null;
+  perps: LighterPerpMarket[];
+  spots: LighterSpotMarket[];
+  walletAddress: string | null;
+  onSelectMarket: (marketId: number, kind: "PERP" | "SPOT") => void;
+  onConnectWallet: () => void;
+  onOpenBridge: () => void;
+  onToast: (text: string, kind?: ToastKind) => void;
+}
+
+function stripTrailingZeroes(value: string): string {
+  return value.replace(/(\.\d*?[1-9])0+$/, "$1").replace(/\.0+$/, "");
+}
+
+function formatDocumentTitlePrice(value: number): string | null {
+  if (!Number.isFinite(value) || value <= 0) return null;
+  const abs = Math.abs(value);
+  if (abs >= 1_000) return `$${Math.round(value)}`;
+  if (abs >= 1) return `$${stripTrailingZeroes(value.toFixed(2))}`;
+  if (abs >= 0.0001) return `$${stripTrailingZeroes(value.toFixed(6))}`;
+  return `$${stripTrailingZeroes(value.toPrecision(4))}`;
+}
+
+function loadSavedFavorites(): Set<string> {
+  try {
+    const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return new Set(["PERP:1", "PERP:0"]);
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((x): x is string => typeof x === "string"));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return new Set(["PERP:1", "PERP:0"]);
+}
+
+function dedupeSortCandles(list: LighterCandle[], tfSec = 0): LighterCandle[] {
+  return normalizeClientCandles(list, tfSec);
+}
+
+function toChartCandles(sorted: LighterCandle[]): CandlestickData<UTCTimestamp>[] {
+  return sorted.map((c) => ({
+    time: Math.floor(c.t / 1000) as UTCTimestamp,
+    open: c.o,
+    high: c.h,
+    low: c.l,
+    close: c.c,
+  }));
+}
+
+function toVolumeBars(sorted: LighterCandle[]) {
+  return sorted.map((c) => ({
+    time: Math.floor(c.t / 1000) as UTCTimestamp,
+    value: c.V > 0 ? c.V : c.v * c.c,
+    color: c.c >= c.o ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 51, 92, 0.24)",
+  }));
+}
+
+export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
+  marketId,
+  kind,
+  fallbackSymbol,
+  perp,
+  spot,
+  perps,
+  spots,
+  walletAddress,
+  onSelectMarket,
+  onConnectWallet,
+  onOpenBridge,
+  onToast,
+}) => {
+  const isSpot = kind === "SPOT" || Boolean(spot && !perp);
+  const symbol = isSpot
+    ? spot?.symbol || fallbackSymbol || `SPOT #${marketId}`
+    : perp?.symbol || fallbackSymbol || `PERP #${marketId}`;
+  const baseSymbol = isSpot ? spot?.baseSymbol || symbol.split("/")[0] : perp?.symbol || symbol;
+  const displayName = isSpot ? baseSymbol : symbol;
+  const quoteSymbol = isSpot ? spot?.quoteSymbol || "USDC" : "USDC";
+  const priceDecimals = Math.min(
+    6,
+    Math.max(1, isSpot ? spot?.priceDecimals ?? 4 : perp?.priceDecimals ?? 2),
+  );
+  const maxLev = isSpot ? 1 : perp?.maxLeverage ?? 20;
+
+  // Layout panels (Chainzy collapsible left live markets dock + dropdown + resizable bottom dock)
+  const [marketsDockOpen, setMarketsDockOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(MARKETS_OPEN_STORAGE_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [bookDockOpen, setBookDockOpen] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(BOOK_OPEN_STORAGE_KEY) !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [dockTab, setDockTab] = useState<TradeSelectorTab>(isSpot ? "SPOT" : "PERP");
+  const [favorites, setFavorites] = useState<Set<string>>(() => loadSavedFavorites());
+  const [bottomHeight, setBottomHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(BOTTOM_HEIGHT_STORAGE_KEY));
+      return Number.isFinite(saved) && saved >= 120 && saved <= 520 ? saved : 204;
+    } catch {
+      return 204;
+    }
+  });
+  const [isResizingBottom, setIsResizingBottom] = useState(false);
+
+  // Market data state
+  const [tf, setTf] = useState<CoreTF>("15m");
+  const [hasCandles, setHasCandles] = useState(false);
+  const [candlesLoading, setCandlesLoading] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [latestCandle, setLatestCandle] = useState<LighterCandle | null>(null);
+  const [hoverOhlc, setHoverOhlc] = useState<OhlcLegend | null>(null);
+  const [book, setBook] = useState<OrderBookSnapshot | null>(null);
+  const [trades, setTrades] = useState<MarketTrade[]>([]);
+  const [freshTradeIds, setFreshTradeIds] = useState<Set<number>>(new Set());
+  const [portfolio, setPortfolio] = useState<CorePortfolio | null>(null);
+  const [bookTab, setBookTab] = useState<"book" | "trades">("book");
+  const [bottomTab, setBottomTab] = useState<"positions" | "balances" | "orders">("positions");
+
+  // Execution ticket state
+  const [side, setSide] = useState<"LONG" | "SHORT" | "BUY" | "SELL">(isSpot ? "BUY" : "LONG");
+  const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
+  const [amountInput, setAmountInput] = useState("100");
+  const [limitPrice, setLimitPrice] = useState("");
+  const [leverage, setLeverage] = useState(Math.min(5, maxLev));
+  const [submitting, setSubmitting] = useState(false);
+
+  const mainPaneRef = useRef<HTMLDivElement | null>(null);
+  const chartBoxRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
+  const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const posPrimitiveRef = useRef<PositionLineLabelsPrimitive | null>(null);
+  const posLinesRef = useRef<IPriceLine[]>([]);
+  const barsRef = useRef<LighterCandle[]>([]);
+  const latestCandleRef = useRef<LighterCandle | null>(null);
+  const activeSeriesKeyRef = useRef<string>("");
+  const loadingOlderRef = useRef(false);
+  const hasMoreHistoryRef = useRef(true);
+  const historyRetryAfterRef = useRef(0);
+  const priceDecimalsRef = useRef(priceDecimals);
+  priceDecimalsRef.current = priceDecimals;
+
+  const toggleMarketsDock = () => {
+    setMarketsDockOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(MARKETS_OPEN_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const toggleBookDock = () => {
+    setBookDockOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(BOOK_OPEN_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const handleToggleFavorite = useCallback((key: string) => {
+    setFavorites((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      try {
+        localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(next)));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  // Reset ticket & transient state on market switch (hydrating cached detail instantly if warm)
+  useEffect(() => {
+    setSide(isSpot ? "BUY" : "LONG");
+    setLeverage(Math.min(5, maxLev));
+    setLimitPrice("");
+    const cachedDetail = getCachedMarketDetail(marketId);
+    setBook(cachedDetail?.orderBook ?? null);
+    setTrades(cachedDetail?.trades ?? []);
+    setHoverOhlc(null);
+    latestCandleRef.current = null;
+  }, [marketId, isSpot, maxLev]);
+
+  // 1. Instant initial read from backend RAM (zero polling!) + client cache update
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .marketDetail(marketId)
+      .then((res) => {
+        if (cancelled) return;
+        const nextBook = res.orderBook ?? null;
+        const nextTrades = Array.isArray(res.trades) ? res.trades : [];
+        if (nextBook) setBook(nextBook);
+        setTrades(nextTrades);
+        setCachedMarketDetail(marketId, nextBook, nextTrades);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [marketId]);
+
+  const applySeriesData = useCallback((sorted: LighterCandle[]) => {
+    barsRef.current = sorted;
+    const latest = sorted[sorted.length - 1] ?? null;
+    latestCandleRef.current = latest;
+    setLatestCandle(latest);
+    setHasCandles(sorted.length > 0);
+    if (!candleSeriesRef.current || !volSeriesRef.current) return;
+    if (sorted.length === 0) {
+      candleSeriesRef.current.setData([]);
+      volSeriesRef.current.setData([]);
+      return;
+    }
+    candleSeriesRef.current.setData(toChartCandles(sorted));
+    volSeriesRef.current.setData(toVolumeBars(sorted));
+  }, []);
+
+  const applyInitialViewport = useCallback((totalBars: number) => {
+    const chart = chartRef.current;
+    if (!chart || totalBars <= 0) return;
+    const plotWidth = Math.max(0, (chartBoxRef.current?.clientWidth ?? 0) - 68);
+    const targetVisible =
+      plotWidth > 0
+        ? Math.max(45, Math.min(130, Math.round(plotWidth / 6) - CHART_RIGHT_OFFSET_BARS))
+        : 130;
+    const visible = Math.min(totalBars, targetVisible);
+    chart.timeScale().setVisibleLogicalRange({
+      from: Math.max(0, totalBars - visible),
+      to: totalBars - 1 + CHART_RIGHT_OFFSET_BARS,
+    });
+  }, []);
+
+  const loadOlderHistory = useCallback(async () => {
+    if (loadingOlderRef.current || !hasMoreHistoryRef.current) return;
+    if (Date.now() < historyRetryAfterRef.current) return;
+    const currentBars = barsRef.current;
+    if (currentBars.length === 0) return;
+    const earliestMs = currentBars[0]?.t ?? 0;
+    if (earliestMs <= 0) return;
+
+    const reqKey = `${marketId}:${tf}`;
+    if (activeSeriesKeyRef.current !== reqKey) return;
+
+    loadingOlderRef.current = true;
+    const spinnerTimer = window.setTimeout(() => {
+      if (activeSeriesKeyRef.current === reqKey && loadingOlderRef.current) {
+        setHistoryLoading(true);
+      }
+    }, 220);
+
+    try {
+      const older = await api.marketCandles(marketId, tf, 500, earliestMs);
+      if (activeSeriesKeyRef.current !== reqKey) return;
+
+      const strictlyOlder = older.filter((c) => c.t < earliestMs);
+      const beforeCount = barsRef.current.length;
+      const merged = dedupeSortCandles([...strictlyOlder, ...barsRef.current], CORE_TF_SECONDS[tf]);
+      const added = merged.length - beforeCount;
+
+      if (added <= 0) {
+        hasMoreHistoryRef.current = false;
+        markCachedSeriesHasMore(marketId, tf, false);
+        return;
+      }
+
+      setCachedCandles(marketId, tf, merged, { hasMore: true });
+      const prevRange = chartRef.current?.timeScale().getVisibleLogicalRange();
+      applySeriesData(merged);
+
+      if (prevRange && chartRef.current) {
+        const nextFrom = prevRange.from + added;
+        const nextTo = prevRange.to + added;
+        chartRef.current.timeScale().setVisibleLogicalRange({
+          from: nextFrom,
+          to: nextTo,
+        });
+        // Keep a generous 180-bar left buffer so fast panning never hits a wall
+        if (nextFrom < 180 && hasMoreHistoryRef.current) {
+          window.requestAnimationFrame(() => {
+            void loadOlderHistoryRef.current();
+          });
+        }
+      }
+    } catch {
+      // Transient error: allow retry after brief backoff without locking out history
+      historyRetryAfterRef.current = Date.now() + 1200;
+    } finally {
+      window.clearTimeout(spinnerTimer);
+      loadingOlderRef.current = false;
+      setHistoryLoading(false);
+    }
+  }, [marketId, tf, applySeriesData]);
+
+  const loadOlderHistoryRef = useRef(loadOlderHistory);
+  loadOlderHistoryRef.current = loadOlderHistory;
+  const loadedMarketIdRef = useRef<number | null>(null);
+
+  // 2. Instant 0ms render from client RAM candle cache + silent backend RAM/bundle pre-warming
+  useEffect(() => {
+    let cancelled = false;
+    const reqKey = `${marketId}:${tf}`;
+    const isMarketSwitch = loadedMarketIdRef.current !== marketId;
+    loadedMarketIdRef.current = marketId;
+    activeSeriesKeyRef.current = reqKey;
+    loadingOlderRef.current = false;
+    historyRetryAfterRef.current = 0;
+    setHistoryLoading(false);
+
+    let retryTimer: number | null = null;
+    let overlayTimer: number | null = null;
+
+    const cached = getCachedCandles(marketId, tf);
+    if (cached && cached.bars.length > 0) {
+      hasMoreHistoryRef.current = cached.hasMore;
+      setCandlesLoading(false);
+      applySeriesData(cached.bars);
+      applyInitialViewport(cached.bars.length);
+
+      // Warm all sibling TFs in one background gzipped bundle so every TF button is 0ms instant
+      prefetchMarketBundle(marketId, 400);
+
+      // If cached head is older than 25s, silently reconcile latest bars without flashing or resetting zoom
+      if (Date.now() - cached.fetchedAt > 25_000) {
+        fetchAndCacheCandles(marketId, tf, 350, true)
+          .then((merged) => {
+            if (cancelled || activeSeriesKeyRef.current !== reqKey || merged.length === 0) return;
+            const prevRange = chartRef.current?.timeScale().getVisibleLogicalRange();
+            const prevCount = barsRef.current.length;
+            applySeriesData(merged);
+            if (prevRange && chartRef.current) {
+              const delta = merged.length - prevCount;
+              chartRef.current.timeScale().setVisibleLogicalRange({
+                from: prevRange.from + delta,
+                to: prevRange.to + delta,
+              });
+            }
+          })
+          .catch(() => {});
+      }
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Cache miss: clear immediately only on market switch (never flash blank on same-market TF click)
+    hasMoreHistoryRef.current = true;
+    if (isMarketSwitch) {
+      applySeriesData([]);
+    }
+    overlayTimer = window.setTimeout(() => {
+      if (!cancelled && activeSeriesKeyRef.current === reqKey && (isMarketSwitch || barsRef.current.length === 0)) {
+        setCandlesLoading(true);
+      }
+    }, 180);
+
+    const fetchInitial = (attempt: number) => {
+      fetchAndCacheCandles(marketId, tf, 500, false)
+        .then((sorted) => {
+          if (cancelled || activeSeriesKeyRef.current !== reqKey) return;
+          if (overlayTimer !== null) window.clearTimeout(overlayTimer);
+          setCandlesLoading(false);
+          applySeriesData(sorted);
+          applyInitialViewport(sorted.length);
+          // Immediately warm all 5 sibling timeframes in one background bundle request
+          prefetchMarketBundle(marketId, 400);
+        })
+        .catch(() => {
+          if (cancelled || activeSeriesKeyRef.current !== reqKey) return;
+          if (attempt < 1) {
+            retryTimer = window.setTimeout(() => fetchInitial(attempt + 1), 800);
+          } else {
+            if (overlayTimer !== null) window.clearTimeout(overlayTimer);
+            setCandlesLoading(false);
+          }
+        });
+    };
+
+    fetchInitial(0);
+
+    return () => {
+      cancelled = true;
+      if (overlayTimer !== null) window.clearTimeout(overlayTimer);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [marketId, tf, applySeriesData, applyInitialViewport]);
+
+  // 3. Load wallet Core portfolio once + refresh only on push events
+  const reloadPortfolio = useCallback(() => {
+    if (!walletAddress) {
+      setPortfolio(null);
+      return;
+    }
+    api
+      .corePortfolio(walletAddress)
+      .then(setPortfolio)
+      .catch(() => {});
+  }, [walletAddress]);
+
+  useEffect(() => {
+    reloadPortfolio();
+  }, [reloadPortfolio]);
+
+  // 4. Real-time push subscription: activates upstream Lighter WS order_book/{id} + trade/{id}
+  useEffect(() => {
+    const topics = [`market:${marketId}`];
+    if (walletAddress) {
+      topics.push(`wallet:${walletAddress.toLowerCase()}`);
+    }
+    return topicStream.subscribe(topics, (ev) => {
+      if (ev.type === "ORDERBOOK_UPDATE" && ev.payload) {
+        const snap = ev.payload as unknown as OrderBookSnapshot;
+        if (snap.marketId === marketId) {
+          setBook(snap);
+        }
+      } else if (ev.type === "MARKET_TRADE" && ev.payload) {
+        const p = ev.payload as { marketId?: number; trades?: MarketTrade[] };
+        if (p.marketId === marketId && Array.isArray(p.trades) && p.trades.length > 0) {
+          const incomingIds: number[] = [];
+          setTrades((prev) => {
+            const seen = new Set(prev.map((t) => t.tradeId));
+            const fresh = p.trades!.filter((t) => !seen.has(t.tradeId));
+            if (fresh.length === 0) return prev;
+            for (const f of fresh) incomingIds.push(f.tradeId);
+            return [...fresh, ...prev].slice(0, 60);
+          });
+          if (incomingIds.length > 0) {
+            setFreshTradeIds((prev) => {
+              const next = new Set(prev);
+              for (const id of incomingIds) next.add(id);
+              return next;
+            });
+            window.setTimeout(() => {
+              setFreshTradeIds((prev) => {
+                const next = new Set(prev);
+                for (const id of incomingIds) next.delete(id);
+                return next;
+              });
+            }, 600);
+          }
+        }
+      } else if (ev.type === "MARKET_CANDLE" && ev.payload) {
+        const p = ev.payload as { marketId?: number; resolution?: string; candle?: LighterCandle };
+        if (p.marketId === marketId && p.resolution && p.candle && p.candle.c > 0) {
+          // Keep ALL 6 cached timeframes updated live in client RAM so TF switches are always fresh
+          applyLiveCandleToCache(marketId, p.resolution, p.candle);
+        }
+        if (p.marketId === marketId && p.resolution === tf && p.candle && p.candle.c > 0) {
+          const incoming = p.candle;
+          const bars = barsRef.current;
+          const tfSec = CORE_TF_SECONDS[tf];
+          const sec = Math.floor(incoming.t / 1000) as UTCTimestamp;
+          if (bars.length > 0) {
+            const lastIdx = bars.length - 1;
+            const prevBar = bars[lastIdx];
+            const lastSec = Math.floor(prevBar.t / 1000);
+            if (sec < lastSec) {
+              return;
+            }
+            // Never append a detached candle across a multi-bar gap (e.g. after tab sleep)
+            if (sec > lastSec + tfSec) {
+              return;
+            }
+            let bar: LighterCandle;
+            if (sec === lastSec) {
+              const anchorO =
+                lastIdx > 0 && Math.floor(bars[lastIdx - 1].t / 1000) === lastSec - tfSec
+                  ? bars[lastIdx - 1].c
+                  : prevBar.o;
+              bar = {
+                ...incoming,
+                o: anchorO,
+                h: Math.max(prevBar.h, incoming.h, anchorO, incoming.c),
+                l: Math.min(prevBar.l, incoming.l, anchorO, incoming.c),
+                c: incoming.c,
+                v: Math.max(prevBar.v, incoming.v),
+                V: Math.max(prevBar.V, incoming.V),
+              };
+              bars[lastIdx] = bar;
+            } else {
+              const anchorO = prevBar.c > 0 ? prevBar.c : incoming.o;
+              bar = {
+                ...incoming,
+                o: anchorO,
+                h: Math.max(incoming.h, anchorO, incoming.c),
+                l: Math.min(incoming.l, anchorO, incoming.c),
+                c: incoming.c,
+              };
+              bars.push(bar);
+            }
+            latestCandleRef.current = bar;
+            setLatestCandle(bar);
+            try {
+              candleSeriesRef.current?.update({
+                time: sec,
+                open: bar.o,
+                high: bar.h,
+                low: bar.l,
+                close: bar.c,
+              });
+              volSeriesRef.current?.update({
+                time: sec,
+                value: bar.V > 0 ? bar.V : bar.v * bar.c,
+                color:
+                  bar.c >= bar.o
+                    ? "rgba(60, 255, 178, 0.24)"
+                    : "rgba(255, 51, 92, 0.24)",
+              });
+            } catch {
+              // ignore out-of-order tick race
+            }
+          }
+        }
+      } else if (
+        ev.type === "CORE_ORDER" ||
+        ev.type === "WALLET_UPDATE" ||
+        ev.type === "BRIDGE_COMPLETED"
+      ) {
+        reloadPortfolio();
+      }
+    });
+  }, [marketId, tf, walletAddress, reloadPortfolio]);
+
+  // 5. Initialize TradingView Lightweight Chart once per market (never tear down on priceDecimals hydration!)
+  useEffect(() => {
+    const el = chartBoxRef.current;
+    if (!el) return;
+    const dec = priceDecimalsRef.current;
+    const chart = createChart(el, {
+      layout: {
+        background: { type: ColorType.Solid, color: "#06060c" },
+        textColor: "#8a8f9e",
+        fontFamily: "'Space Grotesk', 'Chainzy', sans-serif",
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: "rgba(255,255,255,0.032)" },
+        horzLines: { color: "rgba(255,255,255,0.032)" },
+      },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: { color: "rgba(255,255,255,0.18)", labelBackgroundColor: "#141722" },
+        horzLine: { color: "rgba(255,255,255,0.18)", labelBackgroundColor: "#141722" },
+      },
+      rightPriceScale: {
+        borderColor: "rgba(255,255,255,0.07)",
+        scaleMargins: { top: 0.1, bottom: 0.2 },
+      },
+      timeScale: {
+        borderColor: "rgba(255,255,255,0.07)",
+        timeVisible: true,
+        secondsVisible: false,
+        rightOffset: CHART_RIGHT_OFFSET_BARS,
+        rightBarStaysOnScroll: true,
+      },
+      width: el.clientWidth,
+      height: el.clientHeight,
+    });
+
+    const cSeries = chart.addSeries(CandlestickSeries, {
+      upColor: "#3cffb2",
+      downColor: "#ff335c",
+      wickUpColor: "#3cffb2",
+      wickDownColor: "#ff335c",
+      borderVisible: false,
+      priceFormat: {
+        type: "price",
+        precision: dec,
+        minMove: Math.pow(10, -dec),
+      },
+    });
+    const vSeries = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: "volume" },
+      priceScaleId: "",
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+    vSeries.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+
+    const posPrimitive = new PositionLineLabelsPrimitive();
+    cSeries.attachPrimitive(posPrimitive);
+
+    chart.subscribeCrosshairMove((param) => {
+      if (!param.time) {
+        setHoverOhlc(null);
+        return;
+      }
+      const d = param.seriesData.get(cSeries) as CandlestickData<UTCTimestamp> | undefined;
+      if (d && typeof d.open === "number") {
+        setHoverOhlc({ open: d.open, high: d.high, low: d.low, close: d.close });
+      } else {
+        setHoverOhlc(null);
+      }
+    });
+
+    let rangeRaf: number | null = null;
+    const onVisibleLogicalRangeChange = (range: { from: number; to: number } | null) => {
+      if (!range || range.from >= 180 || barsRef.current.length === 0) return;
+      if (rangeRaf !== null) return;
+      rangeRaf = window.requestAnimationFrame(() => {
+        rangeRaf = null;
+        const latestRange = chart.timeScale().getVisibleLogicalRange();
+        if (latestRange && latestRange.from < 180 && barsRef.current.length > 0) {
+          void loadOlderHistoryRef.current();
+        }
+      });
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
+
+    chartRef.current = chart;
+    candleSeriesRef.current = cSeries;
+    volSeriesRef.current = vSeries;
+    posPrimitiveRef.current = posPrimitive;
+
+    // If candles already resolved before chart mounted, hydrate immediately
+    if (barsRef.current.length > 0) {
+      cSeries.setData(toChartCandles(barsRef.current));
+      vSeries.setData(toVolumeBars(barsRef.current));
+      applyInitialViewport(barsRef.current.length);
+    }
+
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        chart.applyOptions({ width: el.clientWidth, height: el.clientHeight });
+      }
+    });
+    ro.observe(el);
+
+    return () => {
+      if (rangeRaf !== null) window.cancelAnimationFrame(rangeRaf);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
+      ro.disconnect();
+      chart.remove();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+      volSeriesRef.current = null;
+      posPrimitiveRef.current = null;
+      posLinesRef.current = [];
+    };
+  }, [marketId, applyInitialViewport]);
+
+  // Update price precision cleanly in-place when market metadata finishes hydrating
+  useEffect(() => {
+    candleSeriesRef.current?.applyOptions({
+      priceFormat: {
+        type: "price",
+        precision: priceDecimals,
+        minMove: Math.pow(10, -priceDecimals),
+      },
+    });
+  }, [priceDecimals]);
+
+  // Live price map across all markets so positions table PnL updates in real time!
+  const livePricesMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const p of perps) {
+      map.set(`PERP:${p.marketId}`, getPerpLivePrice(p));
+    }
+    for (const s of spots) {
+      map.set(`SPOT:${s.marketId}`, getSpotLivePrice(s));
+    }
+    return map;
+  }, [perps, spots]);
+
+  const livePrice = useMemo(() => {
+    if (book?.midPrice && book.midPrice > 0) return book.midPrice;
+    if (isSpot && spot) return getSpotLivePrice(spot);
+    if (!isSpot && perp) return getPerpLivePrice(perp);
+    return 0;
+  }, [book?.midPrice, isSpot, perp, spot]);
+
+  // Chart candles track Lighter's continuous Mark Price (perps) / Index Price (spot)
+  const chartLivePrice = useMemo(() => {
+    if (isSpot) {
+      if (spot?.indexPrice && spot.indexPrice > 0) return spot.indexPrice;
+      return livePrice;
+    }
+    if (perp?.markPrice && perp.markPrice > 0) return perp.markPrice;
+    return livePrice;
+  }, [isSpot, spot?.indexPrice, perp?.markPrice, livePrice]);
+
+  // Keep rightmost chart candle close breathing with live mark/index ticks & clean bucket rollover
+  useEffect(() => {
+    const last = latestCandleRef.current;
+    if (!last || !candleSeriesRef.current || barsRef.current.length === 0 || chartLivePrice <= 0) {
+      return;
+    }
+    const tfMs = CORE_TF_SECONDS[tf] * 1000;
+    const currentBucketMs = Math.floor(Date.now() / tfMs) * tfMs;
+    if (currentBucketMs > last.t + tfMs) {
+      // Multi-bar gap (e.g. tab resumed from sleep): avoid mutating an old bar
+      return;
+    }
+
+    let updated: LighterCandle;
+    if (currentBucketMs === last.t + tfMs) {
+      const openPx = last.c > 0 ? last.c : chartLivePrice;
+      updated = {
+        t: currentBucketMs,
+        o: openPx,
+        h: Math.max(openPx, chartLivePrice),
+        l: Math.min(openPx, chartLivePrice),
+        c: chartLivePrice,
+        v: 0,
+        V: 0,
+      };
+      barsRef.current.push(updated);
+    } else {
+      updated = {
+        ...last,
+        h: Math.max(last.h, chartLivePrice),
+        l: Math.min(last.l, chartLivePrice),
+        c: chartLivePrice,
+      };
+      barsRef.current[barsRef.current.length - 1] = updated;
+    }
+
+    latestCandleRef.current = updated;
+    setLatestCandle(updated);
+    const sec = Math.floor(updated.t / 1000) as UTCTimestamp;
+    try {
+      candleSeriesRef.current.update({
+        time: sec,
+        open: updated.o,
+        high: updated.h,
+        low: updated.l,
+        close: updated.c,
+      });
+      if (currentBucketMs === last.t + tfMs) {
+        volSeriesRef.current?.update({
+          time: sec,
+          value: 0,
+          color:
+            updated.c >= updated.o
+              ? "rgba(60, 255, 178, 0.24)"
+              : "rgba(255, 51, 92, 0.24)",
+        });
+      }
+    } catch {
+      // ignore series teardown race
+    }
+  }, [chartLivePrice, tf]);
+
+  const change24h = isSpot ? spot?.dailyPriceChange ?? 0 : perp?.dailyPriceChange ?? 0;
+
+  // Sync browser tab title like Chainzy (e.g. "BTC 50X ↑ $60336" / "LIT ↓ $2.89") without flicker
+  const documentTitle = useMemo(() => {
+    const label = !isSpot && maxLev > 1 ? `${displayName} ${maxLev}X` : displayName;
+    const price = formatDocumentTitlePrice(livePrice);
+    if (!price) return label;
+    const arrow = change24h > 0 ? "↑" : change24h < 0 ? "↓" : "";
+    return [label, arrow, price].filter(Boolean).join(" ");
+  }, [displayName, isSpot, maxLev, livePrice, change24h]);
+
+  useEffect(() => {
+    if (documentTitle && document.title !== documentTitle) {
+      document.title = documentTitle;
+    }
+  }, [documentTitle]);
+
+  useEffect(() => {
+    return () => {
+      document.title = "LightFun — Lighter EVM & Core";
+    };
+  }, []);
+
+  // Compute live-marked positions for bottom dock + chart overlays
+  const livePositions = useMemo(() => {
+    const raw = [...(portfolio?.perpPositions ?? []), ...(portfolio?.spotHoldings ?? [])];
+    return raw.map((pos) => {
+      const liveMark =
+        livePricesMap.get(`${pos.marketKind}:${pos.marketId}`) ?? pos.markPrice;
+      const mark = liveMark > 0 ? liveMark : pos.markPrice;
+      const notional = Math.abs(pos.sizeBase) * mark;
+      const diff = pos.side === "SHORT" ? pos.entryPrice - mark : mark - pos.entryPrice;
+      const pnlUsd = pos.entryPrice > 0 ? diff * Math.abs(pos.sizeBase) : pos.unrealizedPnlUsd;
+      const basis = pos.marketKind === "SPOT" ? pos.entryPrice * Math.abs(pos.sizeBase) : pos.marginUsd;
+      const pnlPct = basis > 0 ? (pnlUsd / basis) * 100 : pos.unrealizedPnlPct;
+      return {
+        ...pos,
+        markPrice: mark,
+        notionalUsd: notional > 0 ? notional : pos.notionalUsd,
+        unrealizedPnlUsd: pnlUsd,
+        unrealizedPnlPct: pnlPct,
+      };
+    });
+  }, [portfolio, livePricesMap]);
+
+  const activePosition = useMemo(
+    () => livePositions.find((p) => p.marketId === marketId && p.marketKind === (isSpot ? "SPOT" : "PERP")) ?? null,
+    [livePositions, marketId, isSpot],
+  );
+
+  // Draw Entry & Liquidation lines + left-aligned PnL badge directly on chart
+  useEffect(() => {
+    const cs = candleSeriesRef.current;
+    if (!cs) return;
+    for (const line of posLinesRef.current) {
+      try {
+        cs.removePriceLine(line);
+      } catch {
+        // ignore
+      }
+    }
+    posLinesRef.current = [];
+    const labels: ChartPositionLabel[] = [];
+
+    if (activePosition) {
+      if (activePosition.entryPrice > 0) {
+        const isShort = activePosition.side === "SHORT";
+        posLinesRef.current.push(
+          cs.createPriceLine({
+            price: activePosition.entryPrice,
+            color: isShort ? "#ff335c" : "#3cffb2",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: isSpot ? "Avg Entry" : `${activePosition.side} ${activePosition.leverage}x`,
+          }),
+        );
+        labels.push({
+          price: activePosition.entryPrice,
+          label: isSpot ? "SPOT" : `${activePosition.side} ${activePosition.leverage}x`,
+          value: `${activePosition.unrealizedPnlUsd >= 0 ? "+" : ""}${fmtPanelUsd(activePosition.unrealizedPnlUsd)} (${fmtPctInt(activePosition.unrealizedPnlPct)})`,
+          tone:
+            activePosition.unrealizedPnlUsd > 0
+              ? "positive"
+              : activePosition.unrealizedPnlUsd < 0
+                ? "negative"
+                : "neutral",
+        });
+      }
+      if (!isSpot && activePosition.liquidationPrice > 0) {
+        posLinesRef.current.push(
+          cs.createPriceLine({
+            price: activePosition.liquidationPrice,
+            color: "#f5c95c",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: true,
+            title: "Liq",
+          }),
+        );
+      }
+    }
+    posPrimitiveRef.current?.setLabels(labels);
+  }, [activePosition, isSpot]);
+
+  const startResizeBottom = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = bottomHeight;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+    setIsResizingBottom(true);
+
+    let latest = startH;
+    const onMove = (ev: PointerEvent) => {
+      const containerH = mainPaneRef.current?.clientHeight ?? window.innerHeight - 90;
+      const maxH = Math.max(160, containerH - 260);
+      const next = Math.round(Math.min(maxH, Math.max(120, startH + (startY - ev.clientY))));
+      latest = next;
+      setBottomHeight(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      setIsResizingBottom(false);
+      try {
+        localStorage.setItem(BOTTOM_HEIGHT_STORAGE_KEY, String(latest));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const vol24h = isSpot ? spot?.dailyQuoteVolume ?? 0 : perp?.dailyQuoteVolume ?? 0;
+  const availableUsdc = portfolio?.coreTradingUsdc ?? 0;
+  const totalLiveUnrealizedPnl = useMemo(
+    () => livePositions.reduce((sum, p) => sum + p.unrealizedPnlUsd, 0),
+    [livePositions],
+  );
+
+  const amountNum = Number(amountInput) || 0;
+  const execPx = orderType === "LIMIT" && Number(limitPrice) > 0 ? Number(limitPrice) : livePrice;
+  const estNotional = isSpot
+    ? side === "SELL"
+      ? amountNum * execPx
+      : amountNum
+    : amountNum * leverage;
+  const estSizeBase = isSpot
+    ? side === "SELL"
+      ? amountNum
+      : execPx > 0
+        ? amountNum / execPx
+        : 0
+    : execPx > 0
+      ? estNotional / execPx
+      : 0;
+  const estLiqPrice = useMemo(() => {
+    if (isSpot || execPx <= 0 || leverage <= 0) return 0;
+    const move = 0.9 / leverage;
+    return side === "SHORT" ? execPx * (1 + move) : execPx * Math.max(0, 1 - move);
+  }, [isSpot, execPx, leverage, side]);
+
+  const handleSubmitOrder = async () => {
+    if (!walletAddress) {
+      onConnectWallet();
+      return;
+    }
+    if (amountNum <= 0) {
+      onToast("Enter a positive amount", "err");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const payload: Parameters<typeof api.coreOrder>[0] = {
+        address: walletAddress,
+        marketId,
+        marketKind: isSpot ? "SPOT" : "PERP",
+        side,
+        orderType,
+        leverage: isSpot ? 1 : leverage,
+        price: orderType === "LIMIT" && Number(limitPrice) > 0 ? Number(limitPrice) : undefined,
+      };
+      if (isSpot && side === "SELL") {
+        payload.sizeBase = amountNum;
+      } else {
+        payload.amountUsd = amountNum;
+      }
+      const res = await api.coreOrder(payload);
+      if (res.portfolio) setPortfolio(res.portfolio);
+      onToast(
+        `${res.order.side} ${res.order.symbol} ${fmtUsd(res.order.notionalUsd, true)} @ ${fmtMarketPrice(res.order.price, priceDecimals)}`,
+        res.order.side === "SHORT" || res.order.side === "SELL" ? "sell" : "buy",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Order failed", "err");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleClose = async (targetMarketId: number, targetKind: "PERP" | "SPOT", pct: number) => {
+    if (!walletAddress) return;
+    setSubmitting(true);
+    try {
+      const res = await api.coreClose({
+        address: walletAddress,
+        marketId: targetMarketId,
+        marketKind: targetKind,
+        pct,
+      });
+      if (res.portfolio) setPortfolio(res.portfolio);
+      onToast(`Closed ${pct}% ${res.order.symbol} (${fmtUsd(res.order.notionalUsd, true)})`, "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Close failed", "err");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const asksDisplay = (book?.asks ?? []).slice(0, 13).reverse();
+  const bidsDisplay = (book?.bids ?? []).slice(0, 13);
+  const maxBookTotal = Math.max(
+    1e-9,
+    ...asksDisplay.map((a) => a.total),
+    ...bidsDisplay.map((b) => b.total),
+  );
+
+  const favKey = makeMarketFavKey(isSpot ? "SPOT" : "PERP", marketId);
+  const isCurrentFav = favorites.has(favKey);
+  const displayOhlc: OhlcLegend | null = hoverOhlc
+    ? hoverOhlc
+    : latestCandle
+      ? {
+          open: latestCandle.o,
+          high: latestCandle.h,
+          low: latestCandle.l,
+          close: latestCandle.c,
+        }
+      : null;
+
+  const handleHoverMarket = useCallback(
+    (hoveredMarketId: number) => {
+      prefetchMarketCandles(hoveredMarketId, tf, 500);
+    },
+    [tf],
+  );
+
+  const leveragePresets = useMemo(() => {
+    const raw = [1, Math.min(5, maxLev), Math.min(10, maxLev), Math.min(20, maxLev), maxLev];
+    return Array.from(new Set(raw)).sort((a, b) => a - b);
+  }, [maxLev]);
+
+  return (
+    <div className="h-full w-full flex flex-col lg:flex-row bg-[#06060c] text-[#f4f5f8] overflow-hidden">
+      {/* LEFT + CENTER AREA */}
+      <div ref={mainPaneRef} className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+        {/* TOP WORKSPACE: Collapsible Live Markets Dock + Market Header + Chart + Order Book */}
+        <div className="flex-1 min-h-0 flex overflow-hidden relative">
+          {/* LEFT COLLAPSIBLE MARKETS SIDEBAR (Chainzy TradeChartWorkspace style) */}
+          <aside
+            aria-label="Markets"
+            className={`hidden xl:block relative shrink-0 overflow-hidden transition-[width] duration-200 ease-out border-r ${
+              marketsDockOpen
+                ? "w-[376px] 2xl:w-[396px] border-white/[0.07]"
+                : "w-0 border-transparent"
+            }`}
+          >
+            <div className="absolute inset-y-0 right-0 w-[376px] 2xl:w-[396px]">
+              <TradeMarketsPanel
+                presentation="panel"
+                perps={perps}
+                spots={spots}
+                selectedMarketId={marketId}
+                selectedKind={isSpot ? "SPOT" : "PERP"}
+                activeTab={dockTab}
+                onActiveTabChange={setDockTab}
+                favorites={favorites}
+                onToggleFavorite={handleToggleFavorite}
+                onSelectMarket={onSelectMarket}
+                onHoverMarket={handleHoverMarket}
+              />
+            </div>
+          </aside>
+
+          {/* CENTER COLUMN: Market Header + Chart/Book */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col relative overflow-hidden">
+            {/* Chainzy-style edge pill toggle for the left Markets Dock */}
+            <button
+              type="button"
+              onClick={toggleMarketsDock}
+              aria-label={marketsDockOpen ? "Hide markets list" : "Show markets list"}
+              aria-expanded={marketsDockOpen}
+              title={marketsDockOpen ? "Hide markets" : "Show markets"}
+              className="hidden xl:flex items-center justify-center absolute left-0 top-[54%] -translate-y-1/2 z-20 w-[20px] h-11 rounded-r-[8px] bg-[#0e1019] hover:bg-[#171b29] border border-l-0 border-white/[0.11] text-[#8a8f9e] hover:text-white shadow-[2px_2px_12px_rgba(0,0,0,0.45)] transition-colors cursor-pointer"
+            >
+              {marketsDockOpen ? (
+                <ChevronLeft className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            {/* MARKET HEADER STRIP (Chainzy TradeHeader + TradeMarketStats × LightFun HeaderOledWave) */}
+            <div className="relative z-30 shrink-0 h-[62px] border-b border-white/[0.07] bg-[#0b0c12]">
+              <div className="absolute inset-0 overflow-hidden pointer-events-none">
+                <HeaderOledWave
+                  trend={change24h > 0 ? "up" : change24h < 0 ? "down" : "flat"}
+                />
+              </div>
+
+              <div className="relative z-10 h-full px-3.5 flex items-center justify-between gap-4">
+                {/* Left: Static Market Identity + Favorite Star */}
+                <div className="relative flex items-center gap-1.5 shrink-0">
+                  <div className="h-10 pl-1.5 pr-1 inline-flex items-center gap-2.5 select-none">
+                    <MarketAvatar
+                      symbol={symbol}
+                      kind={isSpot ? "SPOT" : "PERP"}
+                      baseSymbol={baseSymbol}
+                      quoteSymbol={quoteSymbol}
+                      size={32}
+                      priority
+                    />
+                    <div className="flex items-center gap-2 leading-none">
+                      <span className="font-mono text-[18px] font-bold tracking-[-0.02em] text-white">
+                        {displayName}
+                      </span>
+                      {!isSpot && (
+                        <span className="font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded-[3px] bg-[#f5c95c]/12 text-[#f5c95c] border border-[#f5c95c]/25">
+                          {maxLev}x
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleToggleFavorite(favKey)}
+                    aria-pressed={isCurrentFav}
+                    aria-label={isCurrentFav ? "Remove from favorites" : "Add to favorites"}
+                    className={`w-8 h-8 rounded-[4px] inline-flex items-center justify-center transition-[color,background-color,transform] active:scale-[0.96] cursor-pointer ${
+                      isCurrentFav
+                        ? "text-[#f5c95c] hover:bg-white/[0.05]"
+                        : "text-[#6d7184] hover:text-[#f5c95c] hover:bg-white/[0.05]"
+                    }`}
+                  >
+                    <Star className="w-4 h-4" fill={isCurrentFav ? "currentColor" : "none"} />
+                  </button>
+                </div>
+
+                {/* Right: Live Market Stats (Chainzy TradeMarketStats layout, single $, NO Last Price) */}
+                <div className="flex items-center gap-4 lg:gap-5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="hidden md:flex items-center font-mono tabular-nums">
+                    {!isSpot && perp && (
+                      <>
+                        <div>
+                          <div className="text-[10.5px] text-[#6d7184] tracking-[0.06em] uppercase">
+                            Funding
+                          </div>
+                          <div
+                            className={`text-[13px] font-semibold mt-0.5 ${
+                              (perp.fundingRate ?? 0) >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                            }`}
+                          >
+                            {fmtFundingPct(perp.fundingRate)}
+                          </div>
+                        </div>
+
+                        <div aria-hidden="true" className="mx-4 h-7 w-px bg-white/[0.08]" />
+
+                        <div>
+                          <div className="text-[10.5px] text-[#6d7184] tracking-[0.06em] uppercase">
+                            Open Interest
+                          </div>
+                          <div className="text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
+                            {fmtUsd(perp.openInterestUsd, true)}
+                          </div>
+                        </div>
+
+                        <div aria-hidden="true" className="mx-4 h-7 w-px bg-white/[0.08]" />
+                      </>
+                    )}
+
+                    <div>
+                      <div className="text-[10.5px] text-[#6d7184] tracking-[0.06em] uppercase">
+                        24h Volume
+                      </div>
+                      <div className="text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
+                        {fmtUsd(vol24h, true)}
+                      </div>
+                    </div>
+
+                    <div aria-hidden="true" className="mx-4 h-7 w-px bg-white/[0.08]" />
+
+                    <div>
+                      <div className="text-[10.5px] text-[#6d7184] tracking-[0.06em] uppercase">
+                        24h Change
+                      </div>
+                      <div
+                        className={`text-[13px] font-semibold mt-0.5 ${
+                          change24h >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                        }`}
+                      >
+                        {fmtChange24h(change24h)}
+                      </div>
+                    </div>
+
+                    <div aria-hidden="true" className="mx-4 h-7 w-px bg-white/[0.08]" />
+                  </div>
+
+                  {/* Far-Right Live Price Readout */}
+                  <div className="text-right font-mono tabular-nums shrink-0">
+                    <div className="text-[10px] text-[#7e8192] tracking-[0.08em] uppercase md:hidden">
+                      {fmtChange24h(change24h)}
+                    </div>
+                    <div className="text-[24px] sm:text-[26px] font-bold tracking-[-0.03em] leading-none text-white [text-shadow:0_1px_10px_rgba(6,6,12,0.95)]">
+                      {fmtMarketPrice(livePrice, priceDecimals)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* CHART + LIVE ORDER BOOK / TRADES SPLIT */}
+            <div className="flex-1 min-h-0 flex overflow-hidden">
+              {/* CHART COLUMN */}
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+                {/* Timeframe + OHLC Legend Bar */}
+                <div className="shrink-0 h-9 px-3 border-b border-white/[0.06] bg-[#080910] flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1 flex items-center gap-2.5 overflow-hidden">
+                    <div className="flex items-center gap-0.5 font-mono text-[11.5px] shrink-0">
+                      {CORE_TFS.map((item) => (
+                        <button
+                          key={item}
+                          type="button"
+                          onClick={() => setTf(item)}
+                          onMouseEnter={() => prefetchMarketCandles(marketId, item, 500)}
+                          onFocus={() => prefetchMarketCandles(marketId, item, 500)}
+                          className={`px-2 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                            tf === item
+                              ? "bg-white/[0.12] text-white font-semibold"
+                              : "text-[#7e8192] hover:text-white hover:bg-white/[0.04]"
+                          }`}
+                        >
+                          {item}
+                        </button>
+                      ))}
+                    </div>
+
+                    {displayOhlc && (
+                      <div className="hidden 2xl:flex items-center gap-2 font-mono text-[11px] tabular-nums text-[#7e8192] truncate">
+                        <span>
+                          O{" "}
+                          <strong className="font-medium text-[#d5d8e2]">
+                            {fmtBookPrice(displayOhlc.open, priceDecimals)}
+                          </strong>
+                        </span>
+                        <span>
+                          H{" "}
+                          <strong className="font-medium text-[#3cffb2]">
+                            {fmtBookPrice(displayOhlc.high, priceDecimals)}
+                          </strong>
+                        </span>
+                        <span>
+                          L{" "}
+                          <strong className="font-medium text-[#ff335c]">
+                            {fmtBookPrice(displayOhlc.low, priceDecimals)}
+                          </strong>
+                        </span>
+                        <span>
+                          C{" "}
+                          <strong
+                            className={`font-medium ${
+                              displayOhlc.close >= displayOhlc.open
+                                ? "text-[#3cffb2]"
+                                : "text-[#ff335c]"
+                            }`}
+                          >
+                            {fmtBookPrice(displayOhlc.close, priceDecimals)}
+                          </strong>
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={toggleBookDock}
+                      aria-pressed={bookDockOpen}
+                      title={bookDockOpen ? "Hide Order Book" : "Show Order Book"}
+                      className={`hidden lg:inline-flex items-center gap-1 px-2 h-6 rounded-[3px] font-mono text-[11px] transition-colors cursor-pointer whitespace-nowrap ${
+                        bookDockOpen
+                          ? "bg-white/[0.09] text-white"
+                          : "text-[#7e8192] hover:text-white hover:bg-white/[0.04]"
+                      }`}
+                    >
+                      <BookOpen className="w-3 h-3" />
+                      Book
+                    </button>
+                  </div>
+                </div>
+
+                {/* TradingView Lightweight Canvas */}
+                <div className="flex-1 min-h-[210px] relative bg-[#06060c]">
+                  <div ref={chartBoxRef} className="absolute inset-0" />
+                  {historyLoading && hasCandles && (
+                    <div className="absolute top-2 left-3 z-10 pointer-events-none px-2 py-0.5 rounded-[3px] bg-[#0b0d16]/85 border border-white/[0.08] font-mono text-[10px] tracking-[0.08em] uppercase text-[#8a8f9e]">
+                      Loading history…
+                    </div>
+                  )}
+                  {candlesLoading && !hasCandles && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#06060c]/80 pointer-events-none">
+                      <DotMatrixIcon variant="disconnected" size={30} accentColor="#45f3ff" />
+                      <span className="font-mono text-[10.5px] uppercase tracking-[0.14em] text-[#7e8192]">
+                        LOADING {displayName}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* LIVE ORDER BOOK & TRADES SIDE COLUMN (collapsible) */}
+              {bookDockOpen && (
+                <div className="hidden lg:flex w-[228px] xl:w-[244px] shrink-0 flex-col min-h-0 border-l border-white/[0.07] bg-[#08090e]">
+                  <div className="shrink-0 h-9 px-2 border-b border-white/[0.06] flex items-center gap-1 font-mono text-[11.5px]">
+                    <button
+                      type="button"
+                      onClick={() => setBookTab("book")}
+                      className={`flex-1 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                        bookTab === "book"
+                          ? "bg-white/[0.1] text-white font-medium"
+                          : "text-[#7e8192] hover:text-white"
+                      }`}
+                    >
+                      Order Book
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBookTab("trades")}
+                      className={`flex-1 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                        bookTab === "trades"
+                          ? "bg-white/[0.1] text-white font-medium"
+                          : "text-[#7e8192] hover:text-white"
+                      }`}
+                    >
+                      Trades
+                    </button>
+                  </div>
+
+                  {bookTab === "book" ? (
+                    <div className="flex-1 min-h-0 flex flex-col font-mono text-[11px] tabular-nums overflow-hidden">
+                      <div className="grid grid-cols-2 px-2.5 py-1 text-[10px] text-[#666a7c] border-b border-white/[0.04]">
+                        <span>Price (USDC)</span>
+                        <span className="text-right">Size ({baseSymbol})</span>
+                      </div>
+
+                      {/* Asks */}
+                      <div className="flex-1 flex flex-col justify-end overflow-hidden py-0.5">
+                        {asksDisplay.map((lvl, idx) => (
+                          <button
+                            key={`a-${idx}`}
+                            type="button"
+                            onClick={() => {
+                              setOrderType("LIMIT");
+                              setLimitPrice(String(lvl.price));
+                            }}
+                            className="relative w-full grid grid-cols-2 px-2.5 py-[2.5px] hover:bg-white/[0.05] text-left cursor-pointer"
+                          >
+                            <div
+                              className="absolute right-0 top-0 bottom-0 bg-[#ff335c]/14 pointer-events-none"
+                              style={{
+                                width: `${Math.min(100, (lvl.total / maxBookTotal) * 100)}%`,
+                              }}
+                            />
+                            <span className="relative text-[#ff335c]">
+                              {fmtBookPrice(lvl.price, priceDecimals)}
+                            </span>
+                            <span className="relative text-right text-[#c7cbd6]">
+                              {fmtNum(lvl.size, 4)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Mid Price Divider */}
+                      <div className="shrink-0 px-2.5 py-1.5 border-y border-white/[0.07] bg-[#0b0d15] flex items-center">
+                        <span className="text-[13px] font-bold text-white">
+                          {fmtMarketPrice(livePrice, priceDecimals)}
+                        </span>
+                      </div>
+
+                      {/* Bids */}
+                      <div className="flex-1 flex flex-col overflow-hidden py-0.5">
+                        {bidsDisplay.map((lvl, idx) => (
+                          <button
+                            key={`b-${idx}`}
+                            type="button"
+                            onClick={() => {
+                              setOrderType("LIMIT");
+                              setLimitPrice(String(lvl.price));
+                            }}
+                            className="relative w-full grid grid-cols-2 px-2.5 py-[2.5px] hover:bg-white/[0.05] text-left cursor-pointer"
+                          >
+                            <div
+                              className="absolute right-0 top-0 bottom-0 bg-[#3cffb2]/14 pointer-events-none"
+                              style={{
+                                width: `${Math.min(100, (lvl.total / maxBookTotal) * 100)}%`,
+                              }}
+                            />
+                            <span className="relative text-[#3cffb2]">
+                              {fmtBookPrice(lvl.price, priceDecimals)}
+                            </span>
+                            <span className="relative text-right text-[#c7cbd6]">
+                              {fmtNum(lvl.size, 4)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex-1 overflow-y-auto font-mono text-[11px] tabular-nums">
+                      <div className="grid grid-cols-[1fr_0.95fr_0.65fr] px-2.5 py-1 text-[10px] text-[#666a7c] border-b border-white/[0.04]">
+                        <span>Price</span>
+                        <span className="text-right">{isSpot ? "Value" : "Size"}</span>
+                        <span className="text-right">Time</span>
+                      </div>
+                      {trades.map((tr) => {
+                        const isFresh = freshTradeIds.has(tr.tradeId);
+                        const tradeUsd = tr.usdAmount > 0 ? tr.usdAmount : tr.price * tr.size;
+                        return (
+                          <div
+                            key={tr.tradeId}
+                            className={`grid grid-cols-[1fr_0.95fr_0.65fr] px-2.5 py-1 border-b border-white/[0.03] ${
+                              isFresh
+                                ? tr.side === "BUY"
+                                  ? "animate-trade-buy"
+                                  : "animate-trade-sell"
+                                : ""
+                            }`}
+                          >
+                            <span
+                              className={
+                                tr.side === "BUY" ? "text-[#3cffb2]" : "text-[#ff335c]"
+                              }
+                            >
+                              {fmtBookPrice(tr.price, priceDecimals)}
+                            </span>
+                            <span className="text-right text-[#c7cbd6] whitespace-nowrap">
+                              {isSpot ? fmtTradeValue(tradeUsd) : fmtNum(tr.size, 3)}
+                            </span>
+                            <span className="text-right text-[#6d7184]">
+                              {fmtAgo(tr.timestamp)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                      {trades.length === 0 && (
+                        <div className="py-8 text-center text-[11.5px] text-[#666a7c]">
+                          Waiting for live fills...
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* VERTICAL RESIZE HANDLE */}
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize bottom panel"
+          onPointerDown={startResizeBottom}
+          className={`shrink-0 h-[5px] border-t border-white/[0.07] bg-[#08090e] hover:bg-[#45f3ff]/25 cursor-row-resize flex items-center justify-center transition-colors ${
+            isResizingBottom ? "bg-[#45f3ff]/35" : ""
+          }`}
+        >
+          <span className="w-8 h-[2px] rounded-full bg-white/15" />
+        </div>
+
+        {/* BOTTOM POSITIONS / BALANCES / ORDER HISTORY DOCK */}
+        <div
+          style={{ height: bottomHeight }}
+          className="shrink-0 bg-[#08090e] flex flex-col min-h-[120px]"
+        >
+          <div className="shrink-0 h-9 px-3 border-b border-white/[0.06] flex items-center justify-between font-mono text-[12px]">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setBottomTab("positions")}
+                className={`px-2.5 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                  bottomTab === "positions"
+                    ? "bg-white/[0.1] text-white font-medium"
+                    : "text-[#7e8192] hover:text-white"
+                }`}
+              >
+                Positions ({livePositions.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setBottomTab("balances")}
+                className={`px-2.5 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                  bottomTab === "balances"
+                    ? "bg-white/[0.1] text-white font-medium"
+                    : "text-[#7e8192] hover:text-white"
+                }`}
+              >
+                Balances
+              </button>
+              <button
+                type="button"
+                onClick={() => setBottomTab("orders")}
+                className={`px-2.5 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                  bottomTab === "orders"
+                    ? "bg-white/[0.1] text-white font-medium"
+                    : "text-[#7e8192] hover:text-white"
+                }`}
+              >
+                Order History ({portfolio?.recentOrders.length ?? 0})
+              </button>
+            </div>
+
+            {walletAddress && portfolio && (
+              <div className="hidden sm:flex items-center gap-4 text-[11.5px] text-[#8a8f9e] tabular-nums">
+                <span>
+                  Core USDC:{" "}
+                  <strong className="text-white">{fmtPanelUsd(availableUsdc)}</strong>
+                </span>
+                {livePositions.length > 0 && (
+                  <span>
+                    uPnL:{" "}
+                    <strong
+                      className={
+                        totalLiveUnrealizedPnl >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                      }
+                    >
+                      {totalLiveUnrealizedPnl > 0 ? "+" : ""}
+                      {fmtPanelUsd(totalLiveUnrealizedPnl)}
+                    </strong>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex-1 overflow-auto font-mono text-[12px] tabular-nums">
+            {!walletAddress ? (
+              <div className="h-full flex flex-col items-center justify-center gap-2 py-4">
+                <DotMatrixIcon variant="disconnected" size={32} accentColor="#ffffff" />
+                <div className="font-mono text-[11px] tracking-widest text-[#8a8f9e] uppercase">
+                  Connect wallet to view positions &amp; trade Lighter Core
+                </div>
+                <button
+                  type="button"
+                  onClick={onConnectWallet}
+                  className="mt-0.5 px-3.5 py-1.5 bg-[#f5f5f5] hover:bg-white text-[#06060c] text-[12px] font-semibold rounded-[3px] active:scale-[0.96] transition-transform cursor-pointer"
+                >
+                  Connect Wallet
+                </button>
+              </div>
+            ) : bottomTab === "positions" ? (
+              <table className="w-full min-w-[640px] text-left border-collapse">
+                <thead>
+                  <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
+                    <th className="py-2 pl-3.5 pr-2 font-normal">Market</th>
+                    <th className="py-2 px-2 font-normal">Size</th>
+                    <th className="py-2 px-2 font-normal">Entry</th>
+                    <th className="py-2 px-2 font-normal">Price / Liq</th>
+                    <th className="py-2 px-2 font-normal">Unrealized PnL</th>
+                    <th className="py-2 pl-2 pr-3.5 font-normal text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.04]">
+                  {livePositions.map((pos) => (
+                    <tr
+                      key={`${pos.marketKind}-${pos.marketId}`}
+                      onClick={() => onSelectMarket(pos.marketId, pos.marketKind)}
+                      className="hover:bg-white/[0.03] cursor-pointer transition-colors"
+                    >
+                      <td className="py-2 pl-3.5 pr-2">
+                        <div className="flex items-center gap-2">
+                          <MarketAvatar
+                            symbol={pos.symbol}
+                            kind={pos.marketKind}
+                            size={20}
+                            priority
+                          />
+                          <span
+                            className={`font-semibold ${
+                              pos.side === "SHORT"
+                                ? "text-[#ff335c]"
+                                : pos.side === "SPOT"
+                                  ? "text-[#f5c95c]"
+                                  : "text-[#3cffb2]"
+                            }`}
+                          >
+                            {pos.side === "SPOT"
+                              ? pos.symbol.split("/")[0]
+                              : `${pos.symbol} ${pos.side} ${pos.leverage}x`}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-2 px-2 text-white">
+                        {fmtNum(pos.sizeBase, 4)} ({fmtUsd(pos.notionalUsd, true)})
+                      </td>
+                      <td className="py-2 px-2 text-[#a9aec0]">
+                        {fmtMarketPrice(pos.entryPrice)}
+                      </td>
+                      <td className="py-2 px-2 text-[#a9aec0]">
+                        {fmtMarketPrice(pos.markPrice)}
+                        {pos.liquidationPrice > 0
+                          ? ` / ${fmtMarketPrice(pos.liquidationPrice)}`
+                          : ""}
+                      </td>
+                      <td
+                        className={`py-2 px-2 font-semibold ${
+                          pos.unrealizedPnlUsd >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                        }`}
+                      >
+                        {pos.unrealizedPnlUsd > 0 ? "+" : ""}
+                        {fmtPanelUsd(pos.unrealizedPnlUsd)} ({fmtPctInt(pos.unrealizedPnlPct)})
+                      </td>
+                      <td
+                        className="py-2 pl-2 pr-3.5 text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => handleClose(pos.marketId, pos.marketKind, 50)}
+                            className="px-2 py-0.5 rounded-[2px] bg-white/[0.06] hover:bg-white/[0.12] text-[#d5d8e2] border border-white/[0.1] cursor-pointer text-[11px]"
+                          >
+                            50%
+                          </button>
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => handleClose(pos.marketId, pos.marketKind, 100)}
+                            className="px-2 py-0.5 rounded-[2px] bg-[#ff335c]/15 hover:bg-[#ff335c]/25 text-[#ff335c] border border-[#ff335c]/30 cursor-pointer text-[11px]"
+                          >
+                            {pos.marketKind === "SPOT" ? "Sell 100%" : "Close"}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                  {livePositions.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-7 text-center text-[#666a7c]">
+                        No open Lighter Core positions yet
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            ) : bottomTab === "balances" ? (
+              <table className="w-full min-w-[520px] text-left border-collapse">
+                <thead>
+                  <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
+                    <th className="py-2 pl-3.5 pr-2 font-normal">Account</th>
+                    <th className="py-2 px-2 font-normal">Available</th>
+                    <th className="py-2 px-2 font-normal">Margin / Holdings</th>
+                    <th className="py-2 pl-2 pr-3.5 font-normal text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.04]">
+                  <tr>
+                    <td className="py-2.5 pl-3.5 pr-2 text-white font-semibold">
+                      Lighter Core USDC
+                    </td>
+                    <td className="py-2.5 px-2 text-white">
+                      {fmtPanelUsd(portfolio?.coreTradingUsdc ?? 0)}
+                    </td>
+                    <td className="py-2.5 px-2 text-[#a9aec0]">
+                      Margin {fmtPanelUsd(portfolio?.totalMarginUsd ?? 0)} · Spot{" "}
+                      {fmtPanelUsd(portfolio?.totalSpotUsd ?? 0)}
+                    </td>
+                    <td className="py-2.5 pl-2 pr-3.5 text-right">
+                      <button
+                        type="button"
+                        onClick={onOpenBridge}
+                        className="px-2.5 py-1 rounded-[3px] bg-[#45f3ff]/12 hover:bg-[#45f3ff]/22 text-[#45f3ff] border border-[#45f3ff]/30 text-[11px] cursor-pointer"
+                      >
+                        Deposit / Bridge
+                      </button>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2.5 pl-3.5 pr-2 text-white font-semibold">
+                      Lighter EVM USDC
+                    </td>
+                    <td className="py-2.5 px-2 text-[#c7cbd6]">
+                      {fmtPanelUsd(portfolio?.evmTradingUsdc ?? 0)}
+                    </td>
+                    <td className="py-2.5 px-2 text-[#7e8192]">Cross-realm bridge ready</td>
+                    <td className="py-2.5 pl-2 pr-3.5 text-right">
+                      <button
+                        type="button"
+                        onClick={onOpenBridge}
+                        className="px-2.5 py-1 rounded-[3px] bg-white/[0.05] hover:bg-white/[0.1] text-[#d5d8e2] border border-white/[0.1] text-[11px] cursor-pointer"
+                      >
+                        Transfer
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            ) : (
+              <table className="w-full min-w-[580px] text-left border-collapse">
+                <thead>
+                  <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
+                    <th className="py-2 pl-3.5 pr-2 font-normal">Time</th>
+                    <th className="py-2 px-2 font-normal">Market</th>
+                    <th className="py-2 px-2 font-normal">Side</th>
+                    <th className="py-2 px-2 font-normal">Price</th>
+                    <th className="py-2 px-2 font-normal">Notional</th>
+                    <th className="py-2 pl-2 pr-3.5 font-normal text-right">Mode</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.04]">
+                  {(portfolio?.recentOrders ?? []).map((ord) => (
+                    <tr key={ord.id} className="hover:bg-white/[0.025]">
+                      <td className="py-1.5 pl-3.5 pr-2 text-[#7e8192]">
+                        {fmtAgo(ord.createdAt)}
+                      </td>
+                      <td className="py-1.5 px-2 text-white font-medium">{ord.symbol}</td>
+                      <td
+                        className={`py-1.5 px-2 font-semibold ${
+                          ord.side === "SHORT" || ord.side === "SELL"
+                            ? "text-[#ff335c]"
+                            : "text-[#3cffb2]"
+                        }`}
+                      >
+                        {ord.side} {ord.orderType}
+                      </td>
+                      <td className="py-1.5 px-2 text-[#d5d8e2]">
+                        {fmtMarketPrice(ord.price)}
+                      </td>
+                      <td className="py-1.5 px-2 text-[#d5d8e2]">
+                        {fmtUsd(ord.notionalUsd, true)}
+                      </td>
+                      <td className="py-1.5 pl-2 pr-3.5 text-right text-[10.5px] text-[#8a8f9e]">
+                        {ord.executionMode === "LIVE_LIGHTER_CORE" ? "LIVE L2" : "UNIFIED"}
+                      </td>
+                    </tr>
+                  ))}
+                  {(portfolio?.recentOrders.length ?? 0) === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-7 text-center text-[#666a7c]">
+                        No Core orders yet
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* RIGHT EXECUTION RAIL (Chainzy CoreRightPanel × LightFun obsidian terminal) */}
+      <aside className="w-full lg:w-[320px] xl:w-[340px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/[0.07] bg-[#090a10] flex flex-col min-h-0 overflow-hidden">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex flex-col gap-3">
+          {/* Order Type Tabs + 0% Fee Pill */}
+          <div className="flex items-center justify-between border-b border-white/[0.07] pb-2">
+            <div className="flex items-center gap-3 font-mono text-[12.5px]">
+              {(["MARKET", "LIMIT"] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setOrderType(t)}
+                  className={`relative pb-1 cursor-pointer transition-colors ${
+                    orderType === t
+                      ? "text-white font-semibold"
+                      : "text-[#7e8192] hover:text-white"
+                  }`}
+                >
+                  {t === "MARKET" ? "Market" : "Limit"}
+                  {orderType === t && (
+                    <span className="absolute left-0 right-0 -bottom-[9px] h-[2px] bg-[#45f3ff]" />
+                  )}
+                </button>
+              ))}
+            </div>
+
+            <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded-[3px] bg-[#3cffb2]/10 text-[#3cffb2] border border-[#3cffb2]/25">
+              0% FEE
+            </span>
+          </div>
+
+          {/* Side Segmented Toggle */}
+          <div className="grid grid-cols-2 gap-1.5 bg-[#06060c] p-1 rounded-[4px] border border-white/[0.07]">
+            <button
+              type="button"
+              onClick={() => setSide(isSpot ? "BUY" : "LONG")}
+              className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
+                side === "LONG" || side === "BUY"
+                  ? "bg-[#3cffb2] text-[#05060b]"
+                  : "text-[#8a8f9e] hover:text-white"
+              }`}
+            >
+              {isSpot ? "Buy" : "Long"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSide(isSpot ? "SELL" : "SHORT")}
+              className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
+                side === "SHORT" || side === "SELL"
+                  ? "bg-[#ff335c] text-white"
+                  : "text-[#8a8f9e] hover:text-white"
+              }`}
+            >
+              {isSpot ? "Sell" : "Short"}
+            </button>
+          </div>
+
+          {/* Limit Price Input */}
+          {orderType === "LIMIT" && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-mono text-[#7e8192]">
+                <span>Limit Price (USDC)</span>
+                {livePrice > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setLimitPrice(String(livePrice))}
+                    className="text-[#45f3ff] hover:underline cursor-pointer"
+                  >
+                    Mid
+                  </button>
+                )}
+              </div>
+              <input
+                type="number"
+                step="any"
+                value={limitPrice}
+                onChange={(e) => setLimitPrice(e.target.value)}
+                placeholder={livePrice > 0 ? String(livePrice) : "0.00"}
+                className="w-full h-10 px-3 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus:border-[#45f3ff]/55 outline-none font-mono text-[13.5px] text-white tabular-nums"
+              />
+            </div>
+          )}
+
+          {/* Amount / Margin Input */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] font-mono text-[#7e8192]">
+              <span>
+                {isSpot && side === "SELL"
+                  ? `Amount (${baseSymbol})`
+                  : isSpot
+                    ? "Amount (USDC)"
+                    : "Margin (USDC)"}
+              </span>
+              <span className="tabular-nums">
+                Avail:{" "}
+                <strong className="text-white">
+                  {isSpot && side === "SELL" && activePosition
+                    ? `${fmtNum(activePosition.sizeBase, 4)} ${baseSymbol}`
+                    : fmtPanelUsd(availableUsdc)}
+                </strong>
+              </span>
+            </div>
+
+            <div className="relative flex items-center">
+              <input
+                type="number"
+                step="any"
+                value={amountInput}
+                onChange={(e) => setAmountInput(e.target.value)}
+                className="w-full h-11 pl-3 pr-14 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus:border-[#45f3ff]/55 outline-none font-mono text-[15px] font-semibold text-white tabular-nums"
+              />
+              <span className="absolute right-3 font-mono text-[11.5px] text-[#7e8192] pointer-events-none">
+                {isSpot && side === "SELL" ? baseSymbol : "USDC"}
+              </span>
+            </div>
+
+            {/* Quick USD / Percent Presets */}
+            <div className="grid grid-cols-4 gap-1 font-mono text-[11px]">
+              {!(isSpot && side === "SELL") && availableUsdc <= 0
+                ? QUICK_AMOUNTS.map((usd) => (
+                    <button
+                      key={usd}
+                      type="button"
+                      onClick={() => setAmountInput(String(usd))}
+                      className={`h-7 rounded-[3px] border cursor-pointer transition-colors ${
+                        Number(amountInput) === usd
+                          ? "bg-[#45f3ff]/15 border-[#45f3ff]/40 text-[#45f3ff]"
+                          : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.07] text-[#c7cbd6]"
+                      }`}
+                    >
+                      ${usd}
+                    </button>
+                  ))
+                : [25, 50, 75, 100].map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => {
+                        if (isSpot && side === "SELL" && activePosition) {
+                          setAmountInput(
+                            String(Number((activePosition.sizeBase * (pct / 100)).toFixed(6))),
+                          );
+                        } else if (availableUsdc > 0) {
+                          setAmountInput(String(Math.floor(availableUsdc * (pct / 100))));
+                        }
+                      }}
+                      className="h-7 rounded-[3px] bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07] text-[#c7cbd6] cursor-pointer transition-colors"
+                    >
+                      {pct === 100 ? "MAX" : `${pct}%`}
+                    </button>
+                  ))}
+            </div>
+          </div>
+
+          {/* Leverage Slider (Perps only) */}
+          {!isSpot && (
+            <div className="space-y-1.5 pt-0.5">
+              <div className="flex items-center justify-between font-mono text-[11.5px]">
+                <span className="text-[#7e8192]">Leverage</span>
+                <span className="text-[#45f3ff] font-bold tabular-nums">{leverage}x</span>
+              </div>
+              <input
+                type="range"
+                min={1}
+                max={maxLev}
+                step={1}
+                value={leverage}
+                onChange={(e) => setLeverage(Number(e.target.value))}
+                className="w-full accent-[#45f3ff] cursor-pointer"
+              />
+              <div className="flex items-center justify-between font-mono text-[10.5px] text-[#666a7c]">
+                {leveragePresets.map((lv) => (
+                  <button
+                    key={lv}
+                    type="button"
+                    onClick={() => setLeverage(lv)}
+                    className={`px-1 py-0.5 rounded-[2px] cursor-pointer transition-colors ${
+                      leverage === lv ? "text-[#45f3ff] font-semibold" : "hover:text-white"
+                    }`}
+                  >
+                    {lv}x
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Order Summary Card */}
+          <div className="p-2.5 rounded-[4px] bg-[#06060c] border border-white/[0.07] font-mono text-[11.5px] space-y-1.5 text-[#8a8f9e] tabular-nums">
+            <div className="flex justify-between">
+              <span>Est. Price</span>
+              <span className="text-white font-medium">
+                {fmtMarketPrice(execPx, priceDecimals)}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span>Order Size</span>
+              <span className="text-white">
+                {fmtNum(estSizeBase, 4)} {baseSymbol} ({fmtUsd(estNotional, true)})
+              </span>
+            </div>
+            {!isSpot && estLiqPrice > 0 && (
+              <div className="flex justify-between">
+                <span>Est. Liq. Price</span>
+                <span className="text-[#f5c95c]">
+                  {fmtMarketPrice(estLiqPrice, priceDecimals)}
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between">
+              <span>Lighter Core Fee</span>
+              <span className="text-[#3cffb2]">0.00%</span>
+            </div>
+          </div>
+
+          {/* Primary Machined Execution CTA */}
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={handleSubmitOrder}
+            className={`trade-cta-btn h-11 rounded-[4px] font-mono text-[13px] font-bold cursor-pointer disabled:opacity-50 ${
+              !walletAddress
+                ? "trade-cta-connect"
+                : side === "SHORT" || side === "SELL"
+                  ? "trade-cta-sell"
+                  : "trade-cta-buy"
+            }`}
+          >
+            <span className="relative z-10">
+              {!walletAddress
+                ? "Connect Wallet"
+                : submitting
+                  ? "Executing..."
+                  : `${side} ${displayName}`}
+            </span>
+          </button>
+        </div>
+
+        {/* Pinned Bottom Account Funds Summary (Chainzy TradeFundsSummaryRows style) */}
+        <div className="shrink-0 border-t border-white/[0.07] bg-[#07080e] px-3.5 py-3 space-y-2.5 font-mono text-[11.5px] tabular-nums">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[#8a8f9e]">
+              <span>Core Available</span>
+              <span className="text-white font-semibold">{fmtPanelUsd(availableUsdc)}</span>
+            </div>
+            <div className="flex items-center justify-between text-[#8a8f9e]">
+              <span>Margin Used</span>
+              <span className="text-[#d5d8e2]">
+                {fmtPanelUsd(portfolio?.totalMarginUsd ?? 0)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[#8a8f9e]">
+              <span>Unrealized PnL</span>
+              <span
+                className={
+                  totalLiveUnrealizedPnl > 0
+                    ? "text-[#3cffb2] font-semibold"
+                    : totalLiveUnrealizedPnl < 0
+                      ? "text-[#ff335c] font-semibold"
+                      : "text-[#8a8f9e]"
+                }
+              >
+                {totalLiveUnrealizedPnl > 0 ? "+" : ""}
+                {fmtPanelUsd(totalLiveUnrealizedPnl)}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenBridge}
+            className="w-full h-8 rounded-[4px] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-[12px] font-medium text-white active:scale-[0.98] transition-[background-color,transform] cursor-pointer"
+          >
+            Deposit / Bridge USDC
+          </button>
+        </div>
+      </aside>
+    </div>
+  );
+};

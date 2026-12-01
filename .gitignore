@@ -1,0 +1,32 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+.turbo/
+
+# Secrets & environment files (NEVER commit)
+.env
+.env.*
+*.key
+*.pem
+*.p12
+
+# Local SQLite databases & runtime data
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+apps/api/data/
+apps/api/bin/
+
+# Solidity build artifacts & caches
+packages/contracts/artifacts/
+packages/contracts/cache/
+packages/contracts/typechain-types/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

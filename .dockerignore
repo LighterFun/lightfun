@@ -1,0 +1,10 @@
+node_modules
+dist
+apps/api/data
+apps/api/bin
+packages/contracts/artifacts
+.git
+*.log
+.env
+.env.local
+.env.*.local

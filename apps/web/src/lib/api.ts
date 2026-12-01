@@ -1,0 +1,338 @@
+import type {
+  CoreOrderRecord,
+  CorePortfolio,
+  CreateAuctionInput,
+  CreateLaunchInput,
+  DepositIntentResult,
+  DepositNetwork,
+  EvmMigrationSnapshot,
+  LaunchDetail,
+  LaunchMode,
+  LaunchToken,
+  LaunchTrade,
+  LighterCandle,
+  LighterPerpMarket,
+  LighterSpotMarket,
+  LivePerpTelemetry,
+  MarketTrade,
+  OrderBookSnapshot,
+  PreparedWebTrade,
+  QuoteResult,
+  TickerAuction,
+  TradeRequestInput,
+  VaultPoolStatus,
+} from "@lighter-pad/shared";
+
+export const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
+
+function getTelegramInitData(): string {
+  try {
+    const tg = (window as unknown as { Telegram?: { WebApp?: { initData?: string } } }).Telegram;
+    return tg?.WebApp?.initData?.trim() || "";
+  } catch {
+    return "";
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const tgInitData = getTelegramInitData();
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      ...(tgInitData ? { "X-Telegram-Init-Data": tgInitData } : {}),
+      ...(init?.headers || {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  service: string;
+  ts: number;
+  lighterSync: {
+    source: string;
+    perpsCount: number;
+    spotsCount: number;
+    wsConnected?: boolean;
+    watchedMarkets?: number;
+    candleMarketsCached?: number;
+    lastSyncedAt: number;
+    lastError: string | null;
+  };
+  evm: {
+    configured: boolean;
+    reachable: boolean;
+    chainId: number;
+    latestBlock: number | null;
+    rpcUrl?: string;
+    explorerUrl?: string;
+    faucetUrl?: string;
+    mode: "DEVNET_RPC_LIVE" | "BACKEND_FIRST_LOCAL";
+  };
+}
+
+export interface LaunchListItem extends LaunchToken {
+  livePerpTelemetry: LivePerpTelemetry | null;
+}
+
+export interface WalletOverviewResponse {
+  address: string;
+  lighterCore: {
+    tradingUsdc: number;
+    totalCoreUsdc: number;
+    coreTokensValue: number;
+    onChain: {
+      found: boolean;
+      source: string;
+      accountIndex: number;
+      availableUsdc: number;
+      collateralUsdc: number;
+      totalAssetValue: number;
+    };
+  };
+  lighterEvm: {
+    tradingUsdc: number;
+    totalEvmUsdc: number;
+    evmTokensValue: number;
+    onChain: {
+      reachable: boolean;
+      eth: number;
+      wUsdc: number;
+    };
+  };
+  totalPositionsUsdc: number;
+  totalUnrealizedPnl: number;
+  totalRealizedPnl: number;
+  totalClaimableUsdc: number;
+  totalNetWorthUsdc: number;
+  openOrdersCount: number;
+}
+
+export const api = {
+  health: () => request<HealthResponse>("/api/health"),
+
+  markets: (params?: { type?: "perp" | "spot"; category?: string; search?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.type) sp.set("type", params.type);
+    if (params?.category) sp.set("category", params.category);
+    if (params?.search) sp.set("search", params.search);
+    const qs = sp.toString();
+    return request<{
+      status: HealthResponse["lighterSync"];
+      perps: LighterPerpMarket[];
+      spots: LighterSpotMarket[];
+    }>(`/api/markets${qs ? `?${qs}` : ""}`);
+  },
+
+  marketCandles: async (
+    marketId: number,
+    resolution: "1m" | "5m" | "15m" | "1h" | "4h" | "1d",
+    countBack = 300,
+    endTs?: number,
+  ): Promise<LighterCandle[]> => {
+    const sp = new URLSearchParams({
+      resolution,
+      countBack: String(countBack),
+    });
+    if (typeof endTs === "number" && Number.isFinite(endTs) && endTs > 0) {
+      sp.set("endTs", String(Math.floor(endTs)));
+    }
+    const res = await fetch(
+      `${API_BASE}/api/markets/${encodeURIComponent(String(marketId))}/candles?${sp.toString()}`,
+    );
+    if (!res.ok) {
+      throw new Error(`Candles request failed (${res.status})`);
+    }
+    const data = (await res.json()) as { candles?: LighterCandle[] };
+    return Array.isArray(data.candles) ? data.candles : [];
+  },
+
+  marketCandlesBundle: async (
+    marketId: number,
+    countBack = 400,
+  ): Promise<Partial<Record<"1m" | "5m" | "15m" | "1h" | "4h" | "1d", LighterCandle[]>>> => {
+    const res = await fetch(
+      `${API_BASE}/api/markets/${encodeURIComponent(String(marketId))}/candles/bundle?countBack=${encodeURIComponent(String(countBack))}`,
+    );
+    if (!res.ok) {
+      throw new Error(`Candles bundle failed (${res.status})`);
+    }
+    const data = (await res.json()) as {
+      timeframes?: Partial<Record<"1m" | "5m" | "15m" | "1h" | "4h" | "1d", LighterCandle[]>>;
+    };
+    return data.timeframes ?? {};
+  },
+
+  marketDetail: (marketId: number) =>
+    request<{
+      marketId: number;
+      kind: "PERP" | "SPOT";
+      perp: LighterPerpMarket | null;
+      spot: LighterSpotMarket | null;
+      orderBook: OrderBookSnapshot;
+      trades: MarketTrade[];
+    }>(`/api/markets/${encodeURIComponent(String(marketId))}`),
+
+  corePortfolio: (address: string) =>
+    request<CorePortfolio>(`/api/core/portfolio/${encodeURIComponent(address)}`),
+
+  coreOrder: (body: {
+    address: string;
+    marketId: number;
+    marketKind?: "PERP" | "SPOT";
+    side: "LONG" | "SHORT" | "BUY" | "SELL";
+    orderType?: "MARKET" | "LIMIT";
+    amountUsd?: number;
+    sizeBase?: number;
+    price?: number;
+    leverage?: number;
+    reduceOnly?: boolean;
+  }) =>
+    request<{ order: CoreOrderRecord; portfolio: CorePortfolio }>("/api/core/order", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  coreClose: (body: {
+    address: string;
+    marketId: number;
+    marketKind: "PERP" | "SPOT";
+    pct: number;
+  }) =>
+    request<{ order: CoreOrderRecord; portfolio: CorePortfolio }>("/api/core/close", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  bridgeNetworks: () =>
+    request<{
+      networks: DepositNetwork[];
+      l1BridgeContract: string;
+      evmInteropMgr: string;
+      evmChainId: number;
+      wUsdcAddress: string;
+    }>("/api/bridge/networks"),
+
+  bridgeDepositIntent: (body: { chainId: string; fromAddress: string; amountUsdc: number }) =>
+    request<DepositIntentResult>("/api/bridge/deposit-intent", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  bridgeCoreRoute: (body: {
+    address: string;
+    fromRoute: "PERPS" | "SPOT";
+    toRoute: "PERPS" | "SPOT";
+    amountUsdc: number;
+  }) =>
+    request<{ txHash: string; executionMode: string; amountUsdc: number; feeUsdc: number }>(
+      "/api/bridge/core-route",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+
+  bridgeWithdrawL1: (body: { address: string; route: "PERPS" | "SPOT"; amountUsdc: number }) =>
+    request<{ txHash: string; executionMode: string }>("/api/bridge/withdraw-l1", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  faucetTopUp: (address: string) =>
+    request<{ addedEvmUsdc: number; addedCoreUsdc: number; wallet: WalletOverviewResponse }>(
+      `/api/wallets/${encodeURIComponent(address)}/faucet`,
+      { method: "POST" },
+    ),
+
+  listLaunches: (params?: { mode?: LaunchMode | "ALL"; search?: string; sort?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.mode && params.mode !== "ALL") sp.set("mode", params.mode);
+    if (params?.search) sp.set("search", params.search);
+    if (params?.sort) sp.set("sort", params.sort);
+    const qs = sp.toString();
+    return request<{ items: LaunchListItem[] }>(`/api/launches${qs ? `?${qs}` : ""}`);
+  },
+
+  getLaunch: (id: string) => request<LaunchDetail>(`/api/launches/${encodeURIComponent(id)}`),
+
+  createLaunch: (body: CreateLaunchInput) =>
+    request<LaunchDetail>("/api/launches", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  quote: (id: string, side: "BUY" | "SELL", amount: number) =>
+    request<QuoteResult>(
+      `/api/launches/${encodeURIComponent(id)}/quote?side=${side}&amount=${encodeURIComponent(String(amount))}`,
+    ),
+
+  trade: (id: string, body: TradeRequestInput) =>
+    request<{ trade: LaunchTrade; launch: LaunchDetail }>(`/api/launches/${encodeURIComponent(id)}/trade`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  prepareTrade: (id: string, body: { traderAddress: string; amountUsdc: number }) =>
+    request<PreparedWebTrade>(`/api/launches/${encodeURIComponent(id)}/trade/prepare`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  submitSignedTrade: (
+    id: string,
+    body: { intentId: string; l1Sig?: string; signedTxInfo?: string },
+  ) =>
+    request<{ trade: LaunchTrade; launch: LaunchDetail }>(
+      `/api/launches/${encodeURIComponent(id)}/trade/submit`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+
+  migrationSnapshot: (id: string) =>
+    request<EvmMigrationSnapshot>(`/api/launches/${encodeURIComponent(id)}/migration-snapshot`),
+
+  vaultsStatus: () => request<VaultPoolStatus>("/api/vaults/status"),
+
+  claimRewards: (id: string, holderAddress: string) =>
+    request<{
+      claimedUsdc: number;
+      claimedUnits: number;
+      rewardSymbol: string;
+      txHash: string;
+    }>(`/api/launches/${encodeURIComponent(id)}/rewards/claim`, {
+      method: "POST",
+      body: JSON.stringify({ holderAddress }),
+    }),
+
+  listAuctions: () => request<{ items: TickerAuction[] }>("/api/auctions"),
+
+  createAuction: (body: CreateAuctionInput) =>
+    request<TickerAuction>("/api/auctions", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  claimAuction: (id: string, bidderAddress: string) =>
+    request<TickerAuction>(`/api/auctions/${encodeURIComponent(id)}/claim`, {
+      method: "POST",
+      body: JSON.stringify({ bidderAddress }),
+    }),
+
+  walletBalances: (address: string) =>
+    request<WalletOverviewResponse>(`/api/wallets/${encodeURIComponent(address)}/balances`),
+
+  bridgeUsdc: (address: string, fromRealm: "LIGHTER_CORE" | "LIGHTER_EVM", toRealm: "LIGHTER_CORE" | "LIGHTER_EVM", amountUsdc: number) =>
+    request<{ wallet: WalletOverviewResponse }>(`/api/wallets/${encodeURIComponent(address)}/bridge`, {
+      method: "POST",
+      body: JSON.stringify({ fromRealm, toRealm, amountUsdc }),
+    }),
+};

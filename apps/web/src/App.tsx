@@ -1,0 +1,1251 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  LaunchDetail,
+  LaunchMode,
+  LighterPerpMarket,
+  LighterSpotMarket,
+} from "@lighter-pad/shared";
+import { BridgeModal } from "./components/BridgeModal";
+import { CoreMarketTerminal } from "./components/CoreMarketTerminal";
+import { IgnitionBanner, type EcosystemRealm } from "./components/IgnitionBanner";
+import { LaunchStudio } from "./components/LaunchStudio";
+import type { MatrixPulseSignal } from "./components/LighterMatrixCanvas";
+import { LiveTradeStrip, type TapeEntry } from "./components/LiveTradeStrip";
+import { preloadMarketAvatars, type MarketAvatarDescriptor } from "./components/MarketAvatar";
+import {
+  MarketsTerminal,
+  type EvmSubFilter,
+  type GradFilter,
+  type MarketSortOption,
+  type QuickBuyPreset,
+  type RowFlashState,
+} from "./components/MarketsTerminal";
+import { DotMatrixIcon } from "./components/DotMatrixIcon";
+import { ToastStack, type ToastItem, type ToastKind } from "./components/ToastStack";
+import { TokenTerminal } from "./components/TokenTerminal";
+import { api, type HealthResponse, type LaunchListItem } from "./lib/api";
+import { prefetchMarketBundle, prefetchMarketCandles } from "./lib/candleCache";
+import { fmtNum, fmtUsd, shortAddr } from "./lib/format";
+import { topicStream } from "./lib/stream";
+
+type View = "MARKETS" | "LAUNCH" | "TOKEN" | "CORE_TERMINAL";
+
+const LEGACY_DEMO_WALLET = "0x71c7656ec7ab88b098defb751b7401b5f6d8976f";
+const BAR_CONTAINER = "w-full px-3";
+const PINNED_FOOTER_SYMBOLS = ["LIT", "BTC", "ETH"] as const;
+const DEFAULT_TRADE_SYMBOL = "BTC";
+const DEFAULT_TRADE_MARKET_ID = 1;
+
+function parseTokenRouteFromPathname(pathname: string): string | null {
+  const seg = pathname.replace(/^\/+|\/+$/g, "");
+  if (/^0x[a-fA-F0-9]{6,}$/.test(seg) || /^lnch_[a-zA-Z0-9_-]+$/.test(seg)) {
+    return seg;
+  }
+  return null;
+}
+
+interface ParsedCoreRoute {
+  kind: "PERP" | "SPOT";
+  symbol: string;
+  marketId?: number;
+}
+
+function buildCanonicalTradePath(kind: "PERP" | "SPOT", symbol: string, quote = "USDC"): string {
+  const cleanSym = encodeURIComponent(symbol.trim());
+  if (kind === "SPOT") {
+    const cleanQuote = encodeURIComponent((quote || "USDC").trim());
+    return `/trade/${cleanSym}/${cleanQuote}`;
+  }
+  return `/trade/${cleanSym}`;
+}
+
+function parseCoreMarketRoute(pathname: string, search = ""): ParsedCoreRoute | null {
+  const parts = pathname
+    .replace(/^\/+|\/+$/g, "")
+    .split("/")
+    .filter(Boolean);
+
+  if (parts.length === 1 && parts[0].toLowerCase() === "trade") {
+    return { kind: "PERP", symbol: DEFAULT_TRADE_SYMBOL, marketId: DEFAULT_TRADE_MARKET_ID };
+  }
+  if (parts.length === 2 && parts[0].toLowerCase() === "trade") {
+    const seg = decodeURIComponent(parts[1]);
+    const lower = seg.toLowerCase();
+    if (lower === "perp" || lower === "perps") {
+      return { kind: "PERP", symbol: DEFAULT_TRADE_SYMBOL, marketId: DEFAULT_TRADE_MARKET_ID };
+    }
+    if (lower === "spot") {
+      return { kind: "SPOT", symbol: "LIT" };
+    }
+    return { kind: "PERP", symbol: seg.toUpperCase() };
+  }
+  if (parts.length === 3 && parts[0].toLowerCase() === "trade") {
+    const seg1 = decodeURIComponent(parts[1]);
+    const seg2 = decodeURIComponent(parts[2]);
+    const lower1 = seg1.toLowerCase();
+    // Legacy aliases: /trade/perp/:symbol and /trade/spot/:symbol
+    if (lower1 === "perp" || lower1 === "perps") {
+      return { kind: "PERP", symbol: seg2.toUpperCase() };
+    }
+    if (lower1 === "spot") {
+      return { kind: "SPOT", symbol: seg2.toUpperCase() };
+    }
+    // Canonical Spot route: /trade/{BASE}/{QUOTE} (e.g. /trade/LIT/USDC)
+    return { kind: "SPOT", symbol: seg1.toUpperCase() };
+  }
+  if (parts.length === 2 && (parts[0].toLowerCase() === "perp" || parts[0].toLowerCase() === "spot") && parts[1]) {
+    return {
+      kind: parts[0].toLowerCase() === "spot" ? "SPOT" : "PERP",
+      symbol: decodeURIComponent(parts[1]).toUpperCase(),
+    };
+  }
+
+  if (search) {
+    const sp = new URLSearchParams(search);
+    const mStr = sp.get("market");
+    const kindParam = (sp.get("kind") || "").toLowerCase();
+    const symParam = (sp.get("sym") || "").trim().toUpperCase();
+    if (mStr || symParam) {
+      const mid = mStr ? Number.parseInt(mStr, 10) : NaN;
+      return {
+        kind: kindParam === "spot" ? "SPOT" : "PERP",
+        symbol: symParam || DEFAULT_TRADE_SYMBOL,
+        marketId: Number.isFinite(mid) && mid >= 0 ? mid : undefined,
+      };
+    }
+  }
+
+  return null;
+}
+
+function isTokenGraduated(item: LaunchListItem): boolean {
+  return item.graduated || (item.realUsdcReserve / Math.max(1, item.graduationTargetUsdc)) * 100 >= 100;
+}
+
+declare global {
+  interface Window {
+    ethereum?: {
+      request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+    };
+  }
+}
+
+export const App: React.FC = () => {
+  const initialRouteParam =
+    typeof window !== "undefined" ? parseTokenRouteFromPathname(window.location.pathname) : null;
+  const initialCoreRoute =
+    typeof window !== "undefined"
+      ? parseCoreMarketRoute(window.location.pathname, window.location.search)
+      : null;
+
+  const [view, setView] = useState<View>(
+    initialRouteParam ? "TOKEN" : initialCoreRoute ? "CORE_TERMINAL" : "MARKETS",
+  );
+  const [realm, setRealm] = useState<EcosystemRealm>("EVM");
+  const [routeTokenParam, setRouteTokenParam] = useState<string | null>(initialRouteParam);
+  const [routeCoreParam, setRouteCoreParam] = useState<ParsedCoreRoute | null>(
+    initialCoreRoute,
+  );
+  const [selectedCoreMarket, setSelectedCoreMarket] = useState<{
+    marketId: number;
+    kind: "PERP" | "SPOT";
+  } | null>(
+    initialCoreRoute && initialCoreRoute.marketId !== undefined
+      ? { marketId: initialCoreRoute.marketId, kind: initialCoreRoute.kind }
+      : null,
+  );
+  const [bridgeOpen, setBridgeOpen] = useState(false);
+  const [selectedLaunchId, setSelectedLaunchId] = useState<string | null>(null);
+  const [launchInitialMode, setLaunchInitialMode] = useState<LaunchMode>("EVM_PERP_BACKED");
+  const [walletAddress, setWalletAddress] = useState<string | null>(() => {
+    const saved = localStorage.getItem("lighterpad_wallet");
+    if (!saved || saved.toLowerCase() === LEGACY_DEMO_WALLET) {
+      localStorage.removeItem("lighterpad_wallet");
+      return null;
+    }
+    return saved;
+  });
+
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [perps, setPerps] = useState<LighterPerpMarket[]>([]);
+  const [spots, setSpots] = useState<LighterSpotMarket[]>([]);
+  const [launches, setLaunches] = useState<LaunchListItem[]>([]);
+  const [priceChanges, setPriceChanges] = useState<Record<string, number>>({});
+  const [tape, setTape] = useState<TapeEntry[]>([]);
+
+  const [evmFilter, setEvmFilter] = useState<EvmSubFilter>("ALL");
+  const [gradFilter, setGradFilter] = useState<GradFilter>("ALL");
+  const [sortBy, setSortBy] = useState<MarketSortOption>("mcap");
+  const [search, setSearch] = useState("");
+  const [quickPreset, setQuickPreset] = useState<QuickBuyPreset>(() => {
+    const saved = Number(localStorage.getItem("lighterpad_quick_buy"));
+    return Number.isFinite(saved) && saved > 0 ? saved : 250;
+  });
+
+  const handleQuickPresetChange = useCallback((next: QuickBuyPreset) => {
+    if (!Number.isFinite(next) || next <= 0) return;
+    setQuickPreset(next);
+    localStorage.setItem("lighterpad_quick_buy", String(next));
+  }, []);
+  const [loading, setLoading] = useState(true);
+
+  const [matrixPulse, setMatrixPulse] = useState<MatrixPulseSignal | null>(null);
+  const [flashRow, setFlashRow] = useState<RowFlashState | null>(null);
+  const [busyLaunchId, setBusyLaunchId] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const pulseCounterRef = useRef(0);
+  const hydratedRef = useRef(false);
+  const recentLocalTradeAtRef = useRef<number>(0);
+  const toastSeqRef = useRef(0);
+  const lastToastExitAtRef = useRef(0);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const perpsRef = useRef<LighterPerpMarket[]>(perps);
+  const spotsRef = useRef<LighterSpotMarket[]>(spots);
+  perpsRef.current = perps;
+  spotsRef.current = spots;
+
+  const firePulse = useCallback((color: MatrixPulseSignal["color"] = "cyan") => {
+    pulseCounterRef.current += 1;
+    setMatrixPulse({ id: pulseCounterRef.current, color });
+  }, []);
+
+  const triggerRowFlash = useCallback((id: string, side: RowFlashState["side"]) => {
+    setFlashRow({ id, side, nonce: Date.now() });
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
+
+    setToasts((prev) => prev.map((t) => (t.id === id ? { ...t, exiting: true } : t)));
+
+    if (!toastTimersRef.current.has(`${id}:rm`)) {
+      const removeTimer = window.setTimeout(() => {
+        toastTimersRef.current.delete(`${id}:rm`);
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 230);
+      toastTimersRef.current.set(`${id}:rm`, removeTimer);
+    }
+  }, []);
+
+  const showToast = useCallback(
+    (text: string, kind: ToastKind = "ok") => {
+      const now = Date.now();
+      const BASE_LIFETIME_MS = 3_400;
+      const EXIT_CADENCE_MS = 380;
+      const MAX_VISIBLE = 5;
+
+      const exitAt = Math.max(now + BASE_LIFETIME_MS, lastToastExitAtRef.current + EXIT_CADENCE_MS);
+      lastToastExitAtRef.current = exitAt;
+      const durationMs = exitAt - now;
+
+      toastSeqRef.current += 1;
+      const id = `toast-${now}-${toastSeqRef.current}`;
+
+      setToasts((prev) => {
+        const next: ToastItem[] = [...prev, { id, kind, text, durationMs }];
+        const active = next.filter((t) => !t.exiting);
+        if (active.length > MAX_VISIBLE) {
+          const overflowIds = active.slice(0, active.length - MAX_VISIBLE).map((t) => t.id);
+          for (const oid of overflowIds) {
+            const tmr = toastTimersRef.current.get(oid);
+            if (tmr !== undefined) {
+              window.clearTimeout(tmr);
+              toastTimersRef.current.delete(oid);
+            }
+            if (!toastTimersRef.current.has(`${oid}:rm`)) {
+              const rm = window.setTimeout(() => {
+                toastTimersRef.current.delete(`${oid}:rm`);
+                setToasts((cur) => cur.filter((x) => x.id !== oid));
+              }, 230);
+              toastTimersRef.current.set(`${oid}:rm`, rm);
+            }
+          }
+          const overflowSet = new Set(overflowIds);
+          return next.map((t) => (overflowSet.has(t.id) ? { ...t, exiting: true } : t));
+        }
+        return next;
+      });
+
+      const timer = window.setTimeout(() => {
+        dismissToast(id);
+      }, durationMs);
+      toastTimersRef.current.set(id, timer);
+    },
+    [dismissToast],
+  );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const tmr of timers.values()) {
+        window.clearTimeout(tmr);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const hydrateDetails = useCallback(async (items: LaunchListItem[]) => {
+    if (items.length === 0) return;
+    const subset = items.slice(0, 12);
+    const results = await Promise.allSettled(subset.map((it) => api.getLaunch(it.id)));
+
+    const nextChanges: Record<string, number> = {};
+    const collectedTrades: TapeEntry[] = [];
+
+    for (const res of results) {
+      if (res.status !== "fulfilled") continue;
+      const d = res.value;
+      if (d.priceSeries && d.priceSeries.length >= 2) {
+        const first = d.priceSeries[0].priceUsdc;
+        const last = d.priceSeries[d.priceSeries.length - 1].priceUsdc;
+        if (first > 0) {
+          nextChanges[d.id] = ((last - first) / first) * 100;
+        }
+      }
+      if (!hydratedRef.current) {
+        for (const tr of (d.recentTrades || []).slice(0, 5)) {
+          collectedTrades.push({
+            id: tr.id,
+            launchId: d.id,
+            side: tr.side,
+            symbol: d.symbol,
+            amountLabel: fmtUsd(tr.usdcAmount, true),
+            actor: tr.traderAddress,
+            ts: tr.createdAt,
+            fresh: false,
+          });
+        }
+      }
+    }
+
+    if (Object.keys(nextChanges).length > 0) {
+      setPriceChanges((prev) => ({ ...prev, ...nextChanges }));
+    }
+
+    if (!hydratedRef.current && collectedTrades.length > 0) {
+      hydratedRef.current = true;
+      collectedTrades.sort((a, b) => b.ts - a.ts);
+      setTape((prev) => (prev.length > 0 ? prev : collectedTrades.slice(0, 12)));
+    }
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    // Decoupled backend-first hydration: never block trading UI on health or launches!
+    const marketsPromise = api
+      .markets()
+      .then((m) => {
+        setPerps(m.perps);
+        setSpots(m.spots);
+
+        // Warm browser HTTP + decoded memory caches for all market avatars (top volume + all spot first)
+        const sortedPerps = [...m.perps].sort((a, b) => b.dailyQuoteVolume - a.dailyQuoteVolume);
+        const sortedSpots = [...m.spots].sort((a, b) => b.dailyQuoteVolume - a.dailyQuoteVolume);
+        const spotAvatars: MarketAvatarDescriptor[] = sortedSpots.map((s) => ({
+          symbol: s.symbol,
+          kind: "SPOT",
+          baseSymbol: s.baseSymbol,
+          quoteSymbol: s.quoteSymbol || "USDC",
+        }));
+        const perpAvatars: MarketAvatarDescriptor[] = sortedPerps.map((p) => ({
+          symbol: p.symbol,
+          kind: "PERP",
+          baseSymbol: p.symbol,
+          quoteSymbol: "USDC",
+        }));
+        preloadMarketAvatars([...perpAvatars.slice(0, 48), ...spotAvatars], true);
+        if (perpAvatars.length > 48) {
+          preloadMarketAvatars(perpAvatars.slice(48), false);
+        }
+
+        // Pre-warm candles for top flagship market if user is landing on /trade without explicit marketId
+        if (sortedPerps.length > 0) {
+          const topId = sortedPerps[0].marketId;
+          prefetchMarketCandles(topId, "15m", 500);
+        }
+      })
+      .catch(() => {});
+
+    const launchesPromise = api
+      .listLaunches()
+      .then((l) => {
+        setLaunches(l.items);
+        void hydrateDetails(l.items);
+      })
+      .catch(() => {})
+      .finally(() => {
+        setLoading(false);
+      });
+
+    // Non-blocking health check (header/footer status only)
+    void api
+      .health()
+      .then((h) => setHealth(h))
+      .catch(() => {});
+
+    await Promise.all([marketsPromise, launchesPromise]);
+  }, [hydrateDetails]);
+
+  useEffect(() => {
+    if (initialCoreRoute?.symbol) {
+      preloadMarketAvatars(
+        [{ symbol: initialCoreRoute.symbol, kind: initialCoreRoute.kind }],
+        true,
+      );
+    }
+    if (initialCoreRoute?.marketId !== undefined) {
+      // Kick off 15m chart + all-TF bundle immediately on mount in parallel with /api/markets
+      prefetchMarketCandles(initialCoreRoute.marketId, "15m", 500);
+      prefetchMarketBundle(initialCoreRoute.marketId, 400);
+    }
+    void loadAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadAll]);
+
+  // Live Push-Only Subscription Stream (zero polling!)
+  useEffect(() => {
+    const topics = ["launches", "markets"];
+    if (walletAddress) {
+      topics.push(`wallet:${walletAddress.toLowerCase()}`);
+    }
+    return topicStream.subscribe(topics, (parsed) => {
+      const payload = (parsed.payload ?? {}) as Record<string, unknown>;
+      const ts = typeof parsed.ts === "number" ? parsed.ts : Date.now();
+      const isEchoOfLocalQuickBuy = Date.now() - recentLocalTradeAtRef.current < 1_500;
+
+      if (parsed.type === "MARKET_STATS") {
+        const upPerps = payload.perps as LighterPerpMarket[] | undefined;
+        const upSpots = payload.spots as LighterSpotMarket[] | undefined;
+        if (Array.isArray(upPerps) && upPerps.length > 0) {
+          const byId = new Map(upPerps.map((p) => [p.marketId, p]));
+          setPerps((prev) => {
+            if (prev.length === 0) return upPerps;
+            const seen = new Set<number>();
+            const merged = prev.map((p) => {
+              seen.add(p.marketId);
+              return byId.get(p.marketId) ?? p;
+            });
+            for (const p of upPerps) {
+              if (!seen.has(p.marketId)) merged.push(p);
+            }
+            return merged;
+          });
+        }
+        if (Array.isArray(upSpots) && upSpots.length > 0) {
+          const byId = new Map(upSpots.map((s) => [s.marketId, s]));
+          setSpots((prev) => {
+            if (prev.length === 0) return upSpots;
+            const seen = new Set<number>();
+            const merged = prev.map((s) => {
+              seen.add(s.marketId);
+              return byId.get(s.marketId) ?? s;
+            });
+            for (const s of upSpots) {
+              if (!seen.has(s.marketId)) merged.push(s);
+            }
+            return merged;
+          });
+        }
+        return;
+      }
+
+      if (parsed.type === "TRADE_EXECUTED") {
+        const launchId = String(payload.launchId ?? "");
+        const symbol = String(payload.symbol ?? "TOKEN");
+        const side = payload.side === "SELL" ? "SELL" : "BUY";
+        const usdcAmount = Number(payload.usdcAmount ?? 0);
+        const nextPrice = Number(payload.priceUsdc ?? 0);
+        const nextMcap = Number(payload.marketCapUsdc ?? 0);
+
+        if (launchId && nextPrice > 0) {
+          setLaunches((prev) =>
+            prev.map((item) =>
+              item.id === launchId
+                ? {
+                    ...item,
+                    priceUsdc: nextPrice,
+                    marketCapUsdc: nextMcap > 0 ? nextMcap : item.marketCapUsdc,
+                    volume24hUsdc: item.volume24hUsdc + (isEchoOfLocalQuickBuy ? 0 : usdcAmount),
+                    tradesCount: item.tradesCount + (isEchoOfLocalQuickBuy ? 0 : 1),
+                  }
+                : item,
+            ),
+          );
+        }
+
+        if (!isEchoOfLocalQuickBuy) {
+          firePulse(side === "BUY" ? "cyan" : "sell");
+          if (launchId) triggerRowFlash(launchId, side);
+          setTape((prev) => [
+            {
+              id: `sse-${ts}-${Math.random().toString(36).slice(2, 6)}`,
+              launchId: launchId || undefined,
+              side,
+              symbol,
+              amountLabel: fmtUsd(usdcAmount, true),
+              actor: "0xLIVE...CORE",
+              ts,
+              fresh: true,
+            },
+            ...prev.map((x) => ({ ...x, fresh: false })).slice(0, 11),
+          ]);
+        }
+      } else if (parsed.type === "LAUNCH_CREATED") {
+        const launchId = String(payload.id ?? "");
+        const symbol = String(payload.symbol ?? "NEW");
+        firePulse("cyan");
+        setTape((prev) => [
+          {
+            id: `launch-${ts}`,
+            launchId: launchId || undefined,
+            side: "LAUNCH",
+            symbol,
+            amountLabel: "NEW CURVE",
+            actor: "0xLIGHTER...EVM",
+            ts,
+            fresh: true,
+          },
+          ...prev.map((x) => ({ ...x, fresh: false })).slice(0, 11),
+        ]);
+        api
+          .listLaunches()
+          .then((l) => setLaunches(l.items))
+          .catch(() => {});
+      } else if (parsed.type === "REWARDS_CLAIMED") {
+        const launchId = String(payload.launchId ?? "");
+        const claimedUsdc = Number(payload.claimedUsdc ?? 0);
+        const rewardSymbol = String(payload.rewardSymbol ?? "USDC");
+        const actor = String(payload.holderAddress ?? "");
+        firePulse("buy");
+        setTape((prev) => [
+          {
+            id: `claim-${ts}`,
+            launchId: launchId || undefined,
+            side: "CLAIM",
+            symbol: rewardSymbol,
+            amountLabel: `${fmtUsd(claimedUsdc)} ${rewardSymbol}`,
+            actor,
+            ts,
+            fresh: true,
+          },
+          ...prev.map((x) => ({ ...x, fresh: false })).slice(0, 11),
+        ]);
+      }
+    });
+  }, [firePulse, triggerRowFlash, walletAddress]);
+
+  // Sync browser Back / Forward navigation with /0x..., /trade/..., /perp/..., /spot/... URLs
+  useEffect(() => {
+    const onPopState = () => {
+      const param = parseTokenRouteFromPathname(window.location.pathname);
+      const coreRoute = parseCoreMarketRoute(window.location.pathname, window.location.search);
+      setRouteTokenParam(param);
+      setRouteCoreParam(coreRoute);
+      if (param) {
+        setView("TOKEN");
+      } else if (coreRoute) {
+        if (coreRoute.marketId !== undefined) {
+          setSelectedCoreMarket({ marketId: coreRoute.marketId, kind: coreRoute.kind });
+        }
+        setView("CORE_TERMINAL");
+      } else {
+        setSelectedLaunchId(null);
+        setSelectedCoreMarket(null);
+        setView("MARKETS");
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  // Resolve /trade/perp/:symbol, /trade/spot/:symbol, /perp/:symbol, /spot/:symbol once markets hydrate
+  useEffect(() => {
+    if (!routeCoreParam || (perps.length === 0 && spots.length === 0)) return;
+    if (routeCoreParam.kind === "SPOT") {
+      const s =
+        (routeCoreParam.marketId !== undefined
+          ? spots.find((x) => x.marketId === routeCoreParam.marketId)
+          : undefined) ??
+        spots.find(
+          (x) =>
+            x.baseSymbol.toUpperCase() === routeCoreParam.symbol ||
+            x.symbol.toUpperCase() === routeCoreParam.symbol,
+        ) ??
+        spots[0];
+      if (s) {
+        setSelectedCoreMarket({ marketId: s.marketId, kind: "SPOT" });
+        setView("CORE_TERMINAL");
+        const canonical = buildCanonicalTradePath("SPOT", s.baseSymbol, s.quoteSymbol || "USDC");
+        if (window.location.pathname !== canonical) {
+          window.history.replaceState(null, "", canonical);
+        }
+      }
+    } else {
+      const p =
+        (routeCoreParam.marketId !== undefined
+          ? perps.find((x) => x.marketId === routeCoreParam.marketId)
+          : undefined) ??
+        perps.find((x) => x.symbol.toUpperCase() === routeCoreParam.symbol) ??
+        perps.find((x) => x.symbol.toUpperCase() === DEFAULT_TRADE_SYMBOL) ??
+        perps[0];
+      if (p) {
+        setSelectedCoreMarket({ marketId: p.marketId, kind: "PERP" });
+        setView("CORE_TERMINAL");
+        const canonical = buildCanonicalTradePath("PERP", p.symbol);
+        if (window.location.pathname !== canonical) {
+          window.history.replaceState(null, "", canonical);
+        }
+      }
+    }
+  }, [routeCoreParam, perps, spots]);
+
+  // Resolve /0x... (or /lnch_...) route to actual launch ID & realm once launches load
+  useEffect(() => {
+    if (!routeTokenParam || launches.length === 0) return;
+    const target = routeTokenParam.toLowerCase();
+    const match = launches.find(
+      (item) =>
+        item.evmTokenAddress.toLowerCase() === target || item.id.toLowerCase() === target,
+    );
+    if (match) {
+      setSelectedLaunchId(match.id);
+      setRealm(match.mode === "CORE_TICKER_LAUNCH" ? "CORE" : "EVM");
+      setView("TOKEN");
+      const canonicalPath = `/${match.evmTokenAddress}`;
+      if (window.location.pathname !== canonicalPath) {
+        window.history.replaceState(null, "", canonicalPath);
+      }
+    } else if (!loading) {
+      // Unknown address -> cleanly return to markets
+      setRouteTokenParam(null);
+      setSelectedLaunchId(null);
+      setView("MARKETS");
+      window.history.replaceState(null, "", "/");
+    }
+  }, [launches, loading, routeTokenParam]);
+
+  const realmLaunches = useMemo(() => {
+    if (realm === "CORE") {
+      return launches.filter((item) => item.mode === "CORE_TICKER_LAUNCH");
+    }
+    return launches.filter(
+      (item) => item.mode === "EVM_PERP_BACKED" || item.mode === "EVM_CLASSIC_REWARDS",
+    );
+  }, [launches, realm]);
+
+  const filteredLaunches = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = realmLaunches.filter((item) => {
+      if (realm === "EVM" && evmFilter !== "ALL" && item.mode !== evmFilter) return false;
+      if (gradFilter === "GRADUATED" && !isTokenGraduated(item)) return false;
+      if (
+        q &&
+        !item.symbol.toLowerCase().includes(q) &&
+        !item.name.toLowerCase().includes(q) &&
+        !item.evmTokenAddress.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const sorted = [...list];
+    if (sortBy === "mcap") {
+      sorted.sort((a, b) => b.marketCapUsdc - a.marketCapUsdc);
+    } else if (sortBy === "volume") {
+      sorted.sort((a, b) => b.volume24hUsdc - a.volume24hUsdc);
+    } else if (sortBy === "grad") {
+      sorted.sort(
+        (a, b) =>
+          b.realUsdcReserve / Math.max(1, b.graduationTargetUsdc) -
+          a.realUsdcReserve / Math.max(1, a.graduationTargetUsdc),
+      );
+    } else {
+      sorted.sort((a, b) => b.createdAt - a.createdAt);
+    }
+    return sorted;
+  }, [realmLaunches, realm, evmFilter, gradFilter, search, sortBy]);
+
+  const kingLaunch = useMemo(() => {
+    if (realmLaunches.length === 0) return null;
+    return [...realmLaunches].sort((a, b) => {
+      const ga = a.realUsdcReserve / Math.max(1, a.graduationTargetUsdc);
+      const gb = b.realUsdcReserve / Math.max(1, b.graduationTargetUsdc);
+      if (Math.abs(gb - ga) > 0.001) return gb - ga;
+      return b.marketCapUsdc - a.marketCapUsdc;
+    })[0];
+  }, [realmLaunches]);
+
+  const realmVolume24h = useMemo(
+    () => realmLaunches.reduce((sum, item) => sum + item.volume24hUsdc, 0),
+    [realmLaunches],
+  );
+
+  const bottomTickerMarks = useMemo(() => {
+    const picked: Array<{
+      key: string;
+      marketId: number;
+      kind: "PERP" | "SPOT";
+      symbol: string;
+      price: number;
+      dailyPriceChange: number;
+    }> = [];
+
+    for (const sym of PINNED_FOOTER_SYMBOLS) {
+      const perp = perps.find(
+        (p) => p.symbol.toUpperCase() === sym || p.symbol.toUpperCase().startsWith(`${sym}-`),
+      );
+      if (perp && perp.markPrice > 0) {
+        picked.push({
+          key: `perp-${perp.marketId}`,
+          marketId: perp.marketId,
+          kind: "PERP",
+          symbol: sym,
+          price: perp.markPrice,
+          dailyPriceChange: perp.dailyPriceChange,
+        });
+        continue;
+      }
+
+      const spot = spots.find(
+        (s) =>
+          s.baseSymbol.toUpperCase() === sym ||
+          s.symbol.toUpperCase() === `${sym}/USDC`,
+      );
+      const spotPrice = spot
+        ? spot.midPrice && spot.midPrice > 0
+          ? spot.midPrice
+          : spot.lastTradePrice
+        : 0;
+      if (spot && spotPrice > 0) {
+        picked.push({
+          key: `spot-${spot.marketId}`,
+          marketId: spot.marketId,
+          kind: "SPOT",
+          symbol: sym,
+          price: spotPrice,
+          dailyPriceChange: spot.dailyPriceChange,
+        });
+      }
+    }
+
+    return picked;
+  }, [perps, spots]);
+
+  const handleConnectWallet = async () => {
+    if (walletAddress) {
+      setWalletAddress(null);
+      localStorage.removeItem("lighterpad_wallet");
+      return;
+    }
+    if (window.ethereum) {
+      try {
+        const accounts = (await window.ethereum.request({
+          method: "eth_requestAccounts",
+        })) as string[];
+        try {
+          await window.ethereum.request({
+            method: "wallet_switchEthereumChain",
+            params: [{ chainId: "0x4c49" }],
+          });
+        } catch {
+          await window.ethereum
+            .request({
+              method: "wallet_addEthereumChain",
+              params: [
+                {
+                  chainId: "0x4c49",
+                  chainName: "Lighter EVM Devnet",
+                  nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+                  rpcUrls: ["https://evm-rpc.devnet.lighterevm.axiom.xyz"],
+                  blockExplorerUrls: ["https://evm-explorer.devnet.lighterevm.axiom.xyz"],
+                },
+              ],
+            })
+            .catch(() => {});
+        }
+        if (accounts?.[0]) {
+          setWalletAddress(accounts[0]);
+          localStorage.setItem("lighterpad_wallet", accounts[0]);
+          return;
+        }
+      } catch {
+        showToast("Wallet connection cancelled", "err");
+        return;
+      }
+    }
+    showToast("Install MetaMask / Rabby or trade via @LightFun_Bot", "err");
+  };
+
+  const handleQuickBuy = useCallback(
+    async (launch: LaunchListItem, amountUsdc: number) => {
+      if (!walletAddress) {
+        showToast("Connect your wallet first", "err");
+        return;
+      }
+      const trader = walletAddress;
+
+      setBusyLaunchId(launch.id);
+      try {
+        recentLocalTradeAtRef.current = Date.now();
+        const res = await api.trade(launch.id, {
+          side: "BUY",
+          amount: amountUsdc,
+          traderAddress: trader,
+          maxSlippageBps: 500,
+        });
+
+        firePulse("cyan");
+        triggerRowFlash(launch.id, "BUY");
+
+        if (res.launch.priceSeries && res.launch.priceSeries.length >= 2) {
+          const first = res.launch.priceSeries[0].priceUsdc;
+          const last = res.launch.priceSeries[res.launch.priceSeries.length - 1].priceUsdc;
+          if (first > 0) {
+            setPriceChanges((prev) => ({
+              ...prev,
+              [launch.id]: ((last - first) / first) * 100,
+            }));
+          }
+        }
+
+        setTape((prev) => [
+          {
+            id: res.trade.id,
+            launchId: launch.id,
+            side: "BUY",
+            symbol: launch.symbol,
+            amountLabel: fmtUsd(res.trade.usdcAmount, true),
+            actor: trader,
+            ts: res.trade.createdAt,
+            fresh: true,
+          },
+          ...prev.map((x) => ({ ...x, fresh: false })).slice(0, 11),
+        ]);
+
+        setLaunches((prev) =>
+          prev.map((item) =>
+            item.id === launch.id
+              ? {
+                  ...item,
+                  priceUsdc: res.launch.priceUsdc,
+                  marketCapUsdc: res.launch.marketCapUsdc,
+                  volume24hUsdc: res.launch.volume24hUsdc,
+                  realUsdcReserve: res.launch.realUsdcReserve,
+                  holdersCount: res.launch.holdersCount,
+                  tradesCount: res.launch.tradesCount,
+                  livePerpTelemetry: res.launch.livePerpTelemetry,
+                  perpBacking: res.launch.perpBacking,
+                  spotRewards: res.launch.spotRewards,
+                }
+              : item,
+          ),
+        );
+
+        showToast(
+          `Bought ${fmtNum(res.trade.tokenAmount)} ${launch.symbol} for ${fmtUsd(amountUsdc, true)}`,
+          "buy",
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Quick buy failed", "err");
+      } finally {
+        setBusyLaunchId(null);
+      }
+    },
+    [firePulse, showToast, triggerRowFlash, walletAddress],
+  );
+
+  const goHome = useCallback((nextRealm?: EcosystemRealm) => {
+    if (nextRealm) setRealm(nextRealm);
+    setRouteTokenParam(null);
+    setRouteCoreParam(null);
+    setSelectedLaunchId(null);
+    setSelectedCoreMarket(null);
+    setView("MARKETS");
+    if (window.location.pathname !== "/") {
+      window.history.pushState(null, "", "/");
+    }
+  }, []);
+
+  const openCoreMarket = useCallback((marketId: number, kind: "PERP" | "SPOT") => {
+    setRouteTokenParam(null);
+    setRouteCoreParam(null);
+    setSelectedLaunchId(null);
+    setSelectedCoreMarket({ marketId, kind });
+    setView("CORE_TERMINAL");
+    const spotItem =
+      kind === "SPOT" ? spotsRef.current.find((s) => s.marketId === marketId) : undefined;
+    const perpItem =
+      kind === "PERP" ? perpsRef.current.find((p) => p.marketId === marketId) : undefined;
+    const nextUrl =
+      kind === "SPOT"
+        ? buildCanonicalTradePath(
+            "SPOT",
+            spotItem?.baseSymbol || String(marketId),
+            spotItem?.quoteSymbol || "USDC",
+          )
+        : buildCanonicalTradePath("PERP", perpItem?.symbol || String(marketId));
+    if (window.location.pathname !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
+    }
+  }, []);
+
+  const openTradeDefault = useCallback(() => {
+    setRouteTokenParam(null);
+    setSelectedLaunchId(null);
+    const curPerps = perpsRef.current;
+    const btcPerp =
+      curPerps.find((p) => p.symbol.toUpperCase() === DEFAULT_TRADE_SYMBOL) ?? curPerps[0] ?? null;
+    if (btcPerp) {
+      setRouteCoreParam(null);
+      setSelectedCoreMarket({ marketId: btcPerp.marketId, kind: "PERP" });
+      setView("CORE_TERMINAL");
+      const nextUrl = buildCanonicalTradePath("PERP", btcPerp.symbol);
+      if (window.location.pathname !== nextUrl) {
+        window.history.pushState(null, "", nextUrl);
+      }
+      return;
+    }
+    setRouteCoreParam({
+      kind: "PERP",
+      symbol: DEFAULT_TRADE_SYMBOL,
+      marketId: DEFAULT_TRADE_MARKET_ID,
+    });
+    setSelectedCoreMarket({ marketId: DEFAULT_TRADE_MARKET_ID, kind: "PERP" });
+    setView("CORE_TERMINAL");
+    const nextUrl = buildCanonicalTradePath("PERP", DEFAULT_TRADE_SYMBOL);
+    if (window.location.pathname !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
+    }
+  }, []);
+
+  const openToken = useCallback(
+    (id: string, explicitAddress?: string) => {
+      const found = launches.find((l) => l.id === id);
+      const tokenPath = explicitAddress || found?.evmTokenAddress || id;
+      setSelectedLaunchId(id);
+      setRouteTokenParam(tokenPath);
+      if (found) {
+        setRealm(found.mode === "CORE_TICKER_LAUNCH" ? "CORE" : "EVM");
+      }
+      setView("TOKEN");
+      const nextUrl = `/${tokenPath}`;
+      if (window.location.pathname !== nextUrl) {
+        window.history.pushState(null, "", nextUrl);
+      }
+    },
+    [launches],
+  );
+
+  const openLaunchStudio = (mode?: LaunchMode) => {
+    setRouteTokenParam(null);
+    setLaunchInitialMode(mode ?? (realm === "CORE" ? "CORE_TICKER_LAUNCH" : "EVM_PERP_BACKED"));
+    setView("LAUNCH");
+    if (window.location.pathname !== "/") {
+      window.history.pushState(null, "", "/");
+    }
+  };
+
+  const handleLaunched = (detail: LaunchDetail) => {
+    setRealm(detail.mode === "CORE_TICKER_LAUNCH" ? "CORE" : "EVM");
+    firePulse("cyan");
+    void loadAll();
+    openToken(detail.id, detail.evmTokenAddress);
+  };
+
+  const isTokenView = view === "TOKEN" || view === "CORE_TERMINAL";
+  const activeCorePerp = useMemo(
+    () =>
+      selectedCoreMarket && selectedCoreMarket.kind === "PERP"
+        ? perps.find((p) => p.marketId === selectedCoreMarket.marketId) ?? null
+        : null,
+    [selectedCoreMarket, perps],
+  );
+  const activeCoreSpot = useMemo(
+    () =>
+      selectedCoreMarket && selectedCoreMarket.kind === "SPOT"
+        ? spots.find((s) => s.marketId === selectedCoreMarket.marketId) ?? null
+        : null,
+    [selectedCoreMarket, spots],
+  );
+
+  return (
+    <div
+      className={`${
+        isTokenView ? "h-[100dvh] overflow-hidden" : "min-h-[100dvh]"
+      } flex flex-col bg-[#06060c] text-[#f4f5f8]`}
+    >
+      {/* HEADER */}
+      <header className="sticky top-0 z-30 h-14 bg-[#06060c]/95 backdrop-blur-sm border-b border-white/[0.07] shrink-0">
+        <div className={`${BAR_CONTAINER} h-full flex items-center justify-between gap-3`}>
+          <div className="flex items-center gap-5">
+            <button
+              type="button"
+              onClick={() => goHome("EVM")}
+              className="flex items-center gap-1.5 cursor-pointer group select-none"
+            >
+              <img
+                src="/lightfun_logo.webp?v=2"
+                alt="LightFun"
+                className="w-10 h-10 object-contain shrink-0 -ml-1 transition-transform duration-150 group-hover:scale-105"
+              />
+              <span className="font-sans text-[20px] font-bold tracking-[-0.03em] leading-none text-white">
+                LightFun
+              </span>
+            </button>
+
+            <nav className="flex items-center gap-1 text-[13.5px]">
+              <button
+                type="button"
+                onClick={openTradeDefault}
+                className={`px-3 py-1.5 rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer ${
+                  view === "CORE_TERMINAL"
+                    ? "bg-white/[0.09] text-white font-medium"
+                    : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
+                }`}
+              >
+                Trade
+              </button>
+
+              <button
+                type="button"
+                onClick={() => goHome("EVM")}
+                className={`px-3 py-1.5 rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer ${
+                  (view === "MARKETS" || view === "TOKEN") && realm === "EVM"
+                    ? "bg-white/[0.09] text-white font-medium"
+                    : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
+                }`}
+              >
+                EVM
+              </button>
+
+              <button
+                type="button"
+                onClick={() => goHome("CORE")}
+                className={`px-3 py-1.5 rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer ${
+                  (view === "MARKETS" || view === "TOKEN") && realm === "CORE"
+                    ? "bg-white/[0.09] text-white font-medium"
+                    : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
+                }`}
+              >
+                Core
+              </button>
+            </nav>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setBridgeOpen(true)}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 h-[34px] bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.09] text-[#c8cddb] hover:text-white text-[12px] font-medium rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer shrink-0"
+            >
+              Bridge
+            </button>
+
+            <a
+              href="https://t.me/LightFun_Bot"
+              target="_blank"
+              rel="noreferrer"
+              className="hidden md:inline-flex items-center gap-1.5 px-2.5 h-[34px] bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.09] text-[#c8cddb] hover:text-white text-[12px] font-medium rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] shrink-0"
+            >
+              <span className="w-1.5 h-1.5 rounded-[1px] bg-[#45f3ff]" />
+              TG Bot
+            </a>
+
+            <button
+              type="button"
+              onClick={() => openLaunchStudio()}
+              className="px-3 h-[34px] bg-[#45f3ff] hover:bg-[#6ef5ff] text-[#05060b] text-[12.5px] font-semibold rounded-[3px] transition-[background-color,transform] duration-150 active:scale-[0.96] cursor-pointer shrink-0"
+            >
+              + Launch Token
+            </button>
+
+            <button
+              type="button"
+              onClick={handleConnectWallet}
+              className={`px-3 h-[34px] text-[12.5px] font-medium rounded-[3px] transition-[background-color,border-color,transform] duration-150 active:scale-[0.96] cursor-pointer flex items-center gap-1.5 shrink-0 ${
+                walletAddress
+                  ? "bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.09] text-white font-mono"
+                  : "bg-[#f5f5f5] hover:bg-white text-[#06060c] font-semibold"
+              }`}
+            >
+              {walletAddress && <span className="w-1.5 h-1.5 rounded-[1px] bg-[#3cffb2]" />}
+              {walletAddress ? shortAddr(walletAddress) : "Connect Wallet"}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* MAIN VIEWPORT */}
+      {isTokenView ? (
+        <main className="flex-1 min-h-0 w-full overflow-hidden">
+          {view === "CORE_TERMINAL" && selectedCoreMarket ? (
+            <CoreMarketTerminal
+              marketId={selectedCoreMarket.marketId}
+              kind={selectedCoreMarket.kind}
+              fallbackSymbol={routeCoreParam?.symbol}
+              perp={activeCorePerp}
+              spot={activeCoreSpot}
+              perps={perps}
+              spots={spots}
+              walletAddress={walletAddress}
+              onSelectMarket={openCoreMarket}
+              onConnectWallet={handleConnectWallet}
+              onOpenBridge={() => setBridgeOpen(true)}
+              onToast={showToast}
+            />
+          ) : selectedLaunchId ? (
+            <TokenTerminal
+              launchId={selectedLaunchId}
+              walletAddress={walletAddress}
+              onConnectWallet={handleConnectWallet}
+              onBack={() => goHome()}
+              onToast={showToast}
+            />
+          ) : (
+            <div className="h-full flex flex-col items-center justify-center gap-3 bg-[#06060c]">
+              <DotMatrixIcon variant="disconnected" size={38} accentColor="#ffffff" />
+              <span className="font-mono text-[11px] uppercase tracking-widest text-[#7e8192]">
+                LOADING MARKET
+              </span>
+            </div>
+          )}
+        </main>
+      ) : (
+        <main className="flex-1 w-full pb-7">
+          {view === "MARKETS" && (
+            <div className="w-full">
+              <IgnitionBanner
+                realm={realm}
+                king={kingLaunch}
+                totalVolume24h={realmVolume24h}
+                marketsCount={realmLaunches.length}
+                health={health}
+                pulse={matrixPulse}
+                busyLaunchId={busyLaunchId}
+                onQuickBuy={handleQuickBuy}
+                onOpenToken={openToken}
+                onOpenLaunch={() => openLaunchStudio()}
+              />
+
+              <LiveTradeStrip entries={tape} onSelectToken={openToken} />
+
+              <MarketsTerminal
+                realm={realm}
+                launches={filteredLaunches}
+                realmLaunches={realmLaunches}
+                loading={loading}
+                evmFilter={evmFilter}
+                gradFilter={gradFilter}
+                sortBy={sortBy}
+                search={search}
+                quickPreset={quickPreset}
+                priceChanges={priceChanges}
+                busyLaunchId={busyLaunchId}
+                flashRow={flashRow}
+                onEvmFilterChange={setEvmFilter}
+                onGradFilterChange={setGradFilter}
+                onSortChange={setSortBy}
+                onSearchChange={setSearch}
+                onQuickPresetChange={handleQuickPresetChange}
+                onClearSearch={() => setSearch("")}
+                onSelectToken={openToken}
+                onQuickBuy={handleQuickBuy}
+                onOpenLaunch={openLaunchStudio}
+              />
+            </div>
+          )}
+
+          {view === "LAUNCH" && (
+            <div className="w-full px-3 py-3">
+              <LaunchStudio
+                perps={perps}
+                spots={spots}
+                walletAddress={walletAddress}
+                initialMode={launchInitialMode}
+                onConnectWallet={handleConnectWallet}
+                onLaunched={handleLaunched}
+              />
+            </div>
+          )}
+        </main>
+      )}
+
+      {/* BOTTOM STATUS DOCK */}
+      <footer
+        className={`${
+          isTokenView ? "shrink-0" : "fixed bottom-0 inset-x-0"
+        } z-30 h-7 bg-[#06060c]/95 border-t border-white/[0.07]`}
+      >
+        <div
+          className={`${BAR_CONTAINER} h-full flex items-center justify-between gap-4 font-mono text-[11px] text-[#7e8192] tabular-nums`}
+        >
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="flex items-center gap-1.5 text-[#3cffb2]">
+              <span className="w-1.5 h-1.5 rounded-[1px] bg-[#3cffb2]" />
+              ONLINE
+            </span>
+            <span className="text-white/15">|</span>
+            <span>DEVNET</span>
+            <span className="hidden sm:inline text-white/15">|</span>
+            <a
+              href={health?.evm.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz"}
+              target="_blank"
+              rel="noreferrer"
+              className="hidden sm:inline hover:text-white transition-colors"
+            >
+              FAUCET
+            </a>
+            <a
+              href={health?.evm.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz"}
+              target="_blank"
+              rel="noreferrer"
+              className="hidden sm:inline hover:text-white transition-colors"
+            >
+              EXPLORER
+            </a>
+          </div>
+
+          {bottomTickerMarks.length > 0 && (
+            <div className="flex items-center gap-4 text-[11px] overflow-x-auto whitespace-nowrap shrink-0">
+              {bottomTickerMarks.map((item) => {
+                const up = item.dailyPriceChange >= 0;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => openCoreMarket(item.marketId, item.kind)}
+                    className="inline-flex items-center gap-1.5 shrink-0 hover:text-white transition-colors cursor-pointer"
+                  >
+                    <span>{item.symbol}</span>
+                    <strong className="text-[#d5d8e2] font-medium">
+                      {fmtUsd(item.price)}
+                    </strong>
+                    <span className={up ? "text-[#3cffb2]" : "text-[#ff335c]"}>
+                      {up ? "+" : ""}
+                      {item.dailyPriceChange.toFixed(2)}%
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </footer>
+
+      <BridgeModal
+        open={bridgeOpen}
+        walletAddress={walletAddress}
+        onClose={() => setBridgeOpen(false)}
+        onConnectWallet={handleConnectWallet}
+        onToast={showToast}
+      />
+
+      <ToastStack items={toasts} onDismiss={dismissToast} />
+    </div>
+  );
+};

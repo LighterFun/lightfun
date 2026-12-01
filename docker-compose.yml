@@ -1,0 +1,53 @@
+services:
+  lightfun:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lightfun
+    restart: unless-stopped
+    ports:
+      - "${BIND_PORT:-4010}:4010"
+    environment:
+      - PORT=4010
+      - HOST=0.0.0.0
+      - DATABASE_URL=file:/app/data/lighterpad.db
+
+      # Settlement engine: CORE_DIRECT (live Lighter Core USDC) or PAPER (dev/test)
+      - SETTLEMENT_MODE=${SETTLEMENT_MODE:-CORE_DIRECT}
+      - ALLOW_PAPER_TRADING=${ALLOW_PAPER_TRADING:-false}
+      - SEED_DEMO_LAUNCHES=${SEED_DEMO_LAUNCHES:-false}
+      - LAUNCH_CREATION_FEE_USDC=${LAUNCH_CREATION_FEE_USDC:-5}
+      - VAULT_POOL_TARGET=${VAULT_POOL_TARGET:-5}
+
+      # Lighter Core Mainnet API & Explorer
+      - LIGHTER_API_BASE=${LIGHTER_API_BASE:-https://mainnet.zklighter.elliot.ai}
+      - LIGHTER_EXPLORER_BASE=${LIGHTER_EXPLORER_BASE:-https://app.lighter.xyz/explorer}
+
+      # Self-funding Vault Pool Auto-Refill (Arbitrum 42161 or Base 8453)
+      - REFILL_CHAIN_ID=${REFILL_CHAIN_ID:-42161}
+      - REFILL_RPC_URL=${REFILL_RPC_URL:-}
+      - REFILL_PRIVATE_KEY=${REFILL_PRIVATE_KEY:-}
+      - TREASURY_ACCOUNT_INDEX=${TREASURY_ACCOUNT_INDEX:-0}
+      - TREASURY_ADDRESS=${TREASURY_ADDRESS:-}
+
+      # Lighter EVM (switch to Mainnet RPC/ChainID on Day-1 launch)
+      - LIGHTER_EVM_RPC_URL=${LIGHTER_EVM_RPC_URL:-https://evm-rpc.devnet.lighterevm.axiom.xyz}
+      - LIGHTER_EVM_CHAIN_ID=${LIGHTER_EVM_CHAIN_ID:-19529}
+      - LIGHTER_EVM_EXPLORER_URL=${LIGHTER_EVM_EXPLORER_URL:-https://evm-explorer.devnet.lighterevm.axiom.xyz}
+      - LIGHTER_DEVNET_CORE_API=${LIGHTER_DEVNET_CORE_API:-https://core-api.devnet.lighterevm.axiom.xyz}
+      - LIGHTER_DEVNET_FAUCET_URL=${LIGHTER_DEVNET_FAUCET_URL:-https://faucet.devnet.lighterevm.axiom.xyz}
+      - LIGHTER_DEVNET_WUSDC=${LIGHTER_DEVNET_WUSDC:-0x10846f5B52bf7962FaBAC54EbBf981A03acdBE1a}
+
+      # Telegram Trading Bot & Mini App
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME:-LightFun_Bot}
+      - TELEGRAM_WEB_APP_URL=${TELEGRAM_WEB_APP_URL:-https://lightfun.trade}
+      - TELEGRAM_CUSTOM_EMOJI_OWNER_ID=${TELEGRAM_CUSTOM_EMOJI_OWNER_ID:-}
+
+      # REQUIRED in production: 32+ byte random hex/base64 master encryption key
+      - WALLET_ENCRYPTION_KEY=${WALLET_ENCRYPTION_KEY:?WALLET_ENCRYPTION_KEY must be set}
+      - ADMIN_API_TOKEN=${ADMIN_API_TOKEN:-}
+      - DEPLOYER_PRIVATE_KEY=${DEPLOYER_PRIVATE_KEY:-}
+    volumes:
+      - ./data:/app/data
+      - ./packages/contracts/deployments:/app/packages/contracts/deployments
