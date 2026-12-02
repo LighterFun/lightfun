@@ -143,7 +143,6 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
   const [bottomTab, setBottomTab] = useState<BottomTab>("TRADES");
   const [chartSource, setChartSource] = useState<ChartSource>("token");
   const [busy, setBusy] = useState(false);
-  const [claiming, setClaiming] = useState(false);
   const [freshTradeIds, setFreshTradeIds] = useState<Set<string>>(new Set());
   const [bottomHeight, setBottomHeight] = useState<number>(() => {
     const saved = Number(localStorage.getItem("lighterpad_bottom_height"));
@@ -397,27 +396,6 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
     }
   };
 
-  const handleClaimRewards = async () => {
-    if (!detail || !walletAddress) {
-      onConnectWallet();
-      return;
-    }
-    setClaiming(true);
-    try {
-      const res = await api.claimRewards(detail.id, walletAddress);
-      onToast(
-        `Claimed ${fmtNum(res.claimedUnits, 4)} ${res.rewardSymbol} (${fmtUsd(res.claimedUsdc)})`,
-        "ok",
-      );
-      await loadDetail();
-      loadWalletOverview();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Claim failed", "err");
-    } finally {
-      setClaiming(false);
-    }
-  };
-
   if (loading || !detail) {
     return (
       <div className="h-full flex flex-col items-center justify-center gap-3 bg-[#06060c]">
@@ -639,7 +617,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
         {/* Bottom Fused Panel (Vertically Resizable via Top Hairline): Token Activity Tabs | Connected Wallet Tabs */}
         <div
           style={{ height: bottomHeight }}
-          className="relative border-t border-white/[0.07] bg-[#0b0c12] flex flex-col shrink-0"
+          className="relative border-t border-white/[0.07] bg-[#08090e] flex flex-col shrink-0"
         >
           {/* Invisible 8px Drag Hit Zone keeping the exact same 1px hairline visual */}
           <div
@@ -1136,7 +1114,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
       </div>
 
       {/* RIGHT COLUMN: Backing Position (Top) + Order Entry (Bottom) */}
-      <div className="w-full lg:w-[344px] xl:w-[360px] 2xl:w-[372px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/[0.07] bg-[#0b0c12] flex flex-col overflow-y-auto">
+      <div className="w-full lg:w-[344px] xl:w-[360px] 2xl:w-[372px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/[0.07] bg-[#090a10] flex flex-col overflow-y-auto">
         {/* TOP OF RIGHT COLUMN: Total Burned + Live Backing Position Card / Rewards / Core Slot */}
         {detail.perpBacking && tel && (() => {
           const p = detail.perpBacking;
@@ -1165,19 +1143,14 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
             : (p.nextCycleAt ?? fallbackNextCycle);
           const roePct =
             p.collateralUsdc > 0 ? (tel.unrealizedPnlUsdc / p.collateralUsdc) * 100 : 0;
+          const positionValueUsdc = Math.max(0, p.collateralUsdc + tel.unrealizedPnlUsdc);
 
           return (
-            <div className="p-3.5 pb-0 space-y-2">
-              {/* Total Buyback & Burn Header directly above Backed-by Card */}
-              <div className="flex items-center justify-center gap-1.5 text-[12px] leading-tight font-mono tabular-nums text-center">
-                <span className="text-[#8a8f9e] font-sans">Total Buyback and burn</span>
-                <span className="text-white font-semibold">{buybackUsdLabel}</span>
-              </div>
-
+            <div className="p-3.5 pb-0">
               <div className="p-3 rounded-[4px] border border-white/[0.09] bg-[#0f111a] space-y-2.5">
-                {/* Card Header: Backed by SYMBOL Xx DIR + Countdown (when active/liquidated) */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-mono text-[13px] tracking-[-0.01em] min-w-0">
+                {/* Card Header: Backed by SYMBOL Xx DIR (top-left) + Value & PnL (top-right when active) */}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-mono text-[13px] tracking-[-0.01em] min-w-0 leading-tight">
                     <span className="text-[#8a8f9e] font-sans shrink-0">Backed by</span>
                     <button
                       type="button"
@@ -1197,13 +1170,27 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                       </span>
                     </button>
                   </div>
-                  {!isPreparing && (
-                    <span className="font-mono text-[11px] text-[#8a8f9e] tabular-nums shrink-0">
-                      {countdownLabel}{" "}
-                      <span className="text-[#d5d8e2]">
-                        {fmtCountdown(countdownTarget, nowMs)}
-                      </span>
-                    </span>
+
+                  {hasPosition && (
+                    <div className="flex flex-col items-end gap-1 font-mono text-[12px] leading-tight tabular-nums shrink-0">
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="text-[#8a8f9e] font-sans">Value</span>
+                        <span className="text-white font-semibold">
+                          {fmtPanelUsd(positionValueUsdc)}
+                        </span>
+                      </div>
+                      <div className="flex items-baseline gap-1.5">
+                        <span className="text-[#8a8f9e] font-sans">PnL</span>
+                        <span
+                          className={`font-semibold ${
+                            tel.unrealizedPnlUsdc >= 0 ? "text-[#2ee59d]" : "text-[#e9445a]"
+                          }`}
+                        >
+                          {tel.unrealizedPnlUsdc > 0 ? "+" : ""}
+                          {fmtPanelUsd(tel.unrealizedPnlUsdc)} ({fmtPctInt(roePct)})
+                        </span>
+                      </div>
+                    </div>
                   )}
                 </div>
 
@@ -1253,26 +1240,25 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                   </div>
                 )}
 
-                {/* State 3: Active Position (Clean PnL + Margin; price levels live on the Perp chart tab) */}
-                {hasPosition && (
-                  <>
-                    <div className="flex items-baseline justify-between font-mono tabular-nums py-1.5 px-2.5 bg-white/[0.03] border border-white/[0.06] rounded-[3px]">
-                      <span className="text-[11px] uppercase text-[#7e8192]">PnL</span>
-                      <span
-                        className={`text-[15px] font-semibold ${
-                          tel.unrealizedPnlUsdc >= 0 ? "text-[#2ee59d]" : "text-[#e9445a]"
-                        }`}
-                      >
-                        {fmtPanelUsd(tel.unrealizedPnlUsdc)} ({fmtPctInt(roePct)})
+                {/* Bottom Footer: Next Cycle (left) + Total Burned (right) */}
+                <div
+                  className={`flex items-center gap-2 pt-2 border-t border-white/[0.06] font-mono text-[11px] tabular-nums ${
+                    isPreparing ? "justify-end" : "justify-between"
+                  }`}
+                >
+                  {!isPreparing && (
+                    <span className="text-[#8a8f9e] whitespace-nowrap">
+                      {countdownLabel}{" "}
+                      <span className="text-[#d5d8e2]">
+                        {fmtCountdown(countdownTarget, nowMs)}
                       </span>
-                    </div>
-
-                    <div className="flex items-center justify-between font-mono text-[12.5px] tabular-nums">
-                      <span className="text-[#7e8192]">Margin</span>
-                      <span className="text-white font-medium">{fmtUsd(p.collateralUsdc, true)}</span>
-                    </div>
-                  </>
-                )}
+                    </span>
+                  )}
+                  <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap">
+                    <span className="text-[#8a8f9e] font-sans">Total Burned</span>
+                    <span className="text-white font-semibold">{buybackUsdLabel}</span>
+                  </span>
+                </div>
               </div>
             </div>
           );
@@ -1280,41 +1266,45 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
 
         {detail.spotRewards && (() => {
           const r = detail.spotRewards;
-          const minDrop = r.minDropUsdc ?? REWARDS_DROP_MIN_USDC;
-          const fallbackNextDrop = (() => {
+          const minAirdrop = r.minDropUsdc ?? REWARDS_DROP_MIN_USDC;
+          const fallbackNextAirdrop = (() => {
             const elapsed = Math.max(0, nowMs - detail.createdAt);
             const cycles = Math.floor(elapsed / REWARDS_CYCLE_MS) + 1;
             return detail.createdAt + cycles * REWARDS_CYCLE_MS;
           })();
-          const nextDropTarget = r.nextDropAt ?? fallbackNextDrop;
-          const isPreparingRewards = r.pendingPoolUsdc < minDrop && r.totalDistributedUsdc <= 0;
+          const nextAirdropTarget = r.nextDropAt ?? fallbackNextAirdrop;
+          const isPreparingRewards = r.pendingPoolUsdc < minAirdrop && r.totalDistributedUsdc <= 0;
+          const totalDistributedUsdLabel =
+            r.totalDistributedUsdc === 0 ? "$0" : fmtUsd(r.totalDistributedUsdc, true);
 
           return (
             <div className="p-3.5 pb-0">
-              <div className="p-3 rounded-[4px] border border-white/[0.09] bg-[#0f111a] space-y-2.5 font-mono text-[12px] tabular-nums">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-[13px] font-semibold text-white truncate">
-                      {r.rewardSymbol} Holder Rewards
-                    </span>
-                    <span className="text-[10px] text-[#7e8192] bg-white/[0.04] border border-white/[0.07] px-1.5 py-0.5 rounded-[2px] shrink-0">
-                      {r.rewardVenue === "LIGHTER_CORE" ? "Lighter Core" : "Lighter EVM"}
-                    </span>
+              <div className="p-3 rounded-[4px] border border-white/[0.09] bg-[#0f111a] space-y-2.5">
+                {/* Card Header: SYMBOL Holder Rewards (top-left) + To Be Airdropped (top-right when active) */}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-mono text-[13px] font-semibold tracking-[-0.01em] text-white leading-tight min-w-0">
+                    {r.rewardSymbol}{" "}
+                    <span className="font-sans font-semibold text-white">Holder Rewards</span>
                   </div>
-                  <span className="text-[11px] text-[#8a8f9e] shrink-0">
-                    Next Drop in{" "}
-                    <span className="text-[#d5d8e2]">
-                      {fmtCountdown(nextDropTarget, nowMs)}
-                    </span>
-                  </span>
+
+                  {!isPreparingRewards && (
+                    <div className="flex flex-col items-end gap-0.5 leading-tight tabular-nums shrink-0">
+                      <span className="text-[11px] font-sans text-[#8a8f9e] whitespace-nowrap">
+                        To Be Airdropped
+                      </span>
+                      <span className="font-mono text-[14px] font-semibold text-white whitespace-nowrap">
+                        {fmtPanelUsd(r.pendingPoolUsdc)}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
-                {isPreparingRewards ? (
+                {isPreparingRewards && (
                   <div className="space-y-2">
                     <div className="font-sans text-[12.5px] font-medium text-white">
                       Preparing strategy funds
                     </div>
-                    <div className="grid grid-cols-2 gap-4">
+                    <div className="grid grid-cols-2 gap-4 font-mono tabular-nums">
                       <div>
                         <div className="text-[11px] text-[#7e8192]">Remaining</div>
                         <div className="text-[15px] font-semibold text-white mt-0.5">
@@ -1324,46 +1314,26 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                       <div>
                         <div className="text-[11px] text-[#7e8192]">Required</div>
                         <div className="text-[15px] font-semibold text-white mt-0.5">
-                          {fmtPanelUsd(minDrop)}
+                          {fmtPanelUsd(minAirdrop)}
                         </div>
                       </div>
                     </div>
                   </div>
-                ) : (
-                  <>
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between">
-                        <span className="text-[#7e8192]">Next Drop Pool</span>
-                        <span className="text-white">
-                          {fmtPanelUsd(r.pendingPoolUsdc)} / {fmtPanelUsd(minDrop)}
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-[#7e8192]">Total Distributed</span>
-                        <span className="text-[#2ee59d]">
-                          {fmtPanelUsd(r.totalDistributedUsdc)} (
-                          {fmtNum(r.totalDistributedUnits, 3)} {r.rewardSymbol})
-                        </span>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-[#7e8192]">Your Claimable</span>
-                        <span className="text-[#45f3ff]">
-                          {myHolder
-                            ? `${fmtNum(myHolder.claimableRewardUnits, 4)} ${r.rewardSymbol}`
-                            : "0"}
-                        </span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleClaimRewards}
-                      disabled={claiming || !r.enabled}
-                      className="w-full h-8 bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-40 text-white text-[12px] font-medium rounded-[3px] cursor-pointer"
-                    >
-                      {claiming ? "Claiming..." : `Claim ${r.rewardSymbol} Rewards`}
-                    </button>
-                  </>
                 )}
+
+                {/* Bottom Footer: Next Airdrop (left) + Total Distributed (right) */}
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06] font-mono text-[11px] tabular-nums">
+                  <span className="text-[#8a8f9e] whitespace-nowrap">
+                    Next Airdrop in{" "}
+                    <span className="text-[#d5d8e2]">
+                      {fmtCountdown(nextAirdropTarget, nowMs)}
+                    </span>
+                  </span>
+                  <span className="inline-flex items-baseline gap-1.5 whitespace-nowrap">
+                    <span className="text-[#8a8f9e] font-sans">Total Airdropped</span>
+                    <span className="text-white font-semibold">{totalDistributedUsdLabel}</span>
+                  </span>
+                </div>
               </div>
             </div>
           );

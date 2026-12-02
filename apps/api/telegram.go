@@ -43,11 +43,20 @@ type tgUpdate struct {
 	CallbackQuery *tgCallbackQuery `json:"callback_query,omitempty"`
 }
 
+type tgPhotoSize struct {
+	FileID   string `json:"file_id"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	FileSize int    `json:"file_size,omitempty"`
+}
+
 type tgMessage struct {
 	MessageID   int64          `json:"message_id"`
 	From        *tgUser        `json:"from,omitempty"`
 	Chat        tgChat         `json:"chat"`
 	Text        string         `json:"text,omitempty"`
+	Caption     string         `json:"caption,omitempty"`
+	Photo       []tgPhotoSize  `json:"photo,omitempty"`
 	RichMessage map[string]any `json:"rich_message,omitempty"`
 }
 
@@ -315,6 +324,110 @@ func (c *tgClient) sendMessage(ctx context.Context, chatID int64, text string, k
 	return msg.MessageID, err
 }
 
+func (c *tgClient) sendForceReply(ctx context.Context, chatID int64, text string) (int64, error) {
+	p := map[string]any{
+		"chat_id":                  chatID,
+		"text":                     text,
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": true,
+		"reply_markup": map[string]any{
+			"force_reply": true,
+			"selective":   true,
+		},
+	}
+	var msg tgMessage
+	err := c.callJSON(ctx, "sendMessage", p, &msg)
+	return msg.MessageID, err
+}
+
+func (c *tgClient) sendRichWithPhotoFileID(ctx context.Context, chatID int64, text string, rows [][]tgButton, photoFileID string) (int64, error) {
+	rm := buildRichMessage(text, nil, rows, photoFileID)
+	var msg tgMessage
+	if err := c.callJSON(ctx, "sendRichMessage", map[string]any{"chat_id": chatID, "rich_message": rm}, &msg); err == nil {
+		return msg.MessageID, nil
+	}
+	p := map[string]any{
+		"chat_id":    chatID,
+		"photo":      photoFileID,
+		"caption":    stripRichTags(text),
+		"parse_mode": "HTML",
+	}
+	if len(rows) > 0 {
+		p["reply_markup"] = standardInlineMarkup(rows)
+	}
+	err := c.callJSON(ctx, "sendPhoto", p, &msg)
+	return msg.MessageID, err
+}
+
+func (c *tgClient) editRichWithPhotoFileID(ctx context.Context, chatID, msgID int64, text string, rows [][]tgButton, photoFileID string) error {
+	rm := buildRichMessage(text, nil, rows, photoFileID)
+	err := c.callJSON(ctx, "editMessageText", map[string]any{
+		"chat_id":      chatID,
+		"message_id":   msgID,
+		"rich_message": rm,
+	}, nil)
+	if err == nil || strings.Contains(err.Error(), "message is not modified") {
+		return nil
+	}
+	p := map[string]any{
+		"chat_id":    chatID,
+		"message_id": msgID,
+		"caption":    stripRichTags(text),
+		"parse_mode": "HTML",
+	}
+	if len(rows) > 0 {
+		p["reply_markup"] = standardInlineMarkup(rows)
+	}
+	err2 := c.callJSON(ctx, "editMessageCaption", p, nil)
+	if err2 != nil && strings.Contains(err2.Error(), "message is not modified") {
+		return nil
+	}
+	return err2
+}
+
+func (c *tgClient) downloadFile(ctx context.Context, fileID string) ([]byte, string, error) {
+	if c == nil || c.token == "" || strings.TrimSpace(fileID) == "" {
+		return nil, "", errors.New("telegram file download unavailable")
+	}
+	var out struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := c.callJSON(ctx, "getFile", map[string]any{"file_id": fileID}, &out); err != nil {
+		return nil, "", err
+	}
+	if strings.TrimSpace(out.FilePath) == "" {
+		return nil, "", errors.New("telegram file_path missing")
+	}
+	dlURL := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", c.token, strings.TrimPrefix(out.FilePath, "/"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", fmt.Errorf("telegram file status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	ext := ".jpg"
+	low := strings.ToLower(out.FilePath)
+	switch {
+	case strings.HasSuffix(low, ".png"):
+		ext = ".png"
+	case strings.HasSuffix(low, ".webp"):
+		ext = ".webp"
+	case strings.HasSuffix(low, ".jpeg"):
+		ext = ".jpg"
+	}
+	return data, ext, nil
+}
+
 func (c *tgClient) editMessage(ctx context.Context, chatID, msgID int64, text string, kb [][]tgButton) error {
 	p := map[string]any{
 		"chat_id":                  chatID,
@@ -530,32 +643,29 @@ func (b *Bot) Start(ctx context.Context) {
 	}
 
 	privateCmds := []tgBotCommand{
-		{Command: "start", Description: "Open LightFun menu (Core, EVM & LightFun)"},
-		{Command: "perps", Description: "Trade live Lighter Core Perps"},
-		{Command: "spot", Description: "Trade live Lighter Core Spot markets"},
-		{Command: "evm", Description: "Lighter EVM tokens (LightFun + external EVM)"},
-		{Command: "lightfun", Description: "All LightFun launchpad tokens (EVM & Core)"},
-		{Command: "core", Description: "Lighter Core open Perps & Spot tokens"},
-		{Command: "positions", Description: "Open positions and PnL"},
-		{Command: "wallets", Description: "Manage wallets"},
-		{Command: "funds", Description: "Bridge & cross-chain USDC deposits"},
-		{Command: "chart", Description: "Token or Perp chart (e.g. /chart BTC 15m)"},
-		{Command: "p", Description: "Quick token price & MCap lookup"},
-		{Command: "pnl", Description: "Share PNL card"},
-		{Command: "orders", Description: "Limit orders, TP/SL and alerts"},
+		{Command: "start", Description: "Open LightFun menu"},
+		{Command: "positions", Description: "Open positions and PnL across wallets"},
+		{Command: "perps", Description: "Lighter Core Perps markets"},
+		{Command: "spot", Description: "Lighter Core Spot markets"},
+		{Command: "evm", Description: "LighterEVM markets"},
+		{Command: "lightfun", Description: "LightFun markets"},
+		{Command: "wallet", Description: "Manage active wallet"},
+		{Command: "wallets", Description: "Manage all wallets"},
+		{Command: "bridge", Description: "Bridge In & Bridge Out USDC"},
 		{Command: "launch", Description: "Launch a new token"},
+		{Command: "chart", Description: "Token or Perp chart (e.g. /chart BTC 15m)"},
+		{Command: "pnl", Description: "Share PNL card"},
 		{Command: "rewards", Description: "Claim holder spot rewards"},
-		{Command: "auction", Description: "Live Lighter Core Dutch ticker auctions"},
-		{Command: "settings", Description: "Configure presets, slippage & alerts"},
-		{Command: "cancel", Description: "Cancel active prompt"},
+		{Command: "settings", Description: "Configure buy/sell presets and slippage"},
 	}
 	groupCmds := []tgBotCommand{
 		{Command: "chart", Description: "Chart for any token or Lighter perp (e.g. /chart BTC 15m)"},
 		{Command: "p", Description: "Token price, MCap, volume & bonding progress"},
 		{Command: "pnl", Description: "Share your PNL card for a token"},
-		{Command: "auction", Description: "Current Lighter Core Dutch ticker auctions"},
-		{Command: "evm", Description: "Lighter EVM tokens"},
-		{Command: "lightfun", Description: "All LightFun launchpad tokens"},
+		{Command: "perps", Description: "Lighter Core Perps markets"},
+		{Command: "spot", Description: "Lighter Core Spot markets"},
+		{Command: "evm", Description: "LighterEVM markets"},
+		{Command: "lightfun", Description: "LightFun markets"},
 	}
 	_ = b.tg.setScopedCommands(ctx, "all_private_chats", privateCmds)
 	_ = b.tg.setScopedCommands(ctx, "all_group_chats", groupCmds)
@@ -632,126 +742,10 @@ func (b *Bot) listenEvents(ctx context.Context) {
 
 func (b *Bot) handleHubEvent(ctx context.Context, evType string, p map[string]any) {
 	switch evType {
-	case "LAUNCH_CREATED":
-		id := strField(p, "id")
-		sym := strField(p, "symbol")
-		name := strField(p, "name")
-		mode := strField(p, "mode")
-		if id == "" || sym == "" {
-			return
-		}
-		text := strings.Join([]string{
-			fmt.Sprintf("%s <b>New Launch: %s | %s</b>", emojiTag(emojiAction), htmlEsc(name), htmlEsc(sym)),
-			modeDisplayLabel(mode),
-		}, "\n")
-		kb := [][]tgButton{
-			{
-				{Text: "BUY 50 USDC", Style: "success", CallbackData: "qb:" + id + ":50"},
-				{Text: "BUY 250 USDC", Style: "success", CallbackData: "qb:" + id + ":250"},
-			},
-			{
-				{Text: "Trade " + sym, IconID: emojiWallet, Style: "primary", CallbackData: "t:" + id + ":5m"},
-				{Text: "Close", CallbackData: "del"},
-			},
-		}
-		for _, tgID := range b.eng.ListTgUsersWithLaunchAlerts() {
-			_, _ = b.tg.sendRich(ctx, tgID, text, nil, kb, nil, "")
-		}
-
-	case "ORDER_FILLED":
-		tgID := int64Field(p, "telegramId")
-		if tgID == 0 {
-			for _, id := range b.eng.FindTgUsersByWalletAddress(strField(p, "traderAddress")) {
-				b.notifyOrderFilled(ctx, id, p)
-			}
-			return
-		}
-		b.notifyOrderFilled(ctx, tgID, p)
-
-	case "ORDER_FAILED":
-		tgID := int64Field(p, "telegramId")
-		if tgID == 0 {
-			return
-		}
-		text := fmt.Sprintf("<b>Order Failed</b>\n%s <b>%s</b>\n%s",
-			orderTypeLabel(strField(p, "orderType")), htmlEsc(strField(p, "symbol")), htmlEsc(strField(p, "error")))
-		_, _ = b.tg.sendRich(ctx, tgID, text, nil, [][]tgButton{
-			{{Text: "Open Token", CallbackData: "t:" + strField(p, "launchId") + ":5m"}, {Text: "Close", CallbackData: "del"}},
-		}, nil, "")
-
-	case "PRICE_ALERT_TRIGGERED":
-		tgID := int64Field(p, "telegramId")
-		if tgID == 0 {
-			return
-		}
-		sym := strField(p, "symbol")
-		lid := strField(p, "launchId")
-		dir := "above"
-		if strField(p, "direction") == "BELOW" {
-			dir = "below"
-		}
-		text := fmt.Sprintf("%s <b>%s</b> crossed %s <b>%s MCap</b>\nCurrent: <b>%s MCap</b> · %s",
-			emojiTag(emojiChat), htmlEsc(sym), dir, fmtCompactUSD(floatField(p, "targetMcapUsdc")),
-			fmtCompactUSD(floatField(p, "marketCapUsdc")), fmtPriceShort(floatField(p, "priceUsdc")))
-		_, _ = b.tg.sendRich(ctx, tgID, text, nil, [][]tgButton{
-			{
-				{Text: "BUY 250 USDC", Style: "success", CallbackData: "qb:" + lid + ":250"},
-				{Text: "Trade " + sym, IconID: emojiWallet, Style: "primary", CallbackData: "t:" + lid + ":5m"},
-			},
-			{{Text: "Close", CallbackData: "del"}},
-		}, nil, "")
-
-	case "REWARDS_CLAIMED":
-		dist := floatField(p, "distributedUsdc")
-		if dist <= 0 {
-			return
-		}
-		rawAddrs, ok := p["eligibleAddresses"].([]any)
-		if !ok || len(rawAddrs) == 0 {
-			return
-		}
-		lid := strField(p, "launchId")
-		sym := strField(p, "symbol")
-		rewSym := strField(p, "rewardSymbol")
-		notified := make(map[int64]bool)
-		for _, item := range rawAddrs {
-			addr, ok := item.(string)
-			if !ok {
-				continue
-			}
-			for _, tgID := range b.eng.FindTgUsersByWalletAddress(addr) {
-				if notified[tgID] {
-					continue
-				}
-				u, _ := b.eng.GetTgUser(tgID)
-				if u == nil || !u.AlertsRewards {
-					continue
-				}
-				notified[tgID] = true
-				text := fmt.Sprintf("%s <b>%s Spot Rewards Distributed</b>\nPool: <b>%s</b> in <b>%s</b>",
-					emojiTag(emojiAction), htmlEsc(sym), fmtMoney(dist), htmlEsc(rewSym))
-				_, _ = b.tg.sendRich(ctx, tgID, text, nil, [][]tgButton{
-					{{Text: "Claim Rewards", Style: "success", CallbackData: "cl:" + lid}, {Text: "Close", CallbackData: "del"}},
-				}, nil, "")
-			}
-		}
+	case "LAUNCH_CREATED", "REWARDS_CLAIMED", "PRICE_ALERT_TRIGGERED", "ORDER_FILLED", "ORDER_FAILED":
+		// Launch alerts, reward drops, price alerts, and limit order alerts are disabled in Telegram bot.
+		return
 	}
-}
-
-func (b *Bot) notifyOrderFilled(ctx context.Context, tgID int64, p map[string]any) {
-	lid := strField(p, "launchId")
-	sym := strField(p, "symbol")
-	action := "bought"
-	if strField(p, "side") == "SELL" {
-		action = "sold"
-	}
-	text := fmt.Sprintf("%s <b>%s Filled</b>\nYou've %s %s for %s at %s MCap",
-		emojiTag(emojiConfirm), orderTypeLabel(strField(p, "orderType")), action, htmlEsc(sym),
-		fmtCompactUSD(floatField(p, "usdcAmount")), fmtCompactUSD(floatField(p, "marketCapUsdc")))
-	_, _ = b.tg.sendRich(ctx, tgID, text, nil, [][]tgButton{
-		{{Text: "Open Token", CallbackData: "t:" + lid + ":5m"}, {Text: "Positions", CallbackData: "pf:0"}},
-		{{Text: "Close", CallbackData: "del"}},
-	}, nil, "")
 }
 
 func strField(m map[string]any, k string) string {
@@ -767,15 +761,6 @@ func floatField(m map[string]any, k string) float64 {
 	if v, ok := m[k]; ok {
 		if f, ok := v.(float64); ok {
 			return f
-		}
-	}
-	return 0
-}
-
-func int64Field(m map[string]any, k string) int64 {
-	if v, ok := m[k]; ok {
-		if f, ok := v.(float64); ok {
-			return int64(f)
 		}
 	}
 	return 0

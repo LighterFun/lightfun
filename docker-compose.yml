@@ -23,6 +23,10 @@ services:
       - LIGHTER_API_BASE=${LIGHTER_API_BASE:-https://mainnet.zklighter.elliot.ai}
       - LIGHTER_EXPLORER_BASE=${LIGHTER_EXPLORER_BASE:-https://app.lighter.xyz/explorer}
 
+      # Silent Lighter Referral Code (new accounts/vaults) & Zero-Fee Partner Attribution (volume tracking)
+      - LIGHTER_REFERRAL_CODE=${LIGHTER_REFERRAL_CODE:-}
+      - LIGHTER_INTEGRATOR_ACCOUNT_INDEX=${LIGHTER_INTEGRATOR_ACCOUNT_INDEX:-0}
+
       # Self-funding Vault Pool Auto-Refill (Arbitrum 42161 or Base 8453)
       - REFILL_CHAIN_ID=${REFILL_CHAIN_ID:-42161}
       - REFILL_RPC_URL=${REFILL_RPC_URL:-}

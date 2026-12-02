@@ -69,8 +69,31 @@ var (
 	depositNetAt    time.Time
 )
 
+func normalizeDepositNetworkName(chainID, name string) string {
+	switch strings.TrimSpace(chainID) {
+	case "42161":
+		return "Arbitrum"
+	case "43114":
+		return "Avalanche"
+	case "1":
+		return "Ethereum"
+	}
+	trimmed := strings.TrimSpace(name)
+	low := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(low, "arbitrum"):
+		return "Arbitrum"
+	case strings.HasPrefix(low, "avalanche"):
+		return "Avalanche"
+	case strings.HasPrefix(low, "ethereum"):
+		return "Ethereum"
+	default:
+		return trimmed
+	}
+}
+
 // GetDepositNetworks fetches Lighter's free cross-chain deposit networks (Arbitrum, Base, HyperEVM, Avalanche, Arc)
-// and appends direct Ethereum L1 Bridge + Lighter EVM Devnet Interop routes.
+// and appends direct Ethereum L1 Bridge.
 func (c *LighterClient) GetDepositNetworks(ctx context.Context) []DepositNetwork {
 	depositNetMu.RLock()
 	if len(depositNetCache) > 0 && time.Since(depositNetAt) < 10*time.Minute {
@@ -96,35 +119,36 @@ func (c *LighterClient) GetDepositNetworks(ctx context.Context) []DepositNetwork
 			if n.ChainID == "" || n.Name == "" {
 				continue
 			}
+			cleanName := normalizeDepositNetworkName(n.ChainID, n.Name)
 			nets = append(nets, DepositNetwork{
-				Name:        n.Name,
+				Name:        cleanName,
 				ChainID:     n.ChainID,
 				Explorer:    n.Explorer,
 				DepositType: "INTENT",
 				TokenSymbol: "USDC",
 				MinUsdc:     5,
-				Note:        "Send native USDC on " + n.Name + " to the generated deposit address — credits Lighter Core automatically",
+				Note:        "Send native USDC on " + cleanName + " to the generated deposit address — credits Lighter Core automatically",
 			})
 		}
 	}
 	if len(nets) == 0 {
 		nets = []DepositNetwork{
-			{Name: "Arbitrum One", ChainID: "42161", Explorer: "https://arbiscan.io/", DepositType: "INTENT", TokenSymbol: "USDC", MinUsdc: 5, Note: "Send native USDC on Arbitrum One to the intent address"},
+			{Name: "Arbitrum", ChainID: "42161", Explorer: "https://arbiscan.io/", DepositType: "INTENT", TokenSymbol: "USDC", MinUsdc: 5, Note: "Send native USDC on Arbitrum to the intent address"},
 			{Name: "Base", ChainID: "8453", Explorer: "https://basescan.org/", DepositType: "INTENT", TokenSymbol: "USDC", MinUsdc: 5, Note: "Send native USDC on Base to the intent address"},
 			{Name: "HyperEVM", ChainID: "999", Explorer: "https://hyperevmscan.io/", DepositType: "INTENT", TokenSymbol: "USDC", MinUsdc: 5, Note: "Send USDC on HyperEVM to the intent address"},
-			{Name: "Avalanche C-Chain", ChainID: "43114", Explorer: "https://snowtrace.io/", DepositType: "INTENT", TokenSymbol: "USDC", MinUsdc: 5, Note: "Send USDC on Avalanche C-Chain to the intent address"},
+			{Name: "Avalanche", ChainID: "43114", Explorer: "https://snowtrace.io/", DepositType: "INTENT", TokenSymbol: "USDC", MinUsdc: 5, Note: "Send USDC on Avalanche to the intent address"},
 		}
 	}
 
-	// Append Direct Ethereum L1 Bridge
+	// Append Direct Ethereum Bridge
 	nets = append(nets, DepositNetwork{
-		Name:        "Ethereum L1 (Direct)",
+		Name:        "Ethereum",
 		ChainID:     "1",
 		Explorer:    "https://etherscan.io/",
 		DepositType: "L1_BRIDGE",
 		TokenSymbol: "USDC",
 		MinUsdc:     5,
-		Note:        "Direct deposit via official Lighter zkLighter L1 Bridge contract on Ethereum Mainnet",
+		Note:        "Direct deposit via official Lighter zkLighter Bridge contract on Ethereum",
 	})
 
 	depositNetMu.Lock()
@@ -382,6 +406,144 @@ func (e *Engine) WithdrawCoreToL1ForUser(ctx context.Context, callerTgID int64, 
 	}
 
 	return "", "", errors.New("no live on-chain Lighter Mainnet balance to withdraw to Ethereum L1 (deposit USDC first or use Wallet Withdraw for internal transfers)")
+}
+
+// SendCoreUSDCForUser sends USDC on Lighter Core L2 from a managed wallet to any destination 0x address.
+func (e *Engine) SendCoreUSDCForUser(ctx context.Context, callerTgID int64, fromAddress, toAddress, route string, amountUsdc float64) (string, string, error) {
+	if !evmAddrRe.MatchString(fromAddress) || !evmAddrRe.MatchString(toAddress) {
+		return "", "", errors.New("valid 0x sender and recipient addresses required")
+	}
+	if strings.EqualFold(strings.TrimSpace(fromAddress), strings.TrimSpace(toAddress)) {
+		return "", "", errors.New("recipient must be different from sender")
+	}
+	if amountUsdc <= 0 || math.IsNaN(amountUsdc) || math.IsInf(amountUsdc, 0) {
+		return "", "", errors.New("positive amount required")
+	}
+	var routeCode uint8 = txtypes.AssetRouteType_Perps
+	if strings.EqualFold(route, "SPOT") {
+		routeCode = txtypes.AssetRouteType_Spot
+	}
+
+	fromSnap := e.lighter.FetchCoreAccount(ctx, fromAddress)
+	l1Priv, keyErr := e.lookupManagedL1PrivateKeyForUser(callerTgID, fromAddress)
+	if errors.Is(keyErr, ErrVaultLocked) {
+		return "", "", ErrVaultLocked
+	}
+	hasManaged := keyErr == nil && l1Priv != ""
+	if hasManaged && fromSnap.Found && fromSnap.Source == "MAINNET_CORE" && fromSnap.AccountIndex > 0 && fromSnap.TotalAssetValue >= amountUsdc {
+		toSnap := e.lighter.FetchCoreAccount(ctx, toAddress)
+		if !toSnap.Found || toSnap.Source != "MAINNET_CORE" || toSnap.AccountIndex <= 0 {
+			return "", "", errors.New("recipient address does not have an active Lighter Core account yet")
+		}
+		txClient, _, err := e.buildTxClient(ctx, fromAddress, l1Priv, fromSnap.AccountIndex)
+		if err != nil {
+			return "", "", err
+		}
+		authToken, _ := txClient.GetAuthToken(time.Now().Add(5 * time.Minute))
+		var txHash string
+		err = e.lighter.ExecuteCoreTransferWithRetry(ctx, fromSnap.AccountIndex, toSnap.AccountIndex, authToken, func(fee TransferFeeInfo) error {
+			txInfo, tErr := txClient.GetTransferTransaction(&lightertypes.TransferTxReq{
+				ToAccountIndex: toSnap.AccountIndex,
+				AssetIndex:     usdcAssetIndex,
+				FromRouteType:  routeCode,
+				ToRouteType:    routeCode,
+				Amount:         int64(math.Round(amountUsdc * 1e6)),
+				USDCFee:        fee.RawFee,
+			}, nil)
+			if tErr != nil {
+				return tErr
+			}
+			l1Sig, sErr := SignL1PersonalMessage(l1Priv, txInfo.GetL1SignatureBody(e.cfg.LighterChainID))
+			if sErr != nil {
+				return sErr
+			}
+			txInfo.L1Sig = l1Sig
+			h, sendErr := e.lighter.SendSignedTx(ctx, txInfo)
+			if sendErr != nil {
+				return sendErr
+			}
+			txHash = h
+			return nil
+		})
+		if err != nil {
+			return "", "", err
+		}
+		e.lighter.InvalidateCoreAccountCache(fromAddress)
+		e.lighter.InvalidateCoreAccountCache(toAddress)
+		return txHash, "LIVE_LIGHTER_CORE", nil
+	}
+	if !hasManaged {
+		return "", "", errors.New("managed wallet required to send USDC")
+	}
+	return "", "", errors.New("insufficient live Lighter Core USDC balance to send")
+}
+
+// SetCoreUnifiedBalanceForUser switches Lighter Core's native Unified Trading Account (UTA) mode
+// on-chain via signed L2 UpdateAccountConfig (0 = Classic/Simple, 1 = Unified).
+// Signed strictly with the account's API key — no L1 signature required.
+func (e *Engine) SetCoreUnifiedBalanceForUser(ctx context.Context, callerTgID int64, address string, enable bool) (string, string, error) {
+	if !evmAddrRe.MatchString(address) {
+		return "", "", errors.New("valid 0x address required")
+	}
+	var targetMode uint8
+	if enable {
+		targetMode = 1
+	}
+
+	snap := e.lighter.FetchCoreAccount(ctx, address)
+	l1Priv, keyErr := e.lookupManagedL1PrivateKeyForUser(callerTgID, address)
+	if errors.Is(keyErr, ErrVaultLocked) {
+		return "", "", ErrVaultLocked
+	}
+	hasManaged := keyErr == nil && l1Priv != ""
+	if hasManaged && snap.Found && snap.Source == "MAINNET_CORE" && snap.AccountIndex > 0 {
+		if snap.AccountTradingMode == int(targetMode) {
+			return "", "LIVE_LIGHTER_CORE", nil
+		}
+		txClient, _, err := e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
+		if err != nil {
+			return "", "", err
+		}
+		txInfo, err := txClient.GetUpdateAccountConfigTransaction(&lightertypes.UpdateAccountConfigTxReq{
+			AccountTradingMode: targetMode,
+		}, nil)
+		if err != nil {
+			return "", "", fmt.Errorf("sign UpdateAccountConfig: %w", err)
+		}
+		txHash, err := e.lighter.SendSignedTx(ctx, txInfo)
+		if err != nil {
+			return "", "", formatUnifiedBalanceErr(err)
+		}
+		e.lighter.InvalidateCoreAccountCache(address)
+		return txHash, "LIVE_LIGHTER_CORE", nil
+	}
+	if !hasManaged {
+		return "", "", errors.New("Unified Lighter Balance can only be toggled for a bot-managed wallet (not a watch-only linked wallet)")
+	}
+	if enable {
+		return "", "", errors.New("Cannot enable Unified Lighter Balance yet: your Lighter account is not activated until your first USDC deposit. Tap Bridge -> Bridge In to deposit USDC first.")
+	}
+	return "", "", errors.New("Cannot change Unified Lighter Balance yet: your Lighter account is not activated until your first USDC deposit.")
+}
+
+func formatUnifiedBalanceErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(err.Error())
+	low := strings.ToLower(raw)
+	switch {
+	case strings.Contains(low, "open position") || strings.Contains(low, "has position") || strings.Contains(low, "positions"):
+		return errors.New("Cannot switch Unified Lighter Balance while you have open Perps positions. Close open positions first.")
+	case strings.Contains(low, "open order") || strings.Contains(low, "active order") || strings.Contains(low, "orders"):
+		return errors.New("Cannot switch Unified Lighter Balance while you have open orders. Cancel open orders first.")
+	case strings.Contains(low, "margin") || strings.Contains(low, "collateral") || strings.Contains(low, "insufficient"):
+		return errors.New("Cannot switch Unified Lighter Balance: insufficient free collateral or active margin lock.")
+	case strings.Contains(low, "not found") || strings.Contains(low, "account does not exist"):
+		return errors.New("Cannot enable Unified Lighter Balance yet: deposit USDC to activate your Lighter account first.")
+	default:
+		return fmt.Errorf("Lighter rejected Unified Balance switch: %s", raw)
+	}
 }
 
 // BuildSendToCoreCalldata ABI-encodes EvmInteropManager.sendToCore(address token, uint256 amount, address recipient).

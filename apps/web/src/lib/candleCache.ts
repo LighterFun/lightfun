@@ -47,12 +47,20 @@ export function normalizeClientCandles(list: LighterCandle[], tfSec = 0): Lighte
     const l = Math.min(Number.isFinite(c.l) && c.l > 0 ? c.l : c.c, o, c.c);
     bySec.set(Math.floor(c.t / 1000), { ...c, o, h, l });
   }
-  const sorted = Array.from(bySec.entries())
+  let sorted = Array.from(bySec.entries())
     .sort((a, b) => a[0] - b[0])
     .map(([, c]) => c);
 
   if (tfSec > 0) {
     const stepMs = tfSec * 1000;
+    // Never allow a multi-bar gap (> 2 bars) to stitch disconnected months together (e.g. Aug -> Nov).
+    const maxGapMs = stepMs * 2;
+    for (let i = sorted.length - 1; i >= 1; i--) {
+      if (sorted[i].t - sorted[i - 1].t > maxGapMs) {
+        sorted = sorted.slice(i);
+        break;
+      }
+    }
     for (let i = 1; i < sorted.length; i++) {
       const prev = sorted[i - 1];
       const cur = sorted[i];

@@ -389,6 +389,7 @@ func (m *VaultPoolManager) finalizeSingleVault(ctx context.Context, vaultID, mas
 	if err != nil {
 		return fmt.Errorf("register master API key: %w", err)
 	}
+	m.ensureVaultReferralApplied(ctx, vaultID, masterAddr, masterTxClient)
 
 	// 2. Create isolated Strategy Subaccount if not yet present
 	if subIdx <= 0 {

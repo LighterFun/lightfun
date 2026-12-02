@@ -37,9 +37,29 @@ type CoreOrderInput struct {
 	AmountUsd        float64 `json:"amountUsd"`  // Margin USD for PERP, Quote USD for SPOT BUY
 	SizeBase         float64 `json:"sizeBase"`   // Optional explicit base amount (e.g. SPOT SELL or Close)
 	Price            float64 `json:"price"`      // Optional limit price
-	Leverage         float64 `json:"leverage"`   // 1..maxLev for PERP
+	Leverage         float64 `json:"leverage"`       // 1..maxLev for PERP
 	ReduceOnly       bool    `json:"reduceOnly"`
-	CallerTelegramID int64   `json:"-"` // Set strictly by Telegram bot or HMAC-verified Mini App initData
+	MaxSlippageBps   int     `json:"maxSlippageBps"` // 100..5000 bps (default 1000 = 10%)
+	CallerTelegramID int64   `json:"-"`              // Set strictly by Telegram bot or HMAC-verified Mini App initData
+}
+
+func computeCoreIOCLimitPrice(refPrice float64, isAsk uint8, maxSlippageBps int, priceDec int) float64 {
+	bps := maxSlippageBps
+	if bps <= 0 {
+		bps = DefaultSlippageBps
+	}
+	if bps < 100 {
+		bps = 100
+	}
+	if bps > 5000 {
+		bps = 5000
+	}
+	slip := float64(bps) / 10000.0
+	if isAsk == 0 {
+		return refPrice * (1.0 + slip)
+	}
+	minTick := math.Pow10(-priceDec)
+	return math.Max(refPrice*(1.0-slip), minTick)
 }
 
 type CoreOrderRecord struct {
@@ -229,6 +249,7 @@ func (e *Engine) buildTxClient(ctx context.Context, address, l1PrivHex string, a
 			time.Now().UnixMilli(), strings.ToLower(address))
 		apiKey.Registered = true
 	}
+	e.ensureWalletReferralAppliedAsync(address, txClient)
 	return txClient, apiKey, nil
 }
 
@@ -524,12 +545,14 @@ func (e *Engine) executeLiveLighterOrder(
 		tif = txtypes.GoodTillTime
 		expiry = time.Now().Add(28 * 24 * time.Hour).UnixMilli()
 	} else {
-		// Protective slippage band for IOC market orders (+4% buy / -4% sell)
-		if isAsk == 0 {
-			execPrice = refPrice * 1.04
-		} else {
-			execPrice = refPrice * 0.96
+		// Protective slippage band for IOC market orders using user's configured Lighter Core Max Slippage
+		slipBps := in.MaxSlippageBps
+		if slipBps <= 0 && in.CallerTelegramID > 0 {
+			if u, uErr := e.GetTgUser(in.CallerTelegramID); uErr == nil && u != nil {
+				slipBps = u.ScopeSettings("core").SlippageBps
+			}
 		}
+		execPrice = computeCoreIOCLimitPrice(refPrice, isAsk, slipBps, priceDec)
 	}
 
 	scaledBase := int64(math.Round(sizeBase * math.Pow10(sizeDec)))
@@ -545,7 +568,7 @@ func (e *Engine) executeLiveLighterOrder(
 		reduceOnly = 1
 	}
 
-	orderTx, err := txClient.GetCreateOrderTransaction(&lightertypes.CreateOrderTxReq{
+	orderReq := &lightertypes.CreateOrderTxReq{
 		MarketIndex:      int64(in.MarketID),
 		ClientOrderIndex: time.Now().UnixMicro() & ((1 << 48) - 1),
 		BaseAmount:       scaledBase,
@@ -555,12 +578,20 @@ func (e *Engine) executeLiveLighterOrder(
 		TimeInForce:      tif,
 		ReduceOnly:       reduceOnly,
 		OrderExpiry:      expiry,
-	}, nil)
+	}
+	partnerOpts := buildZeroFeePartnerOpts(e.cfg.LighterIntegratorAccountIndex, snap.AccountIndex)
+	orderTx, err := txClient.GetCreateOrderTransaction(orderReq, partnerOpts)
 	if err != nil {
 		return nil, fmt.Errorf("sign order: %w", err)
 	}
 
 	txHash, err := e.lighter.SendSignedTx(ctx, orderTx)
+	if err != nil && partnerOpts != nil && isPartnerAttributionError(err) {
+		orderReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
+		if plainTx, pErr := txClient.GetCreateOrderTransaction(orderReq, nil); pErr == nil {
+			txHash, err = e.lighter.SendSignedTx(ctx, plainTx)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -790,6 +821,12 @@ func (e *Engine) CloseCorePositionForUser(ctx context.Context, callerTgID int64,
 	if err != nil {
 		return nil, err
 	}
+	slipBps := DefaultSlippageBps
+	if callerTgID > 0 {
+		if u, uErr := e.GetTgUser(callerTgID); uErr == nil && u != nil {
+			slipBps = u.ScopeSettings("core").SlippageBps
+		}
+	}
 	kind := strings.ToUpper(strings.TrimSpace(marketKind))
 	if kind == "SPOT" {
 		for _, h := range port.SpotHoldings {
@@ -801,6 +838,7 @@ func (e *Engine) CloseCorePositionForUser(ctx context.Context, callerTgID int64,
 					Side:             "SELL",
 					OrderType:        "MARKET",
 					SizeBase:         h.SizeBase * (pct / 100.0),
+					MaxSlippageBps:   slipBps,
 					CallerTelegramID: callerTgID,
 				})
 			}
@@ -822,6 +860,7 @@ func (e *Engine) CloseCorePositionForUser(ctx context.Context, callerTgID int64,
 				SizeBase:         p.SizeBase * (pct / 100.0),
 				Leverage:         p.Leverage,
 				ReduceOnly:       true,
+				MaxSlippageBps:   slipBps,
 				CallerTelegramID: callerTgID,
 			})
 		}

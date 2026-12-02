@@ -32,15 +32,31 @@ import (
 )
 
 const (
-	emojiNamespacePerps = "perps"
-	emojiNamespaceSpot  = "spot"
+	emojiNamespacePerps    = "perps"
+	emojiNamespaceSpot     = "spot"
+	usdcEmojiEntityKey     = "perps:usdc_padded"
+	lightFunEmojiEntityKey = "perps:lightfun_logo"
+	lighterEmojiEntityKey  = "perps:lighter_iconmark"
+	navPrevEmojiEntityKey  = "perps:nav_prev"
+	navNextEmojiEntityKey  = "perps:nav_next"
 
 	emojiPackMaxStickers = 200
 	emojiCanvasSize      = 100
-	emojiCanvasInset     = 8
+	emojiCanvasInset     = 10
 	avatarCanvasSize     = 256
 
 	lighterAssetsTokenBase = "https://assets.lighter.xyz/fe/token"
+
+	// Official LightFun flame iconmark (transparent background; both eye cutouts wound opposite
+	// to the outer flame so oksvg NonZero and EvenOdd renderers both cut out both eyes cleanly).
+	lightFunLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="170" height="256" viewBox="0 0 170 256"><path fill="#4DFFFF" fill-rule="evenodd" d="M 0 117.8 L 22.3 147.3 C 29.5 102.4 32.7 52.8 32.7 0 L 79.6 90.9 Q 89.5 71.8 95.5 50 C 112.5 70.2 125.8 95.4 134.3 124.3 Q 144.8 105.8 150.8 84.9 C 160.2 112.4 170 139.8 170 168 C 170 215.8 132 256 85 256 C 38 256 0 215.8 0 168 Z M 40.8 165.8 C 51.4 207.3 68.6 210.4 78.5 197.4 L 40.8 165.8 Z M 136.8 165.8 L 99.1 197.4 C 109 210.4 126.2 207.3 136.8 165.8 Z"/></svg>`
+
+	// Official Lighter iconmark (design/lightfun/light_iconmark.svg, transparent background).
+	lighterIconmarkSVG = `<svg width="106" height="192" viewBox="0 0 106 192" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M0 191.99L45.8955 152.759V0L0 41.3726V191.99Z" fill="#F3F3F3"/><path d="M59.8846 192L105.78 152.845V92.001L59.8846 133.258V192Z" fill="#F3F3F3"/></svg>`
+
+	// Minimalist pagination arrow chevrons (transparent background, padded safe margins).
+	navPrevArrowSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><path fill="#F3F3F3" d="M158 58 L88 128 L158 198 L174 182 L120 128 L174 74 Z"/></svg>`
+	navNextArrowSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><path fill="#F3F3F3" d="M98 58 L168 128 L98 198 L82 182 L136 128 L82 74 Z"/></svg>`
 )
 
 var (
@@ -166,10 +182,134 @@ func (m *EmojiPackManager) hydrateFromDB() {
 	for rows.Next() {
 		var ns, key, eid string
 		if rows.Scan(&ns, &key, &eid) == nil && strings.TrimSpace(eid) != "" {
-			m.emojiIDs[emojiCacheKey(ns, key)] = strings.TrimSpace(eid)
+			clean := strings.TrimSpace(eid)
+			m.emojiIDs[emojiCacheKey(ns, key)] = clean
+			if strings.EqualFold(ns, emojiNamespacePerps) {
+				switch strings.ToLower(strings.TrimSpace(key)) {
+				case usdcEmojiEntityKey:
+					setActiveUSDCEmojiID(clean)
+				case lightFunEmojiEntityKey:
+					setActiveLightFunEmojiID(clean)
+				case lighterEmojiEntityKey:
+					setActiveLighterEmojiID(clean)
+				case navPrevEmojiEntityKey:
+					setActivePrevEmojiID(clean)
+				case navNextEmojiEntityKey:
+					setActiveNextEmojiID(clean)
+				}
+			}
 		}
 	}
 	m.mu.Unlock()
+}
+
+// EnsureUSDCEmoji guarantees LightFun's own padded 100x100 USDC custom emoji (10px safe margin,
+// never clipped on Telegram clients) and activates it globally for emojiTag(emojiUSDC).
+func (m *EmojiPackManager) EnsureUSDCEmoji(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	if id := m.GetEmojiID(emojiNamespacePerps, usdcEmojiEntityKey); id != "" {
+		setActiveUSDCEmojiID(id)
+		return id
+	}
+	img := m.getUsdcBadge(ctx)
+	if img == nil {
+		img = renderFallbackMonogramAvatar("$", false)
+	}
+	id := m.ensureUploadedEmoji(ctx, emojiNamespacePerps, usdcEmojiEntityKey, lighterAssetsTokenBase+"/usdc.png", img, false)
+	if id != "" {
+		setActiveUSDCEmojiID(id)
+	}
+	return id
+}
+
+// EnsureLightFunEmoji guarantees LightFun's official transparent flame logo in our Telegram emoji pack.
+func (m *EmojiPackManager) EnsureLightFunEmoji(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	if id := m.GetEmojiID(emojiNamespacePerps, lightFunEmojiEntityKey); id != "" {
+		setActiveLightFunEmojiID(id)
+		return id
+	}
+	img := renderBrandLogo256(lightFunLogoSVG)
+	if img == nil {
+		return ""
+	}
+	id := m.ensureUploadedEmoji(ctx, emojiNamespacePerps, lightFunEmojiEntityKey, "embedded://lightfun.svg", img, false)
+	if id != "" {
+		setActiveLightFunEmojiID(id)
+	}
+	return id
+}
+
+// EnsureLighterEmoji guarantees Lighter's official transparent iconmark (light_iconmark.svg) in our Telegram emoji pack.
+func (m *EmojiPackManager) EnsureLighterEmoji(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	if id := m.GetEmojiID(emojiNamespacePerps, lighterEmojiEntityKey); id != "" {
+		setActiveLighterEmojiID(id)
+		return id
+	}
+	img := renderBrandLogo256(lighterIconmarkSVG)
+	if img == nil {
+		return ""
+	}
+	id := m.ensureUploadedEmoji(ctx, emojiNamespacePerps, lighterEmojiEntityKey, "embedded://light_iconmark.svg", img, false)
+	if id != "" {
+		setActiveLighterEmojiID(id)
+	}
+	return id
+}
+
+// EnsureNavPrevEmoji registers the clean white left pagination chevron in our Telegram emoji pack.
+func (m *EmojiPackManager) EnsureNavPrevEmoji(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	if id := m.GetEmojiID(emojiNamespacePerps, navPrevEmojiEntityKey); id != "" {
+		setActivePrevEmojiID(id)
+		return id
+	}
+	img := renderBrandLogo256(navPrevArrowSVG)
+	if img == nil {
+		return ""
+	}
+	id := m.ensureUploadedEmoji(ctx, emojiNamespacePerps, navPrevEmojiEntityKey, "embedded://nav_prev.svg", img, false)
+	if id != "" {
+		setActivePrevEmojiID(id)
+	}
+	return id
+}
+
+// EnsureNavNextEmoji registers the clean white right pagination chevron in our Telegram emoji pack.
+func (m *EmojiPackManager) EnsureNavNextEmoji(ctx context.Context) string {
+	if m == nil {
+		return ""
+	}
+	if id := m.GetEmojiID(emojiNamespacePerps, navNextEmojiEntityKey); id != "" {
+		setActiveNextEmojiID(id)
+		return id
+	}
+	img := renderBrandLogo256(navNextArrowSVG)
+	if img == nil {
+		return ""
+	}
+	id := m.ensureUploadedEmoji(ctx, emojiNamespacePerps, navNextEmojiEntityKey, "embedded://nav_next.svg", img, false)
+	if id != "" {
+		setActiveNextEmojiID(id)
+	}
+	return id
+}
+
+func renderBrandLogo256(svgRaw string) image.Image {
+	img := decodeRasterOrSVG([]byte(svgRaw))
+	if img == nil {
+		return nil
+	}
+	return normalizeAvatar256(img, true)
 }
 
 func (m *EmojiPackManager) GetEmojiID(ns, key string) string {
@@ -217,45 +357,60 @@ func (m *EmojiPackManager) SyncExistingPacks(ctx context.Context) {
 		return
 	}
 	for _, ns := range []string{emojiNamespacePerps, emojiNamespaceSpot} {
-		packName := buildLightFunPackName(ns, 1, uname)
-		set, exists, err := m.tg.getStickerSet(ctx, packName)
-		if err != nil || !exists {
-			continue
+		for seq := 1; seq <= 20; seq++ {
+			packName := buildLightFunPackName(ns, seq, uname)
+			set, exists, err := m.tg.getStickerSet(ctx, packName)
+			if err != nil {
+				break
+			}
+			if !exists {
+				break
+			}
+			status := "open"
+			if len(set.Stickers) >= emojiPackMaxStickers {
+				status = "full"
+			}
+			title := set.Title
+			if title == "" {
+				title = buildLightFunPackTitle(ns, seq)
+			}
+			_, _ = m.db.Exec(`
+				INSERT INTO tg_custom_emoji_packs (namespace, sequence, pack_name, title, sticker_count, status, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(namespace, sequence) DO UPDATE SET
+					pack_name=excluded.pack_name, title=excluded.title,
+					sticker_count=excluded.sticker_count, status=excluded.status, updated_at=excluded.updated_at
+			`, ns, seq, set.Name, title, len(set.Stickers), status, time.Now().UnixMilli())
+			log.Printf("telegram emoji pack synced: %s (%d stickers, %s)", set.Name, len(set.Stickers), status)
 		}
-		status := "open"
-		if len(set.Stickers) >= emojiPackMaxStickers {
-			status = "full"
-		}
-		title := set.Title
-		if title == "" {
-			title = buildLightFunPackTitle(ns, 1)
-		}
-		_, _ = m.db.Exec(`
-			INSERT INTO tg_custom_emoji_packs (namespace, sequence, pack_name, title, sticker_count, status, updated_at)
-			VALUES (?, 1, ?, ?, ?, ?, ?)
-			ON CONFLICT(namespace, sequence) DO UPDATE SET
-				pack_name=excluded.pack_name, title=excluded.title,
-				sticker_count=excluded.sticker_count, status=excluded.status, updated_at=excluded.updated_at
-		`, ns, set.Name, title, len(set.Stickers), status, time.Now().UnixMilli())
-		log.Printf("telegram emoji pack synced: %s (%d stickers)", set.Name, len(set.Stickers))
 	}
 }
 
-// PrewarmMarkets gently syncs custom emoji avatars for all Lighter Spot markets
-// and the top Perp markets by 24h volume in the background.
+// PrewarmMarkets gently syncs custom emoji avatars for all Lighter Spot and Perp
+// markets in the background, skipping already-registered markets immediately.
 func (m *EmojiPackManager) PrewarmMarkets(ctx context.Context, lighter *LighterClient) {
 	if m == nil || lighter == nil {
 		return
 	}
 	m.SyncExistingPacks(ctx)
 
-	spots := lighter.GetSpots()
-	for _, s := range spots {
+	// Always ensure our own padded brand & USDC custom emojis first so UI headers & buttons never clip.
+	brandEnsures := []struct {
+		key string
+		fn  func(context.Context) string
+	}{
+		{usdcEmojiEntityKey, m.EnsureUSDCEmoji},
+		{lightFunEmojiEntityKey, m.EnsureLightFunEmoji},
+		{lighterEmojiEntityKey, m.EnsureLighterEmoji},
+		{navPrevEmojiEntityKey, m.EnsureNavPrevEmoji},
+		{navNextEmojiEntityKey, m.EnsureNavNextEmoji},
+	}
+	for _, item := range brandEnsures {
 		if ctx.Err() != nil {
 			return
 		}
-		had := m.SpotEmojiID(s.BaseSymbol, s.QuoteSymbol) != ""
-		m.EnsureSpotEmoji(ctx, s.BaseSymbol, s.QuoteSymbol)
+		had := m.GetEmojiID(emojiNamespacePerps, item.key) != ""
+		item.fn(ctx)
 		if !had {
 			if !sleepCtx(ctx, 700*time.Millisecond) {
 				return
@@ -263,15 +418,46 @@ func (m *EmojiPackManager) PrewarmMarkets(ctx context.Context, lighter *LighterC
 		}
 	}
 
-	perps := lighter.GetPerps()
-	limit := minInt(40, len(perps))
-	for i := 0; i < limit; i++ {
+	m.WarmNewMarkets(ctx, lighter.GetPerps(), lighter.GetSpots())
+}
+
+// WarmNewMarkets immediately caches web PNG avatars and registers Telegram custom emojis
+// for newly discovered Lighter Spot and Perp listings without requiring a restart.
+func (m *EmojiPackManager) WarmNewMarkets(ctx context.Context, perps []LighterPerpMarket, spots []LighterSpotMarket) {
+	if m == nil || (len(perps) == 0 && len(spots) == 0) {
+		return
+	}
+	for _, s := range spots {
 		if ctx.Err() != nil {
 			return
 		}
-		p := perps[i]
+		if strings.TrimSpace(s.BaseSymbol) == "" {
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		_, _ = m.GetAvatarPNG(reqCtx, "spot", s.BaseSymbol)
+		had := m.SpotEmojiID(s.BaseSymbol, s.QuoteSymbol) != ""
+		m.EnsureSpotEmoji(reqCtx, s.BaseSymbol, s.QuoteSymbol)
+		cancel()
+		if !had {
+			if !sleepCtx(ctx, 700*time.Millisecond) {
+				return
+			}
+		}
+	}
+
+	for _, p := range perps {
+		if ctx.Err() != nil {
+			return
+		}
+		if strings.TrimSpace(p.Symbol) == "" {
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		_, _ = m.GetAvatarPNG(reqCtx, "perp", p.Symbol)
 		had := m.PerpEmojiID(p.Symbol) != ""
-		m.EnsurePerpEmoji(ctx, p.Symbol)
+		m.EnsurePerpEmoji(reqCtx, p.Symbol)
+		cancel()
 		if !had {
 			if !sleepCtx(ctx, 700*time.Millisecond) {
 				return
@@ -685,7 +871,13 @@ func decodeRasterOrSVG(raw []byte) image.Image {
 		return nil
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, avatarCanvasSize, avatarCanvasSize))
-	icon.SetTarget(0, 0, float64(avatarCanvasSize), float64(avatarCanvasSize))
+	// Preserve SVG aspect ratio centered cleanly inside the square canvas so icons never stretch or clip.
+	vw, vh := icon.ViewBox.W, icon.ViewBox.H
+	scale := math.Min(float64(avatarCanvasSize)/vw, float64(avatarCanvasSize)/vh)
+	tw, th := vw*scale, vh*scale
+	ox := (float64(avatarCanvasSize) - tw) / 2
+	oy := (float64(avatarCanvasSize) - th) / 2
+	icon.SetTarget(ox, oy, tw, th)
 	scanner := rasterx.NewScannerGV(avatarCanvasSize, avatarCanvasSize, dst, dst.Bounds())
 	raster := rasterx.NewDasher(avatarCanvasSize, avatarCanvasSize, scanner)
 	icon.Draw(raster, 1.0)
@@ -871,12 +1063,22 @@ func renderFallbackMonogramAvatar(symbol string, isSpot bool) *image.RGBA {
 	return out
 }
 
-// buildCustomEmoji100PNG renders a Telegram-compliant 100x100 static custom emoji PNG.
+// buildCustomEmoji100PNG renders a Telegram-compliant 100x100 static custom emoji PNG
+// with a guaranteed 10px transparent safe margin on every side so Telegram clients never clip edges.
 func buildCustomEmoji100PNG(src image.Image) ([]byte, error) {
 	canvas := image.NewNRGBA(image.Rect(0, 0, emojiCanvasSize, emojiCanvasSize))
-	inner := emojiCanvasSize - 2*emojiCanvasInset
-	dstRect := image.Rect(emojiCanvasInset, emojiCanvasInset, emojiCanvasInset+inner, emojiCanvasInset+inner)
-	xdraw.CatmullRom.Scale(canvas, dstRect, src, src.Bounds(), draw.Over, nil)
+	sb := src.Bounds()
+	sw, sh := float64(sb.Dx()), float64(sb.Dy())
+	if sw > 0 && sh > 0 {
+		inner := float64(emojiCanvasSize - 2*emojiCanvasInset)
+		scale := math.Min(inner/sw, inner/sh)
+		tw := maxInt(1, int(math.Round(sw*scale)))
+		th := maxInt(1, int(math.Round(sh*scale)))
+		ox := (emojiCanvasSize - tw) / 2
+		oy := (emojiCanvasSize - th) / 2
+		dstRect := image.Rect(ox, oy, ox+tw, oy+th)
+		xdraw.CatmullRom.Scale(canvas, dstRect, src, sb, draw.Over, nil)
+	}
 
 	var buf bytes.Buffer
 	enc := png.Encoder{CompressionLevel: png.BestCompression}

@@ -489,6 +489,39 @@ func TestLiveModeZeroFakeBalancesAndPreservedSeedTokens(t *testing.T) {
 	if res, err := eng.TransferCoreRoute(context.Background(), w.Address, "PERPS", "SPOT", 50); err == nil {
 		t.Fatalf("expected unfunded route transfer to fail, got %+v", res)
 	}
+
+	// PurgeDemoLaunches must delete all seeded demo tokens/auctions/trades while keeping real user launches & wallets
+	_, err = db.Exec(`INSERT INTO launches (
+		id, mode, name, symbol, description, creator_address, evm_token_address, curve_contract_address, chain_id,
+		total_supply, circulating_supply, virtual_usdc_reserve, virtual_token_reserve, real_usdc_reserve,
+		graduation_target_usdc, graduated, price_usdc, market_cap_usdc, volume_24h_usdc, trades_count, holders_count,
+		fee_split_json, created_at, updated_at
+	) VALUES (
+		'lnch_real_user', 'EVM_PERP_BACKED', 'Real User Token', 'REAL', 'Real launch',
+		?, '0x1111111111111111111111111111111111111111', '0x2222222222222222222222222222222222222222', 19529,
+		1000000000, 0, 12000, 1000000000, 10, 50000, 0, 0.000012, 12000, 10, 1, 1, '{}', 1, 1
+	)`, w.Address)
+	if err != nil {
+		t.Fatalf("insert real launch: %v", err)
+	}
+	PurgeDemoLaunches(db)
+
+	for _, sym := range []string{"BTC5X", "LGOLD", "LCORE"} {
+		if d, err := eng.ResolveLaunchExact(sym); err != nil || d != nil {
+			t.Fatalf("demo token %s should be purged, got %+v err=%v", sym, d, err)
+		}
+	}
+	if realLaunch, err := eng.ResolveLaunchExact("REAL"); err != nil || realLaunch == nil {
+		t.Fatalf("real user launch must be preserved after PurgeDemoLaunches, got %+v err=%v", realLaunch, err)
+	}
+	var auctionCnt int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM auctions`).Scan(&auctionCnt)
+	if auctionCnt != 0 {
+		t.Fatalf("expected 0 demo auctions after PurgeDemoLaunches, got %d", auctionCnt)
+	}
+	if wallets, err := eng.ListTgWallets(9090); err != nil || len(wallets) != 1 {
+		t.Fatalf("real user wallet must be preserved after PurgeDemoLaunches: len=%d err=%v", len(wallets), err)
+	}
 }
 
 func TestSpotMarketStatsSubscriptionUpdate(t *testing.T) {
@@ -860,5 +893,118 @@ func TestCandleStoreHotRAMCacheAndBundleAndGzip(t *testing.T) {
 	handler.ServeHTTP(nmRec, nmReq)
 	if nmRec.Code != http.StatusNotModified || nmRec.Body.Len() != 0 || nmRec.Header().Get("Content-Encoding") != "" {
 		t.Fatalf("304 response corrupted: code=%d len=%d enc=%q", nmRec.Code, nmRec.Body.Len(), nmRec.Header().Get("Content-Encoding"))
+	}
+}
+
+func TestCandleStoreHistoricalBackfillNeverPoisonsHotCache(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := OpenDB(filepath.Join(tmpDir, "no_poison.db"))
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer db.Close()
+
+	const bucketMs = int64(15 * 60 * 1000)
+	nowBucket := (time.Now().UnixMilli() / bucketMs) * bucketMs
+
+	// Seed continuous recent bars (last 600 bars = ~6 days) into SQLite only (cold RAM hot cache)
+	recent := make([]LighterCandle, 0, 600)
+	for i := 599; i >= 0; i-- {
+		px := 4.50 + float64(599-i)*0.001
+		recent = append(recent, LighterCandle{
+			T: nowBucket - int64(i)*bucketMs,
+			O: px, H: px + 0.01, L: px - 0.01, C: px + 0.001, V: 10, Q: px * 10,
+		})
+	}
+	// Ancient bars from 3 months ago (~8,000 bars earlier, simulating Aug -> Nov cliff scenario!)
+	ancient := make([]LighterCandle, 0, 500)
+	for i := 8500; i > 8000; i-- {
+		px := 3.80 + float64(8500-i)*0.001
+		ancient = append(ancient, LighterCandle{
+			T: nowBucket - int64(i)*bucketMs,
+			O: px, H: px + 0.01, L: px - 0.01, C: px + 0.001, V: 5, Q: px * 5,
+		})
+	}
+
+	// Upstream server always returns 500 error to prove SQLite + hot cache MUST NEVER fall back to ancient bars
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	lighter := NewLighterClient(Config{LighterAPIBase: srv.URL})
+	cs := NewCandleStore(db, lighter, NewEventHub())
+	lighter.AttachRealtime(cs, nil)
+
+	// 1. Persist recent bars into SQLite, then evict s.hot (simulating boot where only top 300 series preload)
+	if err := cs.persistBatch(2051, "15m", recent, false); err != nil {
+		t.Fatalf("persist recent: %v", err)
+	}
+	cs.mu.Lock()
+	delete(cs.hot, candleKey{marketID: 2051, tf: "15m"})
+	cs.mu.Unlock()
+
+	// 2. Simulate background runBackfillLoop persisting a 3-month-old historical chunk (isHistorical = true)
+	if err := cs.persistBatchWithMode(2051, "15m", ancient, false, true); err != nil {
+		t.Fatalf("persist ancient historical chunk: %v", err)
+	}
+
+	// s.hot must NOT have been created with ancient bars!
+	cs.mu.RLock()
+	_, hotExists := cs.hot[candleKey{marketID: 2051, tf: "15m"}]
+	cs.mu.RUnlock()
+	if hotExists {
+		t.Fatalf("historical backfill chunk must NEVER create a cold s.hot entry")
+	}
+
+	// 3. GetCandles(countBack=500) must return strictly contiguous recent bars ending at nowBucket (ZERO 3-month gap!)
+	got, err := cs.GetCandles(context.Background(), 2051, "15m", 500)
+	if err != nil {
+		t.Fatalf("GetCandles: %v", err)
+	}
+	if len(got) != 500 || got[len(got)-1].T != nowBucket {
+		t.Fatalf("expected 500 live contiguous bars ending at %d, got len=%d last=%d", nowBucket, len(got), got[len(got)-1].T)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].T-got[i-1].T > bucketMs {
+			t.Fatalf("gap leaked into GetCandles at idx %d: %d -> %d", i, got[i-1].T, got[i].T)
+		}
+	}
+
+	// 4. Even when s.hot IS warm (600 recent bars), persisting another disconnected ancient chunk must NOT splice a gap into s.hot!
+	if err := cs.persistBatchWithMode(2051, "15m", ancient, false, true); err != nil {
+		t.Fatalf("persist second ancient chunk: %v", err)
+	}
+	got1000, err := cs.GetCandles(context.Background(), 2051, "15m", 1000)
+	if err != nil {
+		t.Fatalf("GetCandles 1000: %v", err)
+	}
+	if len(got1000) != 600 {
+		t.Fatalf("expected strictly 600 contiguous bars (ancient disconnected bars excluded), got %d", len(got1000))
+	}
+	for i := 1; i < len(got1000); i++ {
+		if got1000[i].T-got1000[i-1].T > bucketMs {
+			t.Fatalf("gap spliced into s.hot at idx %d: %d -> %d", i, got1000[i-1].T, got1000[i].T)
+		}
+	}
+
+	// 5. GetCandlesBefore right before recent[0] must NOT return ancient 3-month-old bars across the gap!
+	older, err := cs.GetCandlesBefore(context.Background(), 2051, "15m", 200, recent[0].T)
+	if err != nil {
+		t.Fatalf("GetCandlesBefore err: %v", err)
+	}
+	if len(older) != 0 {
+		t.Fatalf("expected 0 bars (refuse stitching 3-month gap when upstream fails), got %d bars ending at %d (want boundary %d)",
+			len(older), older[len(older)-1].T, recent[0].T)
+	}
+
+	// 6. nextStaleOrMissingHead must prioritize stale 1m head over fresh 15m head!
+	stale1m := []LighterCandle{{T: nowBucket - 10*60*1000, O: 4.5, H: 4.6, L: 4.4, C: 4.55}}
+	if err := cs.persistBatch(2051, "1m", stale1m, false); err != nil {
+		t.Fatalf("persist stale 1m: %v", err)
+	}
+	mid, tf, found := cs.nextStaleOrMissingHead([]int{2051}, []string{"15m", "1m"}, map[candleKey]time.Time{})
+	if !found || mid != 2051 || tf != "1m" {
+		t.Fatalf("expected stale 1m head to be picked first, got found=%v mid=%d tf=%s", found, mid, tf)
 	}
 }

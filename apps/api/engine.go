@@ -579,7 +579,7 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 				TraderAddress:    in.CreatorAddress,
 				Side:             "BUY",
 				Amount:           in.InitialBuyUsdc,
-				MaxSlippageBps:   500,
+				MaxSlippageBps:   5000,
 				CallerTelegramID: in.CallerTelegramID,
 			})
 			if err != nil {
@@ -855,6 +855,20 @@ func (e *Engine) commitTradeLocked(l *LaunchToken, in TradeRequestInput, liveTxH
 	}
 	if quote.TokenAmount <= 0 || quote.GrossUsdc <= 0 {
 		return nil, nil, errors.New("trade amount too small")
+	}
+	// Real AMM execution slippage check (protects amountOutMin vs pre-trade spot price).
+	if in.MaxSlippageBps > 0 && l.VirtualUsdcReserve > 0 && l.VirtualTokenReserve > 0 {
+		spotBefore := l.VirtualUsdcReserve / l.VirtualTokenReserve
+		var execSlipPct float64
+		if in.Side == "BUY" {
+			execSlipPct = ((quote.ExecutionPriceUsdc - spotBefore) / spotBefore) * 100
+		} else {
+			execSlipPct = ((spotBefore - quote.ExecutionPriceUsdc) / spotBefore) * 100
+		}
+		maxSlipPct := float64(in.MaxSlippageBps) / 100.0
+		if execSlipPct > maxSlipPct+1e-9 {
+			return nil, nil, fmt.Errorf("slippage exceeded: %.2f%% > max %.0f%% (adjust Max Slippage in /settings)", execSlipPct, maxSlipPct)
+		}
 	}
 
 	acc := 0.0
@@ -1641,8 +1655,8 @@ func (e *Engine) SeedInitialEcosystem() {
 		CreatorAddress: creator, InitialBuyUsdc: 2400, GraduationTargetUsdc: 50000,
 		PerpMarketID: &mid, PerpDirection: "LONG", PerpLeverage: math.Min(5, float64(perp.MaxLeverage)),
 	}); err == nil {
-		_, _, _ = e.ExecuteTrade(l1.ID, TradeRequestInput{TraderAddress: traderA, Side: "BUY", Amount: 1850, MaxSlippageBps: 500})
-		_, _, _ = e.ExecuteTrade(l1.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 1120, MaxSlippageBps: 500})
+		_, _, _ = e.ExecuteTrade(l1.ID, TradeRequestInput{TraderAddress: traderA, Side: "BUY", Amount: 1850, MaxSlippageBps: 5000})
+		_, _, _ = e.ExecuteTrade(l1.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 1120, MaxSlippageBps: 5000})
 	}
 
 	spot := e.lighter.FindSpotByBase("XAUT")
@@ -1662,8 +1676,8 @@ func (e *Engine) SeedInitialEcosystem() {
 		CreatorAddress: creator, InitialBuyUsdc: 1600, GraduationTargetUsdc: 40000,
 		RewardSpotMarketID: spotID, RewardSymbol: rewSym, RewardVenue: "LIGHTER_EVM",
 	}); err == nil {
-		_, _, _ = e.ExecuteTrade(l2.ID, TradeRequestInput{TraderAddress: traderA, Side: "BUY", Amount: 2200, MaxSlippageBps: 500})
-		_, _, _ = e.ExecuteTrade(l2.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 940, MaxSlippageBps: 500})
+		_, _, _ = e.ExecuteTrade(l2.ID, TradeRequestInput{TraderAddress: traderA, Side: "BUY", Amount: 2200, MaxSlippageBps: 5000})
+		_, _, _ = e.ExecuteTrade(l2.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 940, MaxSlippageBps: 5000})
 	}
 
 	if l3, err := e.CreateLaunch(CreateLaunchInput{
@@ -1671,7 +1685,7 @@ func (e *Engine) SeedInitialEcosystem() {
 		Description:    "Lighter Core spot ticker launch staged for L1InteropManager.",
 		CreatorAddress: creator, InitialBuyUsdc: 1500, GraduationTargetUsdc: 60000, AuctionBidUsdc: 850,
 	}); err == nil {
-		_, _, _ = e.ExecuteTrade(l3.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 1450, MaxSlippageBps: 500})
+		_, _, _ = e.ExecuteTrade(l3.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 1450, MaxSlippageBps: 5000})
 	}
 }
 

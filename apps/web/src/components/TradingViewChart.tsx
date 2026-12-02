@@ -279,16 +279,26 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
       const p = ev.payload as { marketId?: number; resolution?: string; candle?: LighterCandle } | undefined;
       if (!p?.candle || p.marketId !== mid || p.resolution !== perpTf) return;
       const liveBar = p.candle;
+      const stepMs = PERP_TF_SECONDS[perpTf] * 1000;
       setPerpRawCandles((prev) => {
         if (prev.length === 0) return [liveBar];
         const last = prev[prev.length - 1];
-        if (last.t === liveBar.t) {
+        if (liveBar.t === last.t) {
           const next = prev.slice();
           next[next.length - 1] = liveBar;
           return next;
         }
-        if (liveBar.t > last.t) {
+        if (liveBar.t > last.t && liveBar.t <= last.t + stepMs) {
           return [...prev, liveBar];
+        }
+        if (liveBar.t > last.t + stepMs) {
+          // Multi-bar gap (e.g. tab sleep): refresh full contiguous tail instead of stitching a cliff.
+          api
+            .marketCandles(mid, perpTf, 200)
+            .then((rows) => {
+              if (!cancelled && rows.length > 0) setPerpRawCandles(rows);
+            })
+            .catch(() => {});
         }
         return prev;
       });
@@ -323,8 +333,14 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
         volume: c.V > 0 ? c.V : c.v * c.c,
       });
     }
-    const sorted = Array.from(bySec.values()).sort((a, b) => a.time - b.time);
+    let sorted = Array.from(bySec.values()).sort((a, b) => a.time - b.time);
     const stepSec = PERP_TF_SECONDS[perpTf];
+    for (let i = sorted.length - 1; i >= 1; i--) {
+      if (sorted[i].time - sorted[i - 1].time > stepSec * 2) {
+        sorted = sorted.slice(i);
+        break;
+      }
+    }
     for (let i = 1; i < sorted.length; i++) {
       const prev = sorted[i - 1];
       const cur = sorted[i];
@@ -358,8 +374,8 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
 
     const chart = createChart(el, {
       layout: {
-        background: { type: ColorType.Solid, color: "#0b0c12" },
-        textColor: "#7e8192",
+        background: { type: ColorType.Solid, color: "#06060c" },
+        textColor: "#8a8f9e",
         fontFamily: "'Space Grotesk', 'Chainzy', sans-serif",
         fontSize: 12,
         attributionLogo: false,
@@ -371,12 +387,12 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: {
-          color: "rgba(255, 255, 255, 0.22)",
-          labelBackgroundColor: "#1e202c",
+          color: "rgba(255, 255, 255, 0.18)",
+          labelBackgroundColor: "#141722",
         },
         horzLine: {
-          color: "rgba(255, 255, 255, 0.22)",
-          labelBackgroundColor: "#1e202c",
+          color: "rgba(255, 255, 255, 0.18)",
+          labelBackgroundColor: "#141722",
         },
       },
       rightPriceScale: {
@@ -414,10 +430,10 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
     });
 
     const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: "#2ee59d",
-      downColor: "#e9445a",
-      wickUpColor: "#2ee59d",
-      wickDownColor: "#e9445a",
+      upColor: "#3cffb2",
+      downColor: "#ff335c",
+      wickUpColor: "#3cffb2",
+      wickDownColor: "#ff335c",
       borderVisible: false,
       priceFormat: {
         type: "custom",
@@ -638,7 +654,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
         volumeSeries.update({
           time: c.time,
           value: c.volume,
-          color: c.close >= c.open ? "rgba(46, 229, 157, 0.24)" : "rgba(233, 68, 90, 0.24)",
+          color: c.close >= c.open ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 51, 92, 0.24)",
         });
       }
       seriesStateRef.current = {
@@ -669,7 +685,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
     const volData: HistogramData[] = candles.map((c) => ({
       time: c.time,
       value: c.volume,
-      color: c.close >= c.open ? "rgba(46, 229, 157, 0.24)" : "rgba(233, 68, 90, 0.24)",
+      color: c.close >= c.open ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 51, 92, 0.24)",
     }));
 
     candleSeries.setData(candleData);
@@ -790,10 +806,10 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
   };
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 bg-[#0b0c12]">
+    <div className="flex flex-col flex-1 min-h-0 bg-[#06060c]">
       <div className="relative flex-1 min-h-[140px] w-full">
         {activeSource === "perp" && perpLoading && perpCandles.length === 0 && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0b0c12]/80 font-mono text-[11px] text-[#7e8192]">
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#06060c]/80 font-mono text-[11px] text-[#7e8192]">
             Loading {perpBacking?.symbol}-PERP candles...
           </div>
         )}
@@ -844,7 +860,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
 
             {activeSource === "token" ? (
               <>
-                <div className="inline-flex items-center gap-0.5 bg-[#0b0c12]/70 backdrop-blur-[3px] rounded-[3px]">
+                <div className="inline-flex items-center gap-0.5 bg-[#06060c]/75 backdrop-blur-[3px] rounded-[3px]">
                   {(["1s", "1m", "5m", "15m", "1h"] as const).map((interval) => (
                     <button
                       key={interval}
@@ -893,7 +909,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
                 </div>
               </>
             ) : (
-              <div className="inline-flex items-center gap-0.5 bg-[#0b0c12]/70 backdrop-blur-[3px] rounded-[3px]">
+              <div className="inline-flex items-center gap-0.5 bg-[#06060c]/75 backdrop-blur-[3px] rounded-[3px]">
                 {(["1m", "5m", "15m", "1h", "1d"] as const).map((interval) => (
                   <button
                     key={interval}
@@ -917,25 +933,25 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="text-[#7e8192]">
                   O{" "}
-                  <span className={isUp ? "text-[#2ee59d]" : "text-[#e9445a]"}>
+                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff335c]"}>
                     {fmtVal(activeCandle.open)}
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   H{" "}
-                  <span className={isUp ? "text-[#2ee59d]" : "text-[#e9445a]"}>
+                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff335c]"}>
                     {fmtVal(activeCandle.high)}
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   L{" "}
-                  <span className={isUp ? "text-[#2ee59d]" : "text-[#e9445a]"}>
+                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff335c]"}>
                     {fmtVal(activeCandle.low)}
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   C{" "}
-                  <span className={isUp ? "text-[#2ee59d]" : "text-[#e9445a]"}>
+                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff335c]"}>
                     {fmtVal(activeCandle.close)}
                   </span>
                 </span>

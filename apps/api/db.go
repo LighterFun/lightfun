@@ -149,12 +149,12 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		username TEXT NOT NULL DEFAULT '',
 		first_name TEXT NOT NULL DEFAULT '',
 		active_wallet_id TEXT NOT NULL DEFAULT '',
-		slippage_bps INTEGER NOT NULL DEFAULT 300,
+		slippage_bps INTEGER NOT NULL DEFAULT 1000,
 		turbo_mode INTEGER NOT NULL DEFAULT 1,
 		buy_presets_json TEXT NOT NULL DEFAULT '[50,250]',
 		sell_presets_json TEXT NOT NULL DEFAULT '[50,100]',
-		alerts_new_launches INTEGER NOT NULL DEFAULT 1,
-		alerts_rewards INTEGER NOT NULL DEFAULT 1,
+		alerts_new_launches INTEGER NOT NULL DEFAULT 0,
+		alerts_rewards INTEGER NOT NULL DEFAULT 0,
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	);
@@ -359,11 +359,15 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		{"holders", "held_since", "INTEGER NOT NULL DEFAULT 0"},
 		{"tg_users", "vault_pin_salt", "TEXT NOT NULL DEFAULT ''"},
 		{"tg_users", "vault_pin_hash", "TEXT NOT NULL DEFAULT ''"},
+		{"tg_users", "trade_settings_json", "TEXT NOT NULL DEFAULT ''"},
 		{"launches", "master_account_index", "INTEGER NOT NULL DEFAULT 0"},
 		{"launches", "subaccount_index", "INTEGER NOT NULL DEFAULT 0"},
 		{"launches", "core_master_address", "TEXT NOT NULL DEFAULT ''"},
 		{"launches", "settlement_mode", "TEXT NOT NULL DEFAULT 'PAPER_SIM'"},
 		{"launches", "vault_id", "TEXT NOT NULL DEFAULT ''"},
+		{"lighter_api_keys", "referral_applied", "INTEGER NOT NULL DEFAULT 0"},
+		{"lighter_api_keys", "referral_code", "TEXT NOT NULL DEFAULT ''"},
+		{"token_vault_pool", "referral_applied", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		if err := ensureColumn(db, m.table, m.col, m.def); err != nil {
@@ -372,17 +376,54 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		}
 	}
 	_, _ = db.Exec(`UPDATE holders SET held_since = updated_at WHERE balance > 0 AND held_since = 0`)
+	_, _ = db.Exec(`UPDATE tg_wallets SET label = 'W' || SUBSTR(label, 9) WHERE label LIKE 'Wallet #%'`)
+	_, _ = db.Exec(`UPDATE tg_wallets SET label = 'W' || SUBSTR(label, 11) WHERE label LIKE 'Imported #%'`)
 	return db, nil
 }
 
-// ResetSimulatedBalances zeroes out legacy paper-trading ledger balances and clears simulated core positions
-// while preserving seeded launchpad tokens, price history, holders, and auctions.
+// ResetSimulatedBalances zeroes out legacy paper-trading ledger balances and clears simulated core positions.
 func ResetSimulatedBalances(db *sql.DB) {
 	if db == nil {
 		return
 	}
 	_, _ = db.Exec(`UPDATE wallet_balances SET core_usdc = 0, evm_usdc = 0 WHERE core_usdc != 0 OR evm_usdc != 0`)
 	_, _ = db.Exec(`DELETE FROM core_positions WHERE execution_mode = 'UNIFIED_SIM'`)
+}
+
+// PurgeDemoLaunches removes all synthetic seed tokens (BTC5X, LGOLD, LCORE), their trades,
+// holders, price history, limit orders, price alerts, and demo auctions, while preserving
+// real user launches, Telegram wallets, and market candles.
+func PurgeDemoLaunches(db *sql.DB) {
+	if db == nil {
+		return
+	}
+	const demoCreator = "0x71c7656ec7ab88b098defb751b7401b5f6d8976f"
+	rows, err := db.Query(`SELECT id FROM launches WHERE LOWER(creator_address) = ?`, demoCreator)
+	if err == nil {
+		var demoIDs []string
+		for rows.Next() {
+			var id string
+			if rows.Scan(&id) == nil && id != "" {
+				demoIDs = append(demoIDs, id)
+			}
+		}
+		_ = rows.Close()
+		for _, id := range demoIDs {
+			_, _ = db.Exec(`DELETE FROM trades WHERE launch_id = ?`, id)
+			_, _ = db.Exec(`DELETE FROM holders WHERE launch_id = ?`, id)
+			_, _ = db.Exec(`DELETE FROM price_points WHERE launch_id = ?`, id)
+			_, _ = db.Exec(`DELETE FROM limit_orders WHERE launch_id = ?`, id)
+			_, _ = db.Exec(`DELETE FROM price_alerts WHERE launch_id = ?`, id)
+			_, _ = db.Exec(`DELETE FROM settlement_ops WHERE launch_id = ?`, id)
+			_, _ = db.Exec(`DELETE FROM launches WHERE id = ?`, id)
+		}
+	}
+	_, _ = db.Exec(`DELETE FROM auctions WHERE UPPER(ticker) IN ('XAU5X', 'LITAI', 'ORBIT', 'LCORE')`)
+	_, _ = db.Exec(`DELETE FROM wallet_balances WHERE LOWER(address) IN (?, ?, ?)`,
+		demoCreator,
+		"0x3f5ce5fbfe3e9af3971dd833d26ba9b5c936f0be",
+		"0x8894e0a0c962cb723c1976a4421c95949be2d4e3",
+	)
 }
 
 func ensureColumn(db *sql.DB, table, col, def string) error {

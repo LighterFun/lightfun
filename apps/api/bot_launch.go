@@ -4,14 +4,21 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u *TgUser, w *TgWallet, sess *userSession, text string) {
+func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessage, u *TgUser, w *TgWallet, sess *userSession, text string) {
+	userMsgID := int64(0)
+	if msg != nil {
+		userMsgID = msg.MessageID
+	}
 	b.clearSession(u.TelegramID)
 	if sess.PromptMsg > 0 {
 		b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+		sess.PromptMsg = 0
 	}
 
 	switch sess.Kind {
@@ -31,75 +38,29 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 		}
 		b.execSellPctAndRender(ctx, "", chatID, 0, u, w, sess.LaunchID, pct)
 
-	case inCustomOrder:
-		f := strings.Fields(text)
-		if len(f) < 2 {
-			_, _ = b.tg.sendRich(ctx, chatID, "Expected two values: <code>TARGET_MCAP AMOUNT_OR_PCT</code>", nil, nil, nil, "")
-			return
-		}
-		mcap, err1 := parsePositiveNum(f[0])
-		val, err2 := parsePositiveNum(f[1])
-		if err1 != nil || err2 != nil {
-			_, _ = b.tg.sendRich(ctx, chatID, "Invalid numeric input.", nil, nil, nil, "")
-			return
-		}
-		in := CreateOrderInput{
-			TelegramID:      u.TelegramID,
-			TraderAddress:   w.Address,
-			LaunchID:        sess.LaunchID,
-			TriggerMcapUsdc: mcap,
-		}
-		switch sess.Extra {
-		case "LB":
-			in.OrderType = "LIMIT_BUY"
-			in.AmountUsdc = val
-		case "TP":
-			in.OrderType = "TAKE_PROFIT"
-			in.SellPct = math.Min(100, val)
-		default:
-			in.OrderType = "STOP_LOSS"
-			in.SellPct = math.Min(100, val)
-		}
-		ord, err := b.eng.CreateLimitOrder(in)
-		if err != nil {
-			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, nil, nil, "")
-			return
-		}
-		_, _ = b.tg.sendRich(ctx, chatID,
-			fmt.Sprintf("Order created: <b>%s %s</b> @ <b>%s MCap</b>", orderTypeLabel(ord.OrderType), htmlEsc(ord.Symbol), fmtCompactUSD(ord.TriggerMcapUsdc)),
-			nil, [][]tgButton{{{Text: "Orders", CallbackData: "ol:0"}, {Text: "Open Token", CallbackData: "t:" + ord.LaunchID + ":5m"}}}, nil, "")
-
-	case inCustomAlert:
-		target, err := parsePositiveNum(text)
-		if err != nil {
-			_, _ = b.tg.sendRich(ctx, chatID, "Enter a positive MCap value.", nil, nil, nil, "")
-			return
-		}
-		al, err := b.eng.CreatePriceAlert(u.TelegramID, sess.LaunchID, "", target)
-		if err != nil {
-			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, nil, nil, "")
-			return
-		}
-		_, _ = b.tg.sendRich(ctx, chatID,
-			fmt.Sprintf("Alert set: <b>%s</b> at <b>%s MCap</b>", htmlEsc(al.Symbol), fmtCompactUSD(al.TargetMcapUsdc)),
-			nil, [][]tgButton{{{Text: "Alerts", CallbackData: "ol:0"}, {Text: "Open Token", CallbackData: "t:" + al.LaunchID + ":5m"}}}, nil, "")
-
 	case inCustomBridge:
 		amt, err := parsePositiveNum(text)
 		if err != nil {
 			_, _ = b.tg.sendRich(ctx, chatID, "Enter a valid USDC amount.", nil, nil, nil, "")
 			return
 		}
+		dirCode := sess.Extra
+		walletID := ""
+		if p := strings.SplitN(sess.Extra, ":", 2); len(p) == 2 {
+			dirCode = p[0]
+			walletID = p[1]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
 		fromR, toR := "LIGHTER_CORE", "LIGHTER_EVM"
-		if sess.Extra == "EC" {
+		if dirCode == "EC" {
 			fromR, toR = "LIGHTER_EVM", "LIGHTER_CORE"
 		}
-		bt, err := b.eng.BridgeUSDCForUser(u.TelegramID, w.Address, fromR, toR, amt)
+		bt, err := b.eng.BridgeUSDCForUser(u.TelegramID, target.Address, fromR, toR, amt)
 		if err != nil {
-			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Back", CallbackData: "br"}}}, nil, "")
+			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Back", CallbackData: "wbr:" + target.ID}}}, nil, "")
 			return
 		}
-		body, kb := b.renderBridge(ctx, w, fmt.Sprintf("Transferred %s (%s)", fmtMoney(bt.AmountUsdc), shortAddress(bt.TxHash)))
+		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, fmt.Sprintf("Transferred %s (%s)", fmtMoney(bt.AmountUsdc), shortAddress(bt.TxHash)))
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case inImportKey:
@@ -109,7 +70,9 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Wallets", CallbackData: "wl"}}}, nil, "")
 			return
 		}
-		u.ActiveWalletID = nw.ID
+		if u.ActiveWalletID == "" {
+			u.ActiveWalletID = nw.ID
+		}
 		body, kb := b.renderWallets(ctx, u, fmt.Sprintf(`Imported "%s" (%s)`, nw.Label, shortAddress(nw.Address)))
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
@@ -120,10 +83,124 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 			return
 		}
 		u.ActiveWalletID = nw.ID
-		body, kb := b.renderHome(ctx, u, nw, "Web wallet linked.")
+		body, kb := b.renderWallets(ctx, u, fmt.Sprintf(`Linked "%s" (%s)`, nw.Label, shortAddress(nw.Address)))
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
+	case inSendRoute:
+		walletID, fromCode := sess.Extra, "P"
+		if p := strings.SplitN(sess.Extra, ":", 2); len(p) == 2 {
+			walletID = p[0]
+			fromCode = strings.ToUpper(p[1])
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		if target == nil {
+			return
+		}
+		amt, err := parsePositiveNum(strings.TrimPrefix(strings.TrimSpace(text), "$"))
+		if err != nil {
+			_, _ = b.tg.sendRich(ctx, chatID, "Enter a positive USDC amount (e.g. <code>50</code>).",
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "wsr:" + target.ID + ":" + fromCode}}}, nil, "")
+			return
+		}
+		fromRoute, toRoute, dirLabel := "PERPS", "SPOT", "Perps → Spot"
+		if fromCode == "S" {
+			fromRoute, toRoute, dirLabel = "SPOT", "PERPS", "Spot → Perps"
+		}
+		res, err := b.eng.TransferCoreRouteForUser(ctx, u.TelegramID, target.Address, fromRoute, toRoute, amt)
+		if err != nil {
+			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()),
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "wsr:" + target.ID + ":" + fromCode}}}, nil, "")
+			return
+		}
+		body, kb, _ := b.renderWalletSendRoute(ctx, u, target, fromCode,
+			fmt.Sprintf("Transferred %s (%s · TX %s)", fmtMoney(res.AmountUsdc), dirLabel, shortAddress(res.TxHash)))
+		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
+
+	case inWalletSendPreset:
+		p := strings.SplitN(sess.Extra, ":", 3)
+		if len(p) < 3 {
+			return
+		}
+		src := b.findUserWalletByID(u, w, p[0])
+		dst := b.findUserWalletByID(u, w, p[2])
+		if src == nil || dst == nil {
+			return
+		}
+		fromCode := strings.ToUpper(p[1])
+		route := "PERPS"
+		if fromCode == "S" {
+			route = "SPOT"
+		}
+		amt, err := parsePositiveNum(strings.TrimPrefix(strings.TrimSpace(text), "$"))
+		if err != nil {
+			_, _ = b.tg.sendRich(ctx, chatID, "Enter a positive USDC amount (e.g. <code>50</code>).",
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "wsa:" + src.ID + ":" + fromCode}}}, nil, "")
+			return
+		}
+		txh, mode, err := b.eng.SendCoreUSDCForUser(ctx, u.TelegramID, src.Address, dst.Address, route, amt)
+		if err != nil {
+			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()),
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "wsa:" + src.ID + ":" + fromCode}}}, nil, "")
+			return
+		}
+		_, _ = b.tg.sendRich(ctx, chatID,
+			fmt.Sprintf("%s <b>USDC Sent</b>\nFrom: \"%s\" (%s)\nTo: \"%s\" (%s)\nAmount: <b>%s</b> (%s · %s)\nTX: <code>%s</code>",
+				emojiTag(emojiConfirm), htmlEsc(src.Label), copyAddrHTML(src.Address), htmlEsc(dst.Label), copyAddrHTML(dst.Address),
+				fmtMoney(amt), route, mode, shortAddress(txh)),
+			nil, [][]tgButton{{{Text: "Wallet", CallbackData: "wm:" + src.ID}, {Text: "Close", CallbackData: "del"}}}, nil, "")
+
+	case inWalletSend:
+		walletID, fromCode := sess.Extra, "P"
+		if p := strings.SplitN(sess.Extra, ":", 2); len(p) == 2 {
+			walletID = p[0]
+			fromCode = strings.ToUpper(p[1])
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		f := strings.Fields(text)
+		if len(f) < 2 || !evmAddrRe.MatchString(f[0]) {
+			_, _ = b.tg.sendRich(ctx, chatID,
+				"Send recipient address and USDC amount (e.g. <code>0xRecipient 50</code>).",
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "wsa:" + target.ID + ":" + fromCode}}}, nil, "")
+			return
+		}
+		amt, err := parsePositiveNum(strings.TrimPrefix(f[1], "$"))
+		if err != nil {
+			_, _ = b.tg.sendRich(ctx, chatID, "Enter a positive USDC amount.",
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "wsa:" + target.ID + ":" + fromCode}}}, nil, "")
+			return
+		}
+		route := "PERPS"
+		if fromCode == "S" {
+			route = "SPOT"
+		}
+		if len(f) >= 3 {
+			if strings.EqualFold(f[2], "spot") {
+				route = "SPOT"
+			} else if strings.EqualFold(f[2], "perps") {
+				route = "PERPS"
+			}
+		}
+		txh, mode, err := b.eng.SendCoreUSDCForUser(ctx, u.TelegramID, target.Address, f[0], route, amt)
+		if err != nil {
+			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()),
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "wsa:" + target.ID + ":" + fromCode}}}, nil, "")
+			return
+		}
+		_, _ = b.tg.sendRich(ctx, chatID,
+			fmt.Sprintf("%s <b>USDC Sent</b>\nFrom: %s\nTo: %s\nAmount: <b>%s</b> (%s · %s)\nTX: <code>%s</code>",
+				emojiTag(emojiConfirm), copyAddrHTML(target.Address), copyAddrHTML(f[0]), fmtMoney(amt), route, mode, shortAddress(txh)),
+			nil, [][]tgButton{{{Text: "Wallet", CallbackData: "wm:" + target.ID}, {Text: "Close", CallbackData: "del"}}}, nil, "")
+
 	case inWithdraw:
+		defaultRoute := "PERPS"
+		walletID := ""
+		if p := strings.SplitN(sess.Extra, ":", 2); len(p) == 2 {
+			if strings.EqualFold(p[0], "SPOT") {
+				defaultRoute = "SPOT"
+			}
+			walletID = p[1]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
 		f := strings.Fields(text)
 		if len(f) == 0 {
 			_, _ = b.tg.sendRich(ctx, chatID, "Send USDC amount (e.g. <code>50</code> or <code>50 spot</code>).", nil, nil, nil, "")
@@ -131,19 +208,21 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 		}
 		// Primary live flow: Withdraw Lighter Core L2 USDC -> user's Ethereum L1 address
 		if amt, err := parsePositiveNum(f[0]); err == nil {
-			route := "PERPS"
+			route := defaultRoute
 			if len(f) >= 2 && strings.EqualFold(f[1], "spot") {
 				route = "SPOT"
+			} else if len(f) >= 2 && strings.EqualFold(f[1], "perps") {
+				route = "PERPS"
 			}
-			txh, mode, err := b.eng.WithdrawCoreToL1ForUser(ctx, u.TelegramID, w.Address, route, amt)
+			txh, mode, err := b.eng.WithdrawCoreToL1ForUser(ctx, u.TelegramID, target.Address, route, amt)
 			if err != nil {
-				_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Bridge", CallbackData: "br"}}}, nil, "")
+				_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Bridge", CallbackData: "wbr:" + target.ID}}}, nil, "")
 				return
 			}
 			_, _ = b.tg.sendRich(ctx, chatID,
 				fmt.Sprintf("%s <b>L1 Withdraw Submitted</b>\nTo L1: %s\nAmount: <b>%s</b> (%s · %s)\nTX: <code>%s</code>",
-					emojiTag(emojiConfirm), copyAddrHTML(w.Address), fmtMoney(amt), route, mode, shortAddress(txh)),
-				nil, [][]tgButton{{{Text: "Bridge", CallbackData: "br"}, {Text: "Back", CallbackData: "h"}}}, nil, "")
+					emojiTag(emojiConfirm), copyAddrHTML(target.Address), fmtMoney(amt), route, mode, shortAddress(txh)),
+				nil, [][]tgButton{{{Text: "Wallet", CallbackData: "wm:" + target.ID}, {Text: "Bridge", CallbackData: "wbr:" + target.ID}}}, nil, "")
 			return
 		}
 		if len(f) < 2 {
@@ -159,7 +238,7 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 		if len(f) >= 3 && strings.EqualFold(f[2], "core") {
 			realm = "LIGHTER_CORE"
 		}
-		txh, err := b.eng.WithdrawUSDC(w.Address, f[0], realm, amt)
+		txh, err := b.eng.WithdrawUSDC(target.Address, f[0], realm, amt)
 		if err != nil {
 			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Wallets", CallbackData: "wl"}}}, nil, "")
 			return
@@ -167,17 +246,18 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 		_, _ = b.tg.sendRich(ctx, chatID,
 			fmt.Sprintf("<b>Transfer Complete</b>\nTo: %s\nAmount: <b>%s</b> (%s)\nTX: <code>%s</code>",
 				copyAddrHTML(f[0]), fmtMoney(amt), realm, shortAddress(txh)),
-			nil, [][]tgButton{{{Text: "Back", CallbackData: "h"}}}, nil, "")
+			nil, [][]tgButton{{{Text: "Wallet", CallbackData: "wm:" + target.ID}, {Text: "Close", CallbackData: "del"}}}, nil, "")
 
 	case inBuyPresets:
 		var vals []float64
 		for _, tok := range strings.Fields(text) {
-			if v, err := parsePositiveNum(tok); err == nil && len(vals) < 2 {
-				vals = append(vals, math.Round(v))
+			clean := strings.TrimPrefix(strings.TrimSpace(tok), "$")
+			if v, err := strconv.Atoi(clean); err == nil && v > 0 && len(vals) < 2 {
+				vals = append(vals, float64(v))
 			}
 		}
 		if len(vals) == 0 {
-			_, _ = b.tg.sendRich(ctx, chatID, "Provide 1–2 positive USDC amounts.", nil, nil, nil, "")
+			_, _ = b.tg.sendRich(ctx, chatID, "Provide 1–2 whole positive USDC amounts (e.g. <code>50 250</code>).", nil, nil, nil, "")
 			return
 		}
 		if len(vals) == 1 {
@@ -185,44 +265,149 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 		}
 		u.BuyPresets = vals
 		_ = b.eng.UpdateTgUserSettings(u)
-		body, kb := b.renderSettings(u)
+		body, kb := b.renderSettings(u, fmt.Sprintf("Buy Presets set to $%.0f / $%.0f", vals[0], vals[1]))
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
-	case inSellPresets:
-		var vals []int
-		for _, tok := range strings.Fields(text) {
-			if v, err := strconv.Atoi(strings.TrimSuffix(tok, "%")); err == nil && v >= 1 && v <= 100 && len(vals) < 2 {
-				vals = append(vals, v)
-			}
+	case inBuyPresetSlot:
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		scope, slot := "core", "L"
+		if p := strings.SplitN(sess.Extra, ":", 2); len(p) == 2 {
+			scope = normalizeSettingsScopeName(p[0])
+			slot = p[1]
+		} else if sess.Extra == "L" || sess.Extra == "R" {
+			slot = sess.Extra
 		}
-		if len(vals) == 0 {
-			_, _ = b.tg.sendRich(ctx, chatID, "Provide 1–2 percentages between 1 and 100.", nil, nil, nil, "")
+		clean := strings.TrimPrefix(strings.TrimSpace(text), "$")
+		v, err := strconv.Atoi(clean)
+		if err != nil || v <= 0 {
+			_, _ = b.tg.sendRich(ctx, chatID, "Enter a whole positive USDC amount (e.g. <code>50</code>).",
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "st:trade:" + scope}}}, nil, "")
 			return
 		}
-		if len(vals) == 1 {
-			vals = append(vals, 100)
+		sc := u.ScopeSettings(scope)
+		slotLabel := "BUY LEFT"
+		if slot == "R" {
+			sc.BuyRight = float64(v)
+			slotLabel = "BUY RIGHT"
+		} else {
+			sc.BuyLeft = float64(v)
 		}
-		u.SellPresets = vals
 		_ = b.eng.UpdateTgUserSettings(u)
-		body, kb := b.renderSettings(u)
+		body, kb := b.renderSettingsTrade(ctx, u, w, scope, fmt.Sprintf("%s set to %d USDC", slotLabel, v))
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
+
+	case inSellPresetSlot:
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		scope, slot := "core", "L"
+		if p := strings.SplitN(sess.Extra, ":", 2); len(p) == 2 {
+			scope = normalizeSettingsScopeName(p[0])
+			slot = p[1]
+		} else if sess.Extra == "L" || sess.Extra == "R" {
+			slot = sess.Extra
+		}
+		clean := strings.TrimSuffix(strings.TrimSpace(text), "%")
+		v, err := strconv.Atoi(clean)
+		if err != nil || v < 1 || v > 100 {
+			_, _ = b.tg.sendRich(ctx, chatID, "Enter a whole percent between <code>1</code> and <code>100</code> (e.g. <code>50</code>).",
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "st:trade:" + scope}}}, nil, "")
+			return
+		}
+		sc := u.ScopeSettings(scope)
+		slotLabel := "SELL LEFT"
+		if slot == "R" {
+			sc.SellRight = v
+			slotLabel = "SELL RIGHT"
+		} else {
+			sc.SellLeft = v
+		}
+		_ = b.eng.UpdateTgUserSettings(u)
+		body, kb := b.renderSettingsTrade(ctx, u, w, scope, fmt.Sprintf("%s set to %d%%", slotLabel, v))
+		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
+
+	case inCustomSlippage:
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		scope := normalizeSettingsScopeName(sess.Extra)
+		clean := strings.TrimSuffix(strings.TrimSpace(text), "%")
+		pct, err := strconv.Atoi(clean)
+		if err != nil || pct < 1 || pct > 50 {
+			_, _ = b.tg.sendRich(ctx, chatID, "Enter a whole number between <code>1</code> and <code>50</code> (e.g. <code>10</code>).",
+				nil, [][]tgButton{{{Text: "Back", CallbackData: "st:trade:" + scope}}}, nil, "")
+			return
+		}
+		sc := u.ScopeSettings(scope)
+		sc.SlippageBps = pct * 100
+		_ = b.eng.UpdateTgUserSettings(u)
+		body, kb := b.renderSettingsTrade(ctx, u, w, scope, fmt.Sprintf("Max Slippage set to %d%%", pct))
+		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
+
+	case inLaunchCustomLev:
+		if sess.Draft == nil {
+			return
+		}
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		maxL := sess.Draft.PerpMaxLeverage
+		if maxL <= 0 {
+			maxL = 50
+		}
+		clean := strings.TrimRight(strings.TrimSpace(text), "xX")
+		lv, err := strconv.Atoi(clean)
+		if err != nil || lv < 1 || lv > maxL {
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf("Enter a whole leverage number between <code>1</code> and <code>%d</code> (e.g. <code>10</code>):", maxL))
+			sess.Kind = inLaunchCustomLev
+			sess.PromptMsg = pID
+			b.setSession(u.TelegramID, sess)
+			return
+		}
+		sess.Draft.Leverage = float64(lv)
+		if sess.Draft.InitialBuy < MinLaunchInitialBuyUSDC {
+			sess.Draft.InitialBuy = MinLaunchInitialBuyUSDC
+		}
+		sess.Kind = ""
+		b.setSession(u.TelegramID, sess)
+		b.editOrSendLaunchPanel(ctx, chatID, sess.Draft, "")
+
+	case inLaunchField:
+		if sess.Draft == nil {
+			return
+		}
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		dr := sess.Draft
+		ok, note := b.applyLaunchFieldInput(ctx, dr, msg, text)
+		if !ok {
+			b.editOrSendLaunchPanel(ctx, chatID, dr, "")
+			pID, _ := b.tg.sendForceReply(ctx, chatID, note)
+			sess.Kind = inLaunchField
+			sess.PromptMsg = pID
+			b.setSession(u.TelegramID, sess)
+			return
+		}
+		dr.AwaitingField = ""
+		sess.Kind = ""
+		b.editOrSendLaunchPanel(ctx, chatID, dr, note)
+		b.setSession(u.TelegramID, sess)
 
 	case inLaunchNameSym:
 		if sess.Draft == nil {
 			return
 		}
-		name, sym := parseNameAndSymbol(text)
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		sym, name := parseTickerAndName(text)
 		if len(name) < 2 || len(sym) < 2 {
-			_, _ = b.tg.sendRich(ctx, chatID, "Send <code>Name / TICKER</code> (e.g. <code>Turbo Gold / TGOLD</code>):", nil, nil, nil, "")
+			pID, _ := b.tg.sendForceReply(ctx, chatID, "Send <code>$TICKER / Name</code> (e.g. <code>$BTC5X / BTC Turbo</code>):")
+			sess.Kind = inLaunchNameSym
+			sess.PromptMsg = pID
 			b.setSession(u.TelegramID, sess)
 			return
 		}
-		sess.Draft.Name = name
 		sess.Draft.Symbol = sym
+		sess.Draft.Name = name
+		if sess.Draft.InitialBuy < MinLaunchInitialBuyUSDC {
+			sess.Draft.InitialBuy = MinLaunchInitialBuyUSDC
+		}
 		sess.Kind = ""
+		b.editOrSendLaunchPanel(ctx, chatID, sess.Draft, "Updated")
 		b.setSession(u.TelegramID, sess)
-		body, kb := b.renderLaunchBuyStep(sess.Draft)
-		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case inCoreCustomOrder:
 		amt, err := parsePositiveNum(text)
@@ -250,6 +435,7 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 			OrderType:        "MARKET",
 			AmountUsd:        amt,
 			Leverage:         float64(lev),
+			MaxSlippageBps:   u.ScopeSettings("core").SlippageBps,
 			CallerTelegramID: u.TelegramID,
 		})
 		if err != nil {
@@ -291,16 +477,23 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 			_, _ = b.tg.sendRich(ctx, chatID, "Enter a positive USDC amount.", nil, nil, nil, "")
 			return
 		}
+		dirCode := sess.Extra
+		walletID := ""
+		if p := strings.SplitN(sess.Extra, ":", 2); len(p) == 2 {
+			dirCode = p[0]
+			walletID = p[1]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
 		fromR, toR := "PERPS", "SPOT"
-		if sess.Extra == "SP" {
+		if dirCode == "SP" {
 			fromR, toR = "SPOT", "PERPS"
 		}
-		res, err := b.eng.TransferCoreRouteForUser(ctx, u.TelegramID, w.Address, fromR, toR, amt)
+		res, err := b.eng.TransferCoreRouteForUser(ctx, u.TelegramID, target.Address, fromR, toR, amt)
 		if err != nil {
-			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Back", CallbackData: "br"}}}, nil, "")
+			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Back", CallbackData: "wbr:" + target.ID}}}, nil, "")
 			return
 		}
-		body, kb := b.renderBridge(ctx, w, fmt.Sprintf("Moved %s %s → %s (%s)", fmtMoney(res.AmountUsdc), fromR, toR, res.ExecutionMode))
+		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, fmt.Sprintf("Moved %s %s → %s (%s)", fmtMoney(res.AmountUsdc), fromR, toR, res.ExecutionMode))
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case inCoreLeverage:
@@ -334,42 +527,514 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID, userMsgID int64, u
 				}}, nil, "")
 		}
 
+	case inLaunchPerpSearch:
+		if sess.Draft == nil {
+			return
+		}
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		q := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "$")))
+		q = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(q, "/USDC"), "-PERP"), "-USD")
+		perp := b.lighter.FindPerpBySymbol(q)
+		if perp == nil {
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf("Perp market <code>%s</code> not found. Try a live ticker like <code>INJ</code>, <code>SOXS</code>, <code>BTC</code>, or <code>XAU</code>:", htmlEsc(text)))
+			sess.Kind = inLaunchPerpSearch
+			sess.PromptMsg = pID
+			b.setSession(u.TelegramID, sess)
+			return
+		}
+		mid := perp.MarketID
+		sess.Draft.PerpMarketID = &mid
+		sess.Draft.PerpSymbol = perp.Symbol
+		sess.Draft.PerpMaxLeverage = perp.MaxLeverage
+		sess.Kind = ""
+		sess.PromptMsg = 0
+		b.setSession(u.TelegramID, sess)
+		body, kb := b.renderLaunchLeverageStep(sess.Draft)
+		b.renderTo(ctx, chatID, sess.Draft.PanelMessageID, body, kb)
+
+	case inLaunchSpotSearch:
+		if sess.Draft == nil {
+			return
+		}
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		q := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(text), "$")))
+		q = strings.TrimSuffix(q, "/USDC")
+		if q == "USDC" {
+			sess.Draft.RewardSpotID = nil
+			sess.Draft.RewardSymbol = "USDC"
+		} else {
+			spot := b.lighter.FindSpotByBase(q)
+			if spot == nil {
+				spots := b.lighter.GetSpots()
+				avail := []string{"USDC"}
+				for i := 0; i < minInt(8, len(spots)); i++ {
+					avail = append(avail, spots[i].BaseSymbol)
+				}
+				pID, _ := b.tg.sendForceReply(ctx, chatID,
+					fmt.Sprintf("Spot reward token <code>%s</code> not found. Live options include: <code>%s</code>",
+						htmlEsc(text), htmlEsc(strings.Join(avail, ", "))))
+				sess.Kind = inLaunchSpotSearch
+				sess.PromptMsg = pID
+				b.setSession(u.TelegramID, sess)
+				return
+			}
+			mid := spot.MarketID
+			sess.Draft.RewardSpotID = &mid
+			sess.Draft.RewardSymbol = spot.BaseSymbol
+		}
+		if sess.Draft.InitialBuy < MinLaunchInitialBuyUSDC {
+			sess.Draft.InitialBuy = MinLaunchInitialBuyUSDC
+		}
+		sess.Kind = ""
+		sess.PromptMsg = 0
+		b.setSession(u.TelegramID, sess)
+		b.editOrSendLaunchPanel(ctx, chatID, sess.Draft, "")
+
 	case inLaunchCustomBuy:
 		if sess.Draft == nil {
 			return
 		}
-		amt, err := strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(text), "$"), 64)
-		if err != nil || amt < 0 || math.IsNaN(amt) {
-			_, _ = b.tg.sendRich(ctx, chatID, "Enter a non-negative USDC amount.", nil, nil, nil, "")
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		amt, err := parsePositiveNum(text)
+		if err != nil || amt < MinLaunchInitialBuyUSDC {
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf("Initial USDC buy must be at least <code>$%.0f</code> (plus <code>$%.0f</code> creation fee). Example: <code>25</code>",
+					MinLaunchInitialBuyUSDC, b.cfg.LaunchCreationFeeUSDC))
+			sess.Kind = inLaunchCustomBuy
+			sess.PromptMsg = pID
 			b.setSession(u.TelegramID, sess)
 			return
 		}
 		sess.Draft.InitialBuy = amt
 		sess.Kind = ""
+		b.editOrSendLaunchPanel(ctx, chatID, sess.Draft, "Updated")
 		b.setSession(u.TelegramID, sess)
-		body, kb := b.renderLaunchConfirm(sess.Draft)
-		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 	}
 }
 
-// --- TOKEN LAUNCH WIZARD ---
+// --- TOKEN LAUNCH WIZARD (Chainzy-style panel + ForceReply + required Picture) ---
 
 func (b *Bot) renderLaunchModeStep() (string, [][]tgButton) {
 	lines := []string{
-		"<b>Launch Studio</b>",
+		emojiTag(emojiLightFun) + " <b>Launch Studio</b>",
 		"",
 		"Select launch architecture:",
-		"<b>├</b> <b>Perp-Backed (EVM)</b> — 80% of fees fund 24h Lighter Core perp cycles &amp; 0% Buyback &amp; Burn",
-		"<b>├</b> <b>Spot Rewards (EVM)</b> — 80% of fees drop hourly to holders in XAUT / LIT / ETH / USDC",
+		"<b>├</b> <b>Perp-Backed (LighterEVM)</b> — 80% of fees fund 24h Lighter Core perp cycles &amp; 0% Buyback &amp; Burn",
+		"<b>├</b> <b>Spot Rewards (LighterEVM)</b> — 80% of fees drop hourly to holders in USDC or any live Lighter Spot token",
 		"<b>└</b> <b>Lighter Core Ticker</b> — native spot ticker staged for Lighter Core",
 	}
 	kb := [][]tgButton{
-		{{Text: "Perp-Backed (EVM)", Style: "primary", CallbackData: "lm:P"}},
-		{{Text: "Spot Rewards (EVM)", Style: "primary", CallbackData: "lm:R"}},
+		{{Text: "Perp-Backed (LighterEVM)", Style: "primary", CallbackData: "lm:P"}},
+		{{Text: "Spot Rewards (LighterEVM)", Style: "primary", CallbackData: "lm:R"}},
 		{{Text: "Lighter Core Ticker", Style: "primary", CallbackData: "lm:C"}},
 		{{Text: "Back", CallbackData: "h"}, {Text: "Close", CallbackData: "del"}},
 	}
 	return strings.Join(lines, "\n"), kb
+}
+
+func (b *Bot) launchPerpIconID(sym string) string {
+	if b.emojis == nil {
+		return ""
+	}
+	return b.emojis.PerpEmojiID(sym)
+}
+
+func (b *Bot) launchSpotIconID(base string) string {
+	if strings.EqualFold(strings.TrimSpace(base), "USDC") {
+		return emojiUSDC
+	}
+	if b.emojis == nil {
+		return ""
+	}
+	if id := b.emojis.SpotEmojiID(base, "USDC"); id != "" {
+		return id
+	}
+	return b.emojis.PerpEmojiID(base)
+}
+
+func launchIconPrefixHTML(iconID string) string {
+	if iconID == "" {
+		return ""
+	}
+	if iconID == emojiUSDC {
+		return emojiTag(emojiUSDC) + " "
+	}
+	return customEmojiHTML(iconID, "🪙") + " "
+}
+
+func (b *Bot) renderLaunchPerpStep(page int) (string, [][]tgButton) {
+	perps := b.lighter.GetPerps()
+	const perPage = 10
+	totalPages := maxInt(1, (len(perps)+perPage-1)/perPage)
+	page = clampInt(page, 0, totalPages-1)
+	start := page * perPage
+	end := minInt(len(perps), start+perPage)
+
+	var btns []tgButton
+	for i := start; i < end; i++ {
+		p := perps[i]
+		btns = append(btns, tgButton{
+			Text:         p.Symbol,
+			IconID:       b.launchPerpIconID(p.Symbol),
+			CallbackData: fmt.Sprintf("lp:P:%d", p.MarketID),
+		})
+	}
+	kb := appendTokenButtonRows(nil, btns)
+	if totalPages > 1 {
+		var nav []tgButton
+		if page > 0 {
+			nav = append(nav, tgButton{Text: "Prev Page", CallbackData: fmt.Sprintf("lpp:%d", page-1)})
+		}
+		if page+1 < totalPages {
+			nav = append(nav, tgButton{Text: "Next Page", CallbackData: fmt.Sprintf("lpp:%d", page+1)})
+		}
+		kb = append(kb, nav)
+	}
+	kb = append(kb, []tgButton{
+		{Text: "Search", CallbackData: "lps"},
+		{Text: "Back", CallbackData: "lz"},
+	})
+	text := fmt.Sprintf("%s <b>Step 1/4 · Backing Perp Market</b>\n<code>Page %d/%d · %d live markets</code>\n\nChoose a live Lighter Core perp market or tap Search:",
+		emojiTag(emojiLightFun), page+1, totalPages, len(perps))
+	return text, kb
+}
+
+func (b *Bot) renderLaunchLeverageStep(dr *launchDraft) (string, [][]tgButton) {
+	maxL := dr.PerpMaxLeverage
+	if maxL <= 0 {
+		maxL = 50
+	}
+	kb := [][]tgButton{
+		{
+			{Text: fmt.Sprintf("LONG %dx", maxL), Style: "success", CallbackData: fmt.Sprintf("ld:LONG:%d", maxL)},
+			{Text: "LONG Set custom", Style: "success", CallbackData: "ldx:LONG"},
+		},
+		{
+			{Text: fmt.Sprintf("SHORT %dx", maxL), Style: "danger", CallbackData: fmt.Sprintf("ld:SHORT:%d", maxL)},
+			{Text: "SHORT Set custom", Style: "danger", CallbackData: "ldx:SHORT"},
+		},
+		{{Text: "Back", CallbackData: "lm:P"}},
+	}
+	text := fmt.Sprintf("<b>Step 2/4 · %s%s Direction &amp; Leverage</b> (max %dx)",
+		launchIconPrefixHTML(b.launchPerpIconID(dr.PerpSymbol)), htmlEsc(dr.PerpSymbol), maxL)
+	return text, kb
+}
+
+func (b *Bot) renderLaunchRewardStep(page int) (string, [][]tgButton) {
+	spots := b.lighter.GetSpots()
+	const perPage = 10
+	totalPages := maxInt(1, (len(spots)+perPage-1)/perPage)
+	page = clampInt(page, 0, totalPages-1)
+	start := page * perPage
+	end := minInt(len(spots), start+perPage)
+
+	kb := [][]tgButton{{{Text: "USDC", IconID: emojiUSDC, CallbackData: "lp:S:-1"}}}
+	var btns []tgButton
+	for i := start; i < end; i++ {
+		s := spots[i]
+		btns = append(btns, tgButton{
+			Text:         s.BaseSymbol,
+			IconID:       b.launchSpotIconID(s.BaseSymbol),
+			CallbackData: fmt.Sprintf("lp:S:%d", s.MarketID),
+		})
+	}
+	kb = appendTokenButtonRows(kb, btns)
+	if totalPages > 1 {
+		var nav []tgButton
+		if page > 0 {
+			nav = append(nav, tgButton{Text: "Prev Page", CallbackData: fmt.Sprintf("lpr:%d", page-1)})
+		}
+		if page+1 < totalPages {
+			nav = append(nav, tgButton{Text: "Next Page", CallbackData: fmt.Sprintf("lpr:%d", page+1)})
+		}
+		kb = append(kb, nav)
+	}
+	kb = append(kb, []tgButton{
+		{Text: "Search", CallbackData: "lprs"},
+		{Text: "Back", CallbackData: "lz"},
+	})
+	text := fmt.Sprintf("%s <b>Step 1/3 · Hourly Reward Asset</b>\n<code>Page %d/%d · USDC + %d live spot markets</code>\n\nChoose the token distributed to holders:",
+		emojiTag(emojiLightFun), page+1, totalPages, len(spots))
+	return text, kb
+}
+
+func launchFieldPrompt(field string, creationFee float64) string {
+	switch field {
+	case "symbol":
+		return "Send token symbol (e.g. <code>$BTC5X</code> or <code>BTC5X</code>, or <code>$BTC5X / BTC Turbo</code>):"
+	case "name":
+		return "Send token name (e.g. <code>BTC Turbo</code>):"
+	case "desc":
+		return "Send short description (up to 280 chars), or send <code>skip</code>:"
+	case "initial":
+		return fmt.Sprintf("Send initial USDC buy (min <code>$%.0f</code> + <code>$%.0f</code> creation fee). Example: <code>25</code>",
+			MinLaunchInitialBuyUSDC, creationFee)
+	case "socials":
+		return "Send X / Website links in one message, or send <code>skip</code>:"
+	case "picture":
+		return "Send token picture as a photo:"
+	default:
+		return "Send value:"
+	}
+}
+
+func launchDraftMissingFields(dr *launchDraft) []string {
+	var missing []string
+	if dr == nil {
+		return []string{"symbol", "name", "initial USDC", "picture"}
+	}
+	if strings.TrimSpace(dr.Symbol) == "" {
+		missing = append(missing, "symbol")
+	}
+	if strings.TrimSpace(dr.Name) == "" {
+		missing = append(missing, "name")
+	}
+	if dr.InitialBuy < MinLaunchInitialBuyUSDC {
+		missing = append(missing, fmt.Sprintf("initial USDC (min $%.0f)", MinLaunchInitialBuyUSDC))
+	}
+	if strings.TrimSpace(dr.PictureFileID) == "" {
+		missing = append(missing, "picture")
+	}
+	return missing
+}
+
+func launchFieldLine(label, value string, required bool) string {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		if required {
+			v = "required"
+		} else {
+			v = "not set"
+		}
+	}
+	if len(v) > 72 {
+		v = v[:69] + "..."
+	}
+	return fmt.Sprintf("%s: <b>%s</b>", htmlEsc(label), htmlEsc(v))
+}
+
+func (b *Bot) renderLaunchPanel(dr *launchDraft, note string) (string, [][]tgButton) {
+	creationFee := b.cfg.LaunchCreationFeeUSDC
+	lines := []string{
+		emojiTag(emojiLightFun) + " <b>Create a token on LightFun</b>",
+	}
+	switch dr.Mode {
+	case "EVM_PERP_BACKED":
+		lines = append(lines, fmt.Sprintf("Strategy: <b>%s %.0fx %s%s</b>",
+			htmlEsc(dr.Direction), dr.Leverage, launchIconPrefixHTML(b.launchPerpIconID(dr.PerpSymbol)), htmlEsc(dr.PerpSymbol)))
+	case "EVM_CLASSIC_REWARDS":
+		lines = append(lines, fmt.Sprintf("Reward: <b>%s%s</b> (LighterEVM)",
+			launchIconPrefixHTML(b.launchSpotIconID(dr.RewardSymbol)), htmlEsc(dr.RewardSymbol)))
+	case "CORE_TICKER_LAUNCH":
+		lines = append(lines, "Mode: <b>Lighter Core Ticker</b>")
+	}
+
+	symDisp := ""
+	if strings.TrimSpace(dr.Symbol) != "" {
+		symDisp = "$" + dr.Symbol
+	}
+	initDisp := fmt.Sprintf("$%.0f (+ $%.0f fee)", dr.InitialBuy, creationFee)
+	if dr.InitialBuy < MinLaunchInitialBuyUSDC {
+		initDisp = ""
+	}
+	picDisp := ""
+	if strings.TrimSpace(dr.PictureFileID) != "" {
+		picDisp = "uploaded"
+	}
+
+	lines = append(lines,
+		launchFieldLine("Symbol", symDisp, true),
+		launchFieldLine("Name", dr.Name, true),
+		launchFieldLine("Description", dr.Description, false),
+		fmt.Sprintf("Initial %s: <b>%s</b>", emojiTag(emojiUSDC), htmlEsc(func() string {
+			if initDisp == "" {
+				return "required"
+			}
+			return initDisp
+		}())),
+		launchFieldLine("Socials", dr.Socials, false),
+		launchFieldLine("Picture", picDisp, true),
+	)
+	if dr.AwaitingField != "" {
+		lines = append(lines, "", "<b>Waiting:</b> "+launchFieldPrompt(dr.AwaitingField, creationFee))
+	}
+	if strings.TrimSpace(note) != "" {
+		lines = append(lines, "", htmlEsc(note))
+	}
+
+	kb := [][]tgButton{
+		{
+			{Text: "Symbol", CallbackData: "lfset:symbol"},
+			{Text: "Name", CallbackData: "lfset:name"},
+		},
+		{
+			{Text: "Description", CallbackData: "lfset:desc"},
+			{Text: "Initial USDC", IconID: emojiUSDC, CallbackData: "lfset:initial"},
+		},
+		{
+			{Text: "Socials", CallbackData: "lfset:socials"},
+			{Text: "Picture", CallbackData: "lfset:picture"},
+		},
+		{
+			{Text: "Launch", Style: "primary", CallbackData: "lgo"},
+			{Text: "Cancel", Style: "danger", CallbackData: "lz"},
+		},
+	}
+	return strings.Join(lines, "\n"), kb
+}
+
+func (b *Bot) editOrSendLaunchPanel(ctx context.Context, chatID int64, dr *launchDraft, note string) {
+	if dr == nil {
+		return
+	}
+	body, kb := b.renderLaunchPanel(dr, note)
+	picID := strings.TrimSpace(dr.PictureFileID)
+	panelPicID := strings.TrimSpace(dr.PanelPhotoFileID)
+
+	if picID != "" {
+		if dr.PanelMessageID > 0 && panelPicID == picID {
+			if err := b.tg.editRichWithPhotoFileID(ctx, chatID, dr.PanelMessageID, body, kb, picID); err == nil {
+				return
+			}
+		}
+		oldID := dr.PanelMessageID
+		if newID, err := b.tg.sendRichWithPhotoFileID(ctx, chatID, body, kb, picID); err == nil && newID > 0 {
+			if oldID > 0 {
+				b.tg.deleteMessage(ctx, chatID, oldID)
+			}
+			dr.PanelMessageID = newID
+			dr.PanelPhotoFileID = picID
+			return
+		}
+	}
+
+	if dr.PanelMessageID > 0 && panelPicID == "" {
+		if err := b.tg.editRich(ctx, chatID, dr.PanelMessageID, body, nil, kb, nil, ""); err == nil {
+			return
+		}
+	}
+	oldID := dr.PanelMessageID
+	if newID, err := b.tg.sendRich(ctx, chatID, body, nil, kb, nil, ""); err == nil && newID > 0 {
+		if oldID > 0 {
+			b.tg.deleteMessage(ctx, chatID, oldID)
+		}
+		dr.PanelMessageID = newID
+		dr.PanelPhotoFileID = ""
+	}
+}
+
+func (b *Bot) saveLaunchPhotoUpload(ctx context.Context, fileID string) string {
+	data, ext, err := b.tg.downloadFile(ctx, fileID)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	uploadsDir := filepath.Join(filepath.Dir(b.cfg.DBPath), "uploads")
+	if err := os.MkdirAll(uploadsDir, 0o755); err != nil {
+		return ""
+	}
+	fname := uid("img") + ext
+	if err := os.WriteFile(filepath.Join(uploadsDir, fname), data, 0o644); err != nil {
+		return ""
+	}
+	return "/uploads/" + fname
+}
+
+func (b *Bot) applyLaunchFieldInput(ctx context.Context, dr *launchDraft, msg *tgMessage, text string) (bool, string) {
+	field := strings.TrimSpace(dr.AwaitingField)
+	trimmed := strings.TrimSpace(text)
+	switch field {
+	case "symbol":
+		if strings.Contains(trimmed, "/") {
+			sym, name := parseTickerAndName(trimmed)
+			if len(sym) < 1 || len(name) < 2 {
+				return false, "Send <code>$TICKER / Name</code> (e.g. <code>$BTC5X / BTC Turbo</code>) or just <code>$BTC5X</code>:"
+			}
+			dr.Symbol = sym
+			dr.Name = name
+			return true, "Symbol & Name updated"
+		}
+		sym := cleanTicker(strings.TrimPrefix(trimmed, "$"), 12)
+		if len(sym) < 1 {
+			return false, "Send token symbol (1–12 letters/numbers, e.g. <code>$BTC5X</code> or <code>BTC5X</code>):"
+		}
+		dr.Symbol = sym
+		return true, "Updated"
+
+	case "name":
+		if len(trimmed) < 2 || len(trimmed) > 64 {
+			return false, "Name is required (2–64 chars). Example: <code>BTC Turbo</code>"
+		}
+		dr.Name = trimmed
+		return true, "Updated"
+
+	case "desc":
+		if strings.EqualFold(trimmed, "skip") {
+			dr.Description = ""
+			return true, "Description cleared"
+		}
+		if len(trimmed) == 0 || len(trimmed) > 280 {
+			return false, "Description must be 1–280 chars, or send <code>skip</code>:"
+		}
+		dr.Description = trimmed
+		return true, "Updated"
+
+	case "initial":
+		amt, err := parsePositiveNum(trimmed)
+		if err != nil || amt < MinLaunchInitialBuyUSDC {
+			return false, fmt.Sprintf("Initial USDC buy must be at least <code>$%.0f</code> (plus <code>$%.0f</code> creation fee). Example: <code>25</code>",
+				MinLaunchInitialBuyUSDC, b.cfg.LaunchCreationFeeUSDC)
+		}
+		dr.InitialBuy = amt
+		return true, "Updated"
+
+	case "socials":
+		if strings.EqualFold(trimmed, "skip") {
+			dr.Socials = ""
+			return true, "Socials cleared"
+		}
+		if len(trimmed) == 0 || len(trimmed) > 500 {
+			return false, "Socials must be 1–500 chars, or send <code>skip</code>:"
+		}
+		dr.Socials = trimmed
+		return true, "Updated"
+
+	case "picture":
+		if msg == nil || len(msg.Photo) == 0 {
+			return false, "Send token picture as a photo:"
+		}
+		fid := msg.Photo[len(msg.Photo)-1].FileID
+		dr.PictureFileID = fid
+		if imgURL := b.saveLaunchPhotoUpload(ctx, fid); imgURL != "" {
+			dr.PictureImageURL = imgURL
+		}
+		return true, "Picture uploaded"
+
+	default:
+		return false, "Choose a field below first."
+	}
+}
+
+func parseSocialLinks(raw string) (twitter string, website string) {
+	for _, tok := range strings.Fields(strings.TrimSpace(raw)) {
+		clean := strings.Trim(tok, ",;")
+		low := strings.ToLower(clean)
+		if strings.HasPrefix(clean, "@") || strings.Contains(low, "x.com/") || strings.Contains(low, "twitter.com/") {
+			if twitter == "" {
+				twitter = clean
+			}
+			continue
+		}
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.Contains(clean, ".") {
+			if website == "" {
+				if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+					clean = "https://" + clean
+				}
+				website = clean
+			}
+		}
+	}
+	return twitter, website
 }
 
 func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *TgUser, w *TgWallet, parts []string) {
@@ -378,6 +1043,15 @@ func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *
 
 	switch parts[0] {
 	case "lz":
+		if prev := b.getSession(u.TelegramID); prev != nil {
+			if prev.PromptMsg > 0 {
+				b.tg.deleteMessage(ctx, chatID, prev.PromptMsg)
+			}
+			if prev.Draft != nil && prev.Draft.PanelPhotoFileID != "" && msgID == prev.Draft.PanelMessageID {
+				b.tg.deleteMessage(ctx, chatID, msgID)
+				msgID = 0
+			}
+		}
 		b.clearSession(u.TelegramID)
 		b.tg.answerCallback(ctx, cb.ID, "", false)
 		body, kb := b.renderLaunchModeStep()
@@ -390,57 +1064,96 @@ func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *
 		b.tg.answerCallback(ctx, cb.ID, "", false)
 		switch parts[1] {
 		case "P":
-			d := &launchDraft{Mode: "EVM_PERP_BACKED", Direction: "LONG", Leverage: 5}
+			d := &launchDraft{Mode: "EVM_PERP_BACKED", Direction: "LONG", Leverage: 5, InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}
 			b.setSession(u.TelegramID, &userSession{Draft: d})
-			perps := b.lighter.GetPerps()
-			limit := minInt(8, len(perps))
-			var kb [][]tgButton
-			for i := 0; i < limit; i += 2 {
-				row := []tgButton{{
-					Text:         fmt.Sprintf("%s (%s)", perps[i].Symbol, fmtPriceShort(perps[i].MarkPrice)),
-					CallbackData: fmt.Sprintf("lp:%d", i),
-				}}
-				if i+1 < limit {
-					row = append(row, tgButton{
-						Text:         fmt.Sprintf("%s (%s)", perps[i+1].Symbol, fmtPriceShort(perps[i+1].MarkPrice)),
-						CallbackData: fmt.Sprintf("lp:%d", i+1),
-					})
-				}
-				kb = append(kb, row)
-			}
-			kb = append(kb, []tgButton{{Text: "Back", CallbackData: "lz"}})
-			b.renderTo(ctx, chatID, msgID, "<b>Step 1/4 · Backing Perp Market</b>\n\nChoose a live Lighter Core perp market:", kb)
+			body, kb := b.renderLaunchPerpStep(0)
+			b.renderTo(ctx, chatID, msgID, body, kb)
 
 		case "R":
-			d := &launchDraft{Mode: "EVM_CLASSIC_REWARDS", RewardVenue: "LIGHTER_EVM", RewardSymbol: "USDC"}
+			d := &launchDraft{Mode: "EVM_CLASSIC_REWARDS", RewardVenue: "LIGHTER_EVM", RewardSymbol: "USDC", InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}
 			b.setSession(u.TelegramID, &userSession{Draft: d})
-			spots := b.lighter.GetSpots()
-			limit := minInt(6, len(spots))
-			var kb [][]tgButton
-			kb = append(kb, []tgButton{{Text: "USDC (EVM)", CallbackData: "lp:-1"}})
-			for i := 0; i < limit; i += 2 {
-				row := []tgButton{{
-					Text:         fmt.Sprintf("%s (%s)", spots[i].BaseSymbol, fmtPriceShort(spots[i].LastTradePrice)),
-					CallbackData: fmt.Sprintf("lp:%d", i),
-				}}
-				if i+1 < limit {
-					row = append(row, tgButton{
-						Text:         fmt.Sprintf("%s (%s)", spots[i+1].BaseSymbol, fmtPriceShort(spots[i+1].LastTradePrice)),
-						CallbackData: fmt.Sprintf("lp:%d", i+1),
-					})
-				}
-				kb = append(kb, row)
-			}
-			kb = append(kb, []tgButton{{Text: "Back", CallbackData: "lz"}})
-			b.renderTo(ctx, chatID, msgID, "<b>Step 1/3 · Hourly Reward Asset</b>\n\nChoose the token distributed to holders:", kb)
+			body, kb := b.renderLaunchRewardStep(0)
+			b.renderTo(ctx, chatID, msgID, body, kb)
 
 		case "C":
-			d := &launchDraft{Mode: "CORE_TICKER_LAUNCH"}
-			b.setSession(u.TelegramID, &userSession{Kind: inLaunchNameSym, Draft: d})
-			b.renderTo(ctx, chatID, msgID,
-				"<b>Step 1/2 · Name &amp; Ticker</b>\n\nSend <code>Name / TICKER</code> (e.g. <code>Lighter Alpha / LALPHA</code>):",
-				[][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "lz"}}})
+			d := &launchDraft{Mode: "CORE_TICKER_LAUNCH", InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}
+			b.setSession(u.TelegramID, &userSession{Draft: d})
+			b.editOrSendLaunchPanel(ctx, chatID, d, "")
 		}
+
+	case "lpp": // Paginate Perp-Backed market picker
+		sess := b.getSession(u.TelegramID)
+		if sess == nil || sess.Draft == nil {
+			sess = &userSession{Draft: &launchDraft{Mode: "EVM_PERP_BACKED", Direction: "LONG", Leverage: 5, InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}}
+		}
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+			sess.PromptMsg = 0
+		}
+		sess.Kind = ""
+		sess.Draft.PanelMessageID = msgID
+		b.setSession(u.TelegramID, sess)
+		page := 0
+		if len(parts) > 1 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderLaunchPerpStep(page)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "lps": // Search live Lighter Core Perp market by ticker
+		sess := b.getSession(u.TelegramID)
+		if sess == nil || sess.Draft == nil {
+			sess = &userSession{Draft: &launchDraft{Mode: "EVM_PERP_BACKED", Direction: "LONG", Leverage: 5, InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}}
+		}
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+			sess.PromptMsg = 0
+		}
+		sess.Draft.PanelMessageID = msgID
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		pID, _ := b.tg.sendForceReply(ctx, chatID,
+			"Send perp ticker to search (e.g. <code>INJ</code>, <code>SOXS</code>, <code>BTC</code>, <code>XAU</code>):")
+		sess.Kind = inLaunchPerpSearch
+		sess.PromptMsg = pID
+		b.setSession(u.TelegramID, sess)
+
+	case "lpr": // Paginate Spot Holder Rewards picker
+		sess := b.getSession(u.TelegramID)
+		if sess == nil || sess.Draft == nil {
+			sess = &userSession{Draft: &launchDraft{Mode: "EVM_CLASSIC_REWARDS", RewardVenue: "LIGHTER_EVM", RewardSymbol: "USDC", InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}}
+		}
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+			sess.PromptMsg = 0
+		}
+		sess.Kind = ""
+		sess.Draft.PanelMessageID = msgID
+		b.setSession(u.TelegramID, sess)
+		page := 0
+		if len(parts) > 1 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderLaunchRewardStep(page)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "lprs": // Search live Lighter Spot reward token by ticker
+		sess := b.getSession(u.TelegramID)
+		if sess == nil || sess.Draft == nil {
+			sess = &userSession{Draft: &launchDraft{Mode: "EVM_CLASSIC_REWARDS", RewardVenue: "LIGHTER_EVM", RewardSymbol: "USDC", InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}}
+		}
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+			sess.PromptMsg = 0
+		}
+		sess.Draft.PanelMessageID = msgID
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		pID, _ := b.tg.sendForceReply(ctx, chatID,
+			"Send spot reward ticker to search (e.g. <code>USDC</code>, <code>LIT</code>, <code>ETH</code>, <code>XAUT</code>):")
+		sess.Kind = inLaunchSpotSearch
+		sess.PromptMsg = pID
+		b.setSession(u.TelegramID, sess)
 
 	case "lp":
 		sess := b.getSession(u.TelegramID)
@@ -448,56 +1161,89 @@ func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *
 			b.tg.answerCallback(ctx, cb.ID, "Session expired", true)
 			return
 		}
-		idx, _ := strconv.Atoi(parts[1])
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+			sess.PromptMsg = 0
+		}
+		sess.Kind = ""
 		b.tg.answerCallback(ctx, cb.ID, "", false)
+		sess.Draft.PanelMessageID = msgID
 
 		if sess.Draft.Mode == "EVM_PERP_BACKED" {
-			perps := b.lighter.GetPerps()
-			if idx < 0 || idx >= len(perps) {
+			var p *LighterPerpMarket
+			if len(parts) >= 3 && parts[1] == "P" {
+				mid, _ := strconv.Atoi(parts[2])
+				p = b.lighter.FindPerpByID(mid)
+			} else {
+				idx, _ := strconv.Atoi(parts[1])
+				perps := b.lighter.GetPerps()
+				if idx >= 0 && idx < len(perps) {
+					cp := perps[idx]
+					p = &cp
+				}
+			}
+			if p == nil {
 				return
 			}
-			p := perps[idx]
 			mid := p.MarketID
 			sess.Draft.PerpMarketID = &mid
 			sess.Draft.PerpSymbol = p.Symbol
+			sess.Draft.PerpMaxLeverage = p.MaxLeverage
 			b.setSession(u.TelegramID, sess)
 
-			maxL := p.MaxLeverage
-			kb := [][]tgButton{
-				{
-					{Text: "LONG 3x", Style: "success", CallbackData: "ld:LONG:3"},
-					{Text: "LONG 5x", Style: "success", CallbackData: "ld:LONG:5"},
-					{Text: fmt.Sprintf("LONG %dx", minInt(10, maxL)), Style: "success", CallbackData: fmt.Sprintf("ld:LONG:%d", minInt(10, maxL))},
-				},
-				{
-					{Text: "SHORT 3x", Style: "danger", CallbackData: "ld:SHORT:3"},
-					{Text: "SHORT 5x", Style: "danger", CallbackData: "ld:SHORT:5"},
-					{Text: fmt.Sprintf("SHORT %dx", minInt(10, maxL)), Style: "danger", CallbackData: fmt.Sprintf("ld:SHORT:%d", minInt(10, maxL))},
-				},
-				{{Text: "Back", CallbackData: "lm:P"}},
-			}
-			b.renderTo(ctx, chatID, msgID,
-				fmt.Sprintf("<b>Step 2/4 · %s Direction &amp; Leverage</b> (Mark %s, max %dx)", p.Symbol, fmtPriceShort(p.MarkPrice), maxL),
-				kb)
+			body, kb := b.renderLaunchLeverageStep(sess.Draft)
+			b.renderTo(ctx, chatID, msgID, body, kb)
 			return
 		}
 
-		if idx >= 0 {
-			spots := b.lighter.GetSpots()
-			if idx < len(spots) {
-				mid := spots[idx].MarketID
-				sess.Draft.RewardSpotID = &mid
-				sess.Draft.RewardSymbol = spots[idx].BaseSymbol
+		if len(parts) >= 3 && parts[1] == "S" {
+			mid, _ := strconv.Atoi(parts[2])
+			if mid >= 0 {
+				if sp := b.lighter.FindSpotByID(mid); sp != nil {
+					idCopy := sp.MarketID
+					sess.Draft.RewardSpotID = &idCopy
+					sess.Draft.RewardSymbol = sp.BaseSymbol
+				}
+			} else {
+				sess.Draft.RewardSpotID = nil
+				sess.Draft.RewardSymbol = "USDC"
 			}
 		} else {
-			sess.Draft.RewardSpotID = nil
-			sess.Draft.RewardSymbol = "USDC"
+			idx, _ := strconv.Atoi(parts[1])
+			if idx >= 0 {
+				spots := b.lighter.GetSpots()
+				if idx < len(spots) {
+					mid := spots[idx].MarketID
+					sess.Draft.RewardSpotID = &mid
+					sess.Draft.RewardSymbol = spots[idx].BaseSymbol
+				}
+			} else {
+				sess.Draft.RewardSpotID = nil
+				sess.Draft.RewardSymbol = "USDC"
+			}
 		}
-		sess.Kind = inLaunchNameSym
+		if sess.Draft.InitialBuy < MinLaunchInitialBuyUSDC {
+			sess.Draft.InitialBuy = MinLaunchInitialBuyUSDC
+		}
 		b.setSession(u.TelegramID, sess)
-		b.renderTo(ctx, chatID, msgID,
-			fmt.Sprintf("<b>Step 2/3 · Name &amp; Ticker</b> (Reward: %s)\n\nSend <code>Name / TICKER</code> (e.g. <code>Gold Yield / GYLD</code>):", htmlEsc(sess.Draft.RewardSymbol)),
-			[][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "lz"}}})
+		b.editOrSendLaunchPanel(ctx, chatID, sess.Draft, "")
+
+	case "ldback":
+		sess := b.getSession(u.TelegramID)
+		if sess == nil || sess.Draft == nil {
+			b.tg.answerCallback(ctx, cb.ID, "Session expired", true)
+			return
+		}
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+			sess.PromptMsg = 0
+		}
+		sess.Kind = ""
+		sess.Draft.PanelMessageID = msgID
+		b.setSession(u.TelegramID, sess)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderLaunchLeverageStep(sess.Draft)
+		b.renderTo(ctx, chatID, msgID, body, kb)
 
 	case "ld":
 		sess := b.getSession(u.TelegramID)
@@ -507,13 +1253,67 @@ func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *
 		}
 		sess.Draft.Direction = parts[1]
 		sess.Draft.Leverage, _ = strconv.ParseFloat(parts[2], 64)
-		sess.Kind = inLaunchNameSym
+		if sess.Draft.InitialBuy < MinLaunchInitialBuyUSDC {
+			sess.Draft.InitialBuy = MinLaunchInitialBuyUSDC
+		}
+		sess.Draft.PanelMessageID = msgID
+		sess.Kind = ""
 		b.setSession(u.TelegramID, sess)
 		b.tg.answerCallback(ctx, cb.ID, "", false)
+		b.editOrSendLaunchPanel(ctx, chatID, sess.Draft, "")
+
+	case "ldx": // Set custom LONG or SHORT leverage in the same message
+		sess := b.getSession(u.TelegramID)
+		if sess == nil || sess.Draft == nil || len(parts) < 2 {
+			b.tg.answerCallback(ctx, cb.ID, "Session expired", true)
+			return
+		}
+		dir := "LONG"
+		dirTitle := "Long"
+		if strings.EqualFold(parts[1], "SHORT") {
+			dir = "SHORT"
+			dirTitle = "Short"
+		}
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+			sess.PromptMsg = 0
+		}
+		sess.Draft.Direction = dir
+		sess.Draft.PanelMessageID = msgID
+		maxL := sess.Draft.PerpMaxLeverage
+		if maxL <= 0 {
+			maxL = 50
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
 		b.renderTo(ctx, chatID, msgID,
-			fmt.Sprintf("<b>Step 3/4 · Name &amp; Ticker</b> (%s %.0fx %s)\n\nSend <code>Name / TICKER</code> (e.g. <code>%s Turbo / %s%.0fX</code>):",
-				sess.Draft.Direction, sess.Draft.Leverage, sess.Draft.PerpSymbol, sess.Draft.PerpSymbol, sess.Draft.PerpSymbol, sess.Draft.Leverage),
-			[][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "lz"}}})
+			fmt.Sprintf("<b>Step 2/4 · Set Custom %s Leverage</b> (max %dx)", dirTitle, maxL),
+			[][]tgButton{{{Text: "Back", CallbackData: "ldback"}}})
+		pID, _ := b.tg.sendForceReply(ctx, chatID,
+			fmt.Sprintf("Send custom %s leverage for %s%s (<code>1</code>–<code>%dx</code>, e.g. <code>10</code>):",
+				dirTitle, launchIconPrefixHTML(b.launchPerpIconID(sess.Draft.PerpSymbol)), htmlEsc(sess.Draft.PerpSymbol), maxL))
+		sess.Kind = inLaunchCustomLev
+		sess.PromptMsg = pID
+		b.setSession(u.TelegramID, sess)
+
+	case "lfset": // Chainzy-style launch builder field selector: lfset:<symbol|name|desc|initial|socials|picture>
+		sess := b.getSession(u.TelegramID)
+		if sess == nil || sess.Draft == nil || len(parts) < 2 {
+			b.tg.answerCallback(ctx, cb.ID, "Start /launch first.", true)
+			return
+		}
+		field := parts[1]
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+			sess.PromptMsg = 0
+		}
+		sess.Draft.PanelMessageID = msgID
+		sess.Draft.AwaitingField = field
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		b.editOrSendLaunchPanel(ctx, chatID, sess.Draft, "")
+		pID, _ := b.tg.sendForceReply(ctx, chatID, launchFieldPrompt(field, b.cfg.LaunchCreationFeeUSDC))
+		sess.Kind = inLaunchField
+		sess.PromptMsg = pID
+		b.setSession(u.TelegramID, sess)
 
 	case "lb":
 		sess := b.getSession(u.TelegramID)
@@ -524,15 +1324,19 @@ func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *
 		b.tg.answerCallback(ctx, cb.ID, "", false)
 		if parts[1] == "X" {
 			sess.Kind = inLaunchCustomBuy
+			pID, _ := b.tg.sendForceReply(ctx, chatID, launchFieldPrompt("initial", b.cfg.LaunchCreationFeeUSDC))
+			sess.PromptMsg = pID
 			b.setSession(u.TelegramID, sess)
-			b.renderTo(ctx, chatID, msgID, "Enter initial Dev Buy in USDC (e.g. <code>500</code> or <code>0</code>):",
-				[][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "lz"}}})
 			return
 		}
-		sess.Draft.InitialBuy, _ = strconv.ParseFloat(parts[1], 64)
+		amt, _ := strconv.ParseFloat(parts[1], 64)
+		if amt < MinLaunchInitialBuyUSDC {
+			amt = MinLaunchInitialBuyUSDC
+		}
+		sess.Draft.InitialBuy = amt
+		sess.Draft.PanelMessageID = msgID
 		b.setSession(u.TelegramID, sess)
-		body, kb := b.renderLaunchConfirm(sess.Draft)
-		b.renderTo(ctx, chatID, msgID, body, kb)
+		b.editOrSendLaunchPanel(ctx, chatID, sess.Draft, "")
 
 	case "lgo":
 		sess := b.getSession(u.TelegramID)
@@ -541,22 +1345,35 @@ func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *
 			return
 		}
 		dr := sess.Draft
-		b.clearSession(u.TelegramID)
-
-		desc := fmt.Sprintf("Launched via @%s on LightFun.", b.botUsername)
-		if dr.Mode == "EVM_PERP_BACKED" {
-			desc = fmt.Sprintf("Isolated %.0fx %s %s perp-backed launch. 80%% of 1%% fees fund 24h Buyback & Burn cycles.", dr.Leverage, dr.Direction, dr.PerpSymbol)
-		} else if dr.Mode == "EVM_CLASSIC_REWARDS" {
-			desc = fmt.Sprintf("Hourly %s holder rewards funded by 80%% of 1%% USDC trading fees.", dr.RewardSymbol)
-		} else {
-			desc = fmt.Sprintf("Lighter Core native spot ticker launch (%s/USDC).", dr.Symbol)
+		dr.PanelMessageID = msgID
+		if missing := launchDraftMissingFields(dr); len(missing) > 0 {
+			note := "Complete required fields: " + strings.Join(missing, ", ")
+			b.tg.answerCallback(ctx, cb.ID, "Complete required fields", true)
+			b.editOrSendLaunchPanel(ctx, chatID, dr, note)
+			b.setSession(u.TelegramID, sess)
+			return
 		}
+
+		desc := strings.TrimSpace(dr.Description)
+		if desc == "" {
+			if dr.Mode == "EVM_PERP_BACKED" {
+				desc = fmt.Sprintf("Isolated %.0fx %s %s perp-backed launch. 80%% of 1%% fees fund 24h Buyback & Burn cycles.", dr.Leverage, dr.Direction, dr.PerpSymbol)
+			} else if dr.Mode == "EVM_CLASSIC_REWARDS" {
+				desc = fmt.Sprintf("Hourly %s holder rewards funded by 80%% of 1%% USDC trading fees.", dr.RewardSymbol)
+			} else {
+				desc = fmt.Sprintf("Lighter Core native spot ticker launch (%s/USDC).", dr.Symbol)
+			}
+		}
+		twitter, website := parseSocialLinks(dr.Socials)
 
 		detail, err := b.eng.CreateLaunch(CreateLaunchInput{
 			Mode:                 dr.Mode,
 			Name:                 dr.Name,
 			Symbol:               dr.Symbol,
 			Description:          desc,
+			ImageURL:             dr.PictureImageURL,
+			Twitter:              twitter,
+			Website:              website,
 			CreatorAddress:       w.Address,
 			InitialBuyUsdc:       dr.InitialBuy,
 			GraduationTargetUsdc: 50000,
@@ -570,56 +1387,23 @@ func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *
 		})
 		if err != nil {
 			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
+			b.editOrSendLaunchPanel(ctx, chatID, dr, err.Error())
+			b.setSession(u.TelegramID, sess)
 			return
 		}
+		if sess.PromptMsg > 0 {
+			b.tg.deleteMessage(ctx, chatID, sess.PromptMsg)
+		}
+		oldPanel := dr.PanelMessageID
+		b.clearSession(u.TelegramID)
 		b.tg.answerCallback(ctx, cb.ID, "Launched $"+detail.Symbol, false)
-		b.sendTokenCard(ctx, chatID, msgID, u, w, detail.ID, "5m", emojiTag(emojiConfirm)+" <b>Token deployed on LightFun</b>")
+		if dr.PanelPhotoFileID != "" && oldPanel > 0 {
+			b.tg.deleteMessage(ctx, chatID, oldPanel)
+			b.sendTokenCard(ctx, chatID, 0, u, w, detail.ID, "5m", emojiTag(emojiConfirm)+" <b>Token deployed on LightFun</b>")
+		} else {
+			b.sendTokenCard(ctx, chatID, msgID, u, w, detail.ID, "5m", emojiTag(emojiConfirm)+" <b>Token deployed on LightFun</b>")
+		}
 	}
-}
-
-func (b *Bot) renderLaunchBuyStep(dr *launchDraft) (string, [][]tgButton) {
-	text := fmt.Sprintf("<b>Initial Dev Buy · %s (%s)</b>\n\nSelect initial USDC buy on bonding curve:",
-		htmlEsc(dr.Symbol), htmlEsc(dr.Name))
-	kb := [][]tgButton{
-		{
-			{Text: "$0", CallbackData: "lb:0"},
-			{Text: "$250", Style: "success", CallbackData: "lb:250"},
-			{Text: "$500", Style: "success", CallbackData: "lb:500"},
-			{Text: "Custom", CallbackData: "lb:X"},
-		},
-		{{Text: "Cancel", Style: "danger", CallbackData: "lz"}},
-	}
-	return text, kb
-}
-
-func (b *Bot) renderLaunchConfirm(dr *launchDraft) (string, [][]tgButton) {
-	rows := []string{
-		fmt.Sprintf("Token: <b>%s ($%s)</b>", htmlEsc(dr.Name), htmlEsc(dr.Symbol)),
-		fmt.Sprintf("Mode: <b>%s</b>", modeDisplayLabel(dr.Mode)),
-	}
-	switch dr.Mode {
-	case "EVM_PERP_BACKED":
-		rows = append(rows, fmt.Sprintf("Strategy: <b>%s %.0fx %s</b>", dr.Direction, dr.Leverage, dr.PerpSymbol))
-	case "EVM_CLASSIC_REWARDS":
-		rows = append(rows, fmt.Sprintf("Reward: <b>%s</b> (%s)", dr.RewardSymbol, dr.RewardVenue))
-	case "CORE_TICKER_LAUNCH":
-		rows = append(rows, fmt.Sprintf("Spot Pair: <b>%s/USDC</b>", dr.Symbol))
-	}
-	creationFee := b.cfg.LaunchCreationFeeUSDC
-	totalSend := creationFee + dr.InitialBuy
-	rows = append(rows,
-		fmt.Sprintf("Vault Creation Fee: <b>%s</b> · Dev Buy: <b>%s</b>", fmtMoney(creationFee), fmtMoney(dr.InitialBuy)),
-		fmt.Sprintf("Total (1 Transfer): <b>%s USDC</b> · Target: <b>$50K</b>", fmtMoney(totalSend)),
-	)
-
-	lines := append([]string{"<b>Confirm Token Launch</b>", ""}, treeRows(rows)...)
-	kb := [][]tgButton{
-		{
-			{Text: "Launch $" + dr.Symbol, Style: "primary", CallbackData: "lgo"},
-			{Text: "Cancel", Style: "danger", CallbackData: "lz"},
-		},
-	}
-	return strings.Join(lines, "\n"), kb
 }
 
 func parsePositiveNum(s string) (float64, error) {
@@ -643,16 +1427,21 @@ func parsePositiveNum(s string) (float64, error) {
 	return v * mult, nil
 }
 
-func parseNameAndSymbol(s string) (string, string) {
+// parseTickerAndName parses "$TICKER / Name" or "TICKER / Name" (leading $ optional, stripped from ticker).
+func parseTickerAndName(s string) (sym string, name string) {
 	if parts := strings.SplitN(s, "/", 2); len(parts) == 2 {
-		return strings.TrimSpace(parts[0]), cleanTicker(parts[1], 12)
+		left := strings.TrimSpace(parts[0])
+		right := strings.TrimSpace(parts[1])
+		sym = cleanTicker(strings.TrimPrefix(left, "$"), 12)
+		name = right
+		return sym, name
 	}
 	fields := strings.Fields(s)
 	if len(fields) >= 2 {
-		sym := cleanTicker(fields[len(fields)-1], 12)
-		name := strings.TrimSpace(strings.Join(fields[:len(fields)-1], " "))
-		return name, sym
+		sym = cleanTicker(strings.TrimPrefix(fields[0], "$"), 12)
+		name = strings.TrimSpace(strings.Join(fields[1:], " "))
+		return sym, name
 	}
-	t := cleanTicker(s, 12)
-	return strings.TrimSpace(s), t
+	sym = cleanTicker(strings.TrimPrefix(strings.TrimSpace(s), "$"), 12)
+	return sym, strings.TrimSpace(strings.TrimPrefix(s, "$"))
 }

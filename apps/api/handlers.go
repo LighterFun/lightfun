@@ -21,6 +21,32 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		emojis = emojiOpt[0]
 	}
 
+	mux.HandleFunc("GET /uploads/{filename}", func(w http.ResponseWriter, r *http.Request) {
+		name := filepath.Base(strings.TrimSpace(r.PathValue("filename")))
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+			writeErr(w, http.StatusBadRequest, "invalid filename")
+			return
+		}
+		uploadsDir := filepath.Join(filepath.Dir(cfg.DBPath), "uploads")
+		fullPath := filepath.Join(uploadsDir, name)
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "file not found")
+			return
+		}
+		ct := "image/jpeg"
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".png":
+			ct = "image/png"
+		case ".webp":
+			ct = "image/webp"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "public, max-age=604800")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+
 	mux.HandleFunc("GET /api/avatars/{kind}/{symbol}", func(w http.ResponseWriter, r *http.Request) {
 		if emojis == nil {
 			writeErr(w, http.StatusNotFound, "avatars unavailable")
@@ -55,6 +81,7 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			"settlementMode": eng.settlement.Mode(),
 			"creationFee":    cfg.LaunchCreationFeeUSDC,
 			"vaultPool":      eng.vaults.Status(),
+			"partner":        eng.PartnerStatus(),
 			"lighterSync":    lighter.Status(),
 			"evm":            lighter.CheckEvmRPC(r.Context()),
 		})

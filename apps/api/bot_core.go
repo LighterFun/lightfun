@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
 	"math"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -224,7 +227,17 @@ func (b *Bot) resolveLaunchChartAvatar(ctx context.Context, d *LaunchDetail) ima
 		aCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
 		if d.ImageURL != nil && strings.TrimSpace(*d.ImageURL) != "" {
-			if img := b.emojis.fetchAndDecodeImage(aCtx, strings.TrimSpace(*d.ImageURL)); img != nil {
+			rawURL := strings.TrimSpace(*d.ImageURL)
+			if strings.HasPrefix(rawURL, "/uploads/") {
+				name := filepath.Base(strings.TrimPrefix(rawURL, "/uploads/"))
+				localPath := filepath.Join(filepath.Dir(b.cfg.DBPath), "uploads", name)
+				if rawBytes, err := os.ReadFile(localPath); err == nil && len(rawBytes) > 0 {
+					if img, _, decErr := image.Decode(bytes.NewReader(rawBytes)); decErr == nil && img != nil {
+						return normalizeAvatar256(img, false)
+					}
+				}
+			}
+			if img := b.emojis.fetchAndDecodeImage(aCtx, rawURL); img != nil {
 				return normalizeAvatar256(img, false)
 			}
 		}
@@ -270,7 +283,7 @@ func (b *Bot) resolveLaunchHeaderIcon(ctx context.Context, d *LaunchDetail) stri
 			}
 		}
 	}
-	return modeTagIcon(d.Mode)
+	return ""
 }
 
 func (b *Bot) ensurePerpAvatarAndEmoji(ctx context.Context, symbol string) (image.Image, string) {
@@ -353,7 +366,7 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		return 0
 	}
 
-	prefix := "🪙 "
+	prefix := ""
 	if emojiID != "" {
 		prefix = customEmojiHTML(emojiID, "🪙") + " "
 	}
@@ -412,7 +425,7 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 			lines = append(lines,
 				"Position: <b>"+htmlEsc(sideTitle)+"</b>",
 				"Value: <b>"+htmlEsc(fmtCompactUSD(pos.NotionalUsd))+"</b>",
-				fmt.Sprintf("PNL: %s <b>%s (%s)</b>", pnlEmoji(pos.UnrealizedPnlUsd), htmlEsc(fmtSignedMoney(pos.UnrealizedPnlUsd)), htmlEsc(fmtSignedPct(pos.UnrealizedPnlPct))),
+				fmt.Sprintf("PNL: <b>%s (%s)</b>", htmlEsc(fmtSignedMoney(pos.UnrealizedPnlUsd)), htmlEsc(fmtSignedPct(pos.UnrealizedPnlPct))),
 			)
 		}
 		if strings.TrimSpace(note) != "" {
@@ -420,15 +433,9 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		}
 
 		lev := b.eng.GetUserPerpLeverage(u.TelegramID, p.MarketID, p.MaxLeverage)
-		leftAmt, rightAmt := 25.0, 100.0
-		if len(u.BuyPresets) >= 1 && u.BuyPresets[0] > 0 {
-			leftAmt = u.BuyPresets[0]
-		}
-		if len(u.BuyPresets) >= 2 && u.BuyPresets[1] > 0 {
-			rightAmt = u.BuyPresets[1]
-		}
-		leftStr := fmtPresetAmount(leftAmt)
-		rightStr := fmtPresetAmount(rightAmt)
+		coreSc := u.ScopeSettings("core")
+		leftStr := fmtPresetAmount(coreSc.BuyLeft)
+		rightStr := fmtPresetAmount(coreSc.BuyRight)
 
 		rows = append(rows,
 			[]tgButton{{
@@ -475,7 +482,7 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		}
 
 		rows = append(rows, []tgButton{
-			{Text: "Back", CallbackData: "pr:ALL:0"},
+			{Text: "Back", CallbackData: "lcp:0"},
 			{Text: "Refresh", CallbackData: fmt.Sprintf("mc:%d:%s", p.MarketID, tf)},
 			{Text: "Close", CallbackData: "del"},
 		})
@@ -508,7 +515,7 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		return 0
 	}
 
-	prefix := "🪙 "
+	prefix := ""
 	if emojiID != "" {
 		prefix = customEmojiHTML(emojiID, "🪙") + " "
 	}
@@ -564,7 +571,7 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 			)
 			if math.Abs(holding.UnrealizedPnlUsd) > 0.005 {
 				lines = append(lines,
-					fmt.Sprintf("PNL: %s <b>%s (%s)</b>", pnlEmoji(holding.UnrealizedPnlUsd), htmlEsc(fmtSignedMoney(holding.UnrealizedPnlUsd)), htmlEsc(fmtSignedPct(holding.UnrealizedPnlPct))),
+					fmt.Sprintf("PNL: <b>%s (%s)</b>", htmlEsc(fmtSignedMoney(holding.UnrealizedPnlUsd)), htmlEsc(fmtSignedPct(holding.UnrealizedPnlPct))),
 				)
 			}
 		}
@@ -572,15 +579,9 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 			lines = append(lines, "", note)
 		}
 
-		leftAmt, rightAmt := 25.0, 100.0
-		if len(u.BuyPresets) >= 1 && u.BuyPresets[0] > 0 {
-			leftAmt = u.BuyPresets[0]
-		}
-		if len(u.BuyPresets) >= 2 && u.BuyPresets[1] > 0 {
-			rightAmt = u.BuyPresets[1]
-		}
-		leftStr := fmtPresetAmount(leftAmt)
-		rightStr := fmtPresetAmount(rightAmt)
+		coreSc := u.ScopeSettings("core")
+		leftStr := fmtPresetAmount(coreSc.BuyLeft)
+		rightStr := fmtPresetAmount(coreSc.BuyRight)
 
 		rows = append(rows, []tgButton{
 			{Text: "BUY " + leftStr + " USDC", Style: "success", CallbackData: fmt.Sprintf("so:B:%d:%s:%s", s.MarketID, leftStr, tf)},
@@ -589,13 +590,7 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		})
 
 		if hasPos {
-			sellLeft, sellRight := 50, 100
-			if len(u.SellPresets) >= 1 && u.SellPresets[0] > 0 {
-				sellLeft = u.SellPresets[0]
-			}
-			if len(u.SellPresets) >= 2 && u.SellPresets[1] > 0 {
-				sellRight = u.SellPresets[1]
-			}
+			sellLeft, sellRight := coreSc.SellLeft, coreSc.SellRight
 			rows = append(rows, []tgButton{
 				{Text: fmt.Sprintf("SELL %d%%", sellLeft), Style: "danger", CallbackData: fmt.Sprintf("so:S:%d:%d:%s", s.MarketID, sellLeft, tf)},
 				{Text: fmt.Sprintf("SELL %d%%", sellRight), Style: "danger", CallbackData: fmt.Sprintf("so:S:%d:%d:%s", s.MarketID, sellRight, tf)},
@@ -624,7 +619,7 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		}
 
 		rows = append(rows, []tgButton{
-			{Text: "Back", CallbackData: "pr:SPOT:0"},
+			{Text: "Back", CallbackData: "lcs:0"},
 			{Text: "Refresh", CallbackData: fmt.Sprintf("mc:%d:%s", s.MarketID, tf)},
 			{Text: "Close", CallbackData: "del"},
 		})
@@ -643,7 +638,7 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 
 func (b *Bot) renderPerpLeveragePicker(u *TgUser, p *LighterPerpMarket, tf string) (string, [][]tgButton) {
 	cur := b.eng.GetUserPerpLeverage(u.TelegramID, p.MarketID, p.MaxLeverage)
-	prefix := "🪙 "
+	prefix := ""
 	if b.emojis != nil {
 		if id := b.emojis.PerpEmojiID(p.Symbol); id != "" {
 			prefix = customEmojiHTML(id, "🪙") + " "
@@ -692,33 +687,50 @@ func (b *Bot) renderPerpLeveragePicker(u *TgUser, p *LighterPerpMarket, tf strin
 	return strings.Join(lines, "\n"), kb
 }
 
-func (b *Bot) renderCrossChainDepositMenu(ctx context.Context, w *TgWallet, chainID string) (string, [][]tgButton) {
+func (b *Bot) renderCrossChainDepositMenu(ctx context.Context, w *TgWallet, chainID, destArg string) (string, [][]tgButton) {
+	destCode, destLabel := resolveBridgeInDest(destArg)
+	if destCode == "E" {
+		destCode, destLabel = "P", "Lighter Perps"
+	}
 	nets := b.lighter.GetDepositNetworks(ctx)
 	if chainID != "" {
 		res, err := b.lighter.CreateDepositIntent(ctx, chainID, w.Address, 100)
 		if err != nil {
 			return emojiTag(emojiCancel) + " Deposit address error: " + htmlEsc(err.Error()), [][]tgButton{
-				{{Text: "Back", CallbackData: "brd"}},
+				{{Text: "Back", CallbackData: "bri:" + w.ID + ":" + destCode}},
+			}
+		}
+		routeNote := res.Note
+		if destCode == "S" {
+			if chainID == "1" {
+				routeNote = "Direct L1 Bridge deposit to Lighter Spot (routeType = 1 / Spot) from your wallet " + shortAddress(w.Address)
+			} else {
+				routeNote = fmt.Sprintf("Send USDC on %s to this address — Lighter credits your Core balance automatically. With Unified Balance ON it works for Spot immediately, or tap Perps → Spot once credited.", res.NetworkName)
 			}
 		}
 		lines := []string{
 			fmt.Sprintf("%s <b>Deposit USDC · %s</b>", emojiTag(emojiBridge), htmlEsc(res.NetworkName)),
+			fmt.Sprintf("Destination: <b>%s</b>", htmlEsc(destLabel)),
 			"",
 			"Send native <b>USDC</b> to:",
 			copyAddrHTML(res.IntentAddress),
 			"",
 			fmt.Sprintf("Target Lighter wallet: %s", copyAddrHTML(w.Address)),
-			htmlEsc(res.Note),
+			htmlEsc(routeNote),
 		}
-		kb := [][]tgButton{
-			{{Text: "Back", CallbackData: "brd"}, {Text: "Bridge", CallbackData: "br"}},
-			{{Text: "Close", CallbackData: "del"}},
+		var kb [][]tgButton
+		if destCode == "S" && chainID != "1" {
+			kb = append(kb, []tgButton{{Text: "Perps → Spot", IconID: emojiSend, CallbackData: "wsr:" + w.ID + ":P"}})
 		}
+		kb = append(kb,
+			[]tgButton{{Text: "Back", CallbackData: "bri:" + w.ID + ":" + destCode}, {Text: "Bridge", CallbackData: "wbr:" + w.ID}},
+			[]tgButton{{Text: "Close", CallbackData: "del"}},
+		)
 		return strings.Join(lines, "\n"), kb
 	}
 
 	lines := []string{
-		emojiTag(emojiBridge) + " <b>Cross-Chain Deposit to Lighter Core</b>",
+		emojiTag(emojiBridge) + " <b>Cross-Chain Deposit to " + htmlEsc(destLabel) + "</b>",
 		copyAddrHTML(w.Address),
 		"",
 		"Choose source network to generate a live deposit address:",
@@ -727,11 +739,11 @@ func (b *Bot) renderCrossChainDepositMenu(ctx context.Context, w *TgWallet, chai
 	for _, n := range nets {
 		kb = append(kb, []tgButton{{
 			Text:         fmt.Sprintf("%s (%s)", n.Name, n.TokenSymbol),
-			CallbackData: "brd:" + n.ChainID,
+			CallbackData: fmt.Sprintf("brd:%s:%s:%s", n.ChainID, w.ID, destCode),
 		}})
 	}
 	kb = append(kb, []tgButton{
-		{Text: "Back", CallbackData: "br"},
+		{Text: "Back", CallbackData: "bri:" + w.ID + ":" + destCode},
 		{Text: "Close", CallbackData: "del"},
 	})
 	return strings.Join(lines, "\n"), kb
@@ -956,8 +968,8 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, "", false)
-		caption := fmt.Sprintf("%s <b>%s PNL: %s (%s)</b>",
-			pnlEmoji(pos.UnrealizedPnlUsd), htmlEsc(pos.Symbol), fmtSignedMoney(pos.UnrealizedPnlUsd), fmtSignedPct(pos.UnrealizedPnlPct))
+		caption := fmt.Sprintf("<b>%s PNL: %s (%s)</b>",
+			htmlEsc(pos.Symbol), fmtSignedMoney(pos.UnrealizedPnlUsd), fmtSignedPct(pos.UnrealizedPnlPct))
 		_, _ = b.tg.sendRich(ctx, chatID, caption, nil, [][]tgButton{{
 			{Text: "Trade " + pos.Symbol, IconID: emojiWallet, CallbackData: fmt.Sprintf("mc:%d:15m", pos.MarketID)},
 			{Text: "Close", CallbackData: "del"},
@@ -1043,19 +1055,33 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			PromptMsg: pID,
 		})
 
-	case "brd": // Cross-chain deposit intent: brd or brd:<chainID>
+	case "brd": // Cross-chain deposit intent: brd or brd:<chainID>[:<walletID>[:<P|S>]]
 		b.tg.answerCallback(ctx, cb.ID, "", false)
 		chainID := ""
+		walletID := ""
+		destCode := "P"
 		if len(parts) > 1 {
 			chainID = parts[1]
 		}
-		body, kb := b.renderCrossChainDepositMenu(ctx, w, chainID)
+		if len(parts) > 2 {
+			walletID = parts[2]
+		}
+		if len(parts) > 3 {
+			destCode = parts[3]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		body, kb := b.renderCrossChainDepositMenu(ctx, target, chainID, destCode)
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
-	case "brr": // Perps <-> Spot internal route transfer: brr:<PS|SP>:<amt|X>
+	case "brr": // Perps <-> Spot internal route transfer: brr:<PS|SP>:<amt|X>[:<walletID>]
 		if len(parts) < 3 {
 			return
 		}
+		walletID := ""
+		if len(parts) > 3 {
+			walletID = parts[3]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
 		if strings.EqualFold(parts[2], "X") {
 			b.tg.answerCallback(ctx, cb.ID, "", false)
 			dir := "Perps → Spot"
@@ -1064,7 +1090,7 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			}
 			pID, _ := b.tg.sendRich(ctx, chatID, "<b>"+dir+"</b>\nEnter USDC amount:",
 				nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-			b.setSession(u.TelegramID, &userSession{Kind: inCoreRouteCustom, Extra: parts[1], PromptMsg: pID})
+			b.setSession(u.TelegramID, &userSession{Kind: inCoreRouteCustom, Extra: parts[1] + ":" + target.ID, PromptMsg: pID})
 			return
 		}
 		amt, err := strconv.ParseFloat(parts[2], 64)
@@ -1076,13 +1102,13 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 		if parts[1] == "SP" {
 			fromR, toR = "SPOT", "PERPS"
 		}
-		res, err := b.eng.TransferCoreRouteForUser(ctx, u.TelegramID, w.Address, fromR, toR, amt)
+		res, err := b.eng.TransferCoreRouteForUser(ctx, u.TelegramID, target.Address, fromR, toR, amt)
 		if err != nil {
 			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, "Moved "+fmtMoney(res.AmountUsdc), false)
-		body, kb := b.renderBridge(ctx, w, fmt.Sprintf("Moved %s %s → %s (%s)", fmtMoney(res.AmountUsdc), fromR, toR, res.ExecutionMode))
+		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, fmt.Sprintf("Moved %s %s → %s (%s)", fmtMoney(res.AmountUsdc), fromR, toR, res.ExecutionMode))
 		b.renderTo(ctx, chatID, msgID, body, kb)
 	}
 }
@@ -1102,6 +1128,7 @@ func (b *Bot) execCorePerpOrderAndRender(ctx context.Context, cbID string, chatI
 		OrderType:        "MARKET",
 		AmountUsd:        marginUsd,
 		Leverage:         float64(lev),
+		MaxSlippageBps:   u.ScopeSettings("core").SlippageBps,
 		CallerTelegramID: u.TelegramID,
 	})
 	if err != nil {
@@ -1133,6 +1160,7 @@ func (b *Bot) execCoreSpotBuyAndRender(ctx context.Context, cbID string, chatID,
 		Side:             "BUY",
 		OrderType:        "MARKET",
 		AmountUsd:        amountUsd,
+		MaxSlippageBps:   u.ScopeSettings("core").SlippageBps,
 		CallerTelegramID: u.TelegramID,
 	})
 	if err != nil {

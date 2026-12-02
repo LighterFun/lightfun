@@ -16,17 +16,27 @@ type inputKind string
 const (
 	inCustomBuy       inputKind = "CUSTOM_BUY"
 	inCustomSellPct   inputKind = "CUSTOM_SELL_PCT"
-	inCustomOrder     inputKind = "CUSTOM_ORDER"
-	inCustomAlert     inputKind = "CUSTOM_ALERT"
 	inCustomBridge    inputKind = "CUSTOM_BRIDGE"
 	inImportKey       inputKind = "IMPORT_KEY"
 	inLinkWebAddr     inputKind = "LINK_WEB_ADDR"
-	inWithdraw        inputKind = "WITHDRAW"
+	inWithdraw         inputKind = "WITHDRAW"
+	inWalletSend       inputKind = "WALLET_SEND"
+	inSendRoute        inputKind = "SEND_ROUTE"
+	inWalletSendPreset inputKind = "WALLET_SEND_PRESET"
 	inBuyPresets      inputKind = "BUY_PRESETS"
 	inSellPresets     inputKind = "SELL_PRESETS"
-	inLaunchNameSym   inputKind = "LAUNCH_NAME_SYM"
-	inLaunchCustomBuy inputKind = "LAUNCH_CUSTOM_BUY"
+	inBuyPresetSlot   inputKind = "BUY_PRESET_SLOT"
+	inSellPresetSlot  inputKind = "SELL_PRESET_SLOT"
+	inCustomSlippage  inputKind = "CUSTOM_SLIPPAGE"
+	inLaunchNameSym    inputKind = "LAUNCH_NAME_SYM"
+	inLaunchCustomBuy  inputKind = "LAUNCH_CUSTOM_BUY"
+	inLaunchCustomLev  inputKind = "LAUNCH_CUSTOM_LEV"
+	inLaunchField      inputKind = "LAUNCH_FIELD"
+	inLaunchPerpSearch inputKind = "LAUNCH_PERP_SEARCH"
+	inLaunchSpotSearch inputKind = "LAUNCH_SPOT_SEARCH"
 )
+
+const MinLaunchInitialBuyUSDC = 10.0
 
 type userSession struct {
 	Kind      inputKind
@@ -38,17 +48,25 @@ type userSession struct {
 }
 
 type launchDraft struct {
-	Mode         string
-	PerpMarketID *int
-	PerpSymbol   string
-	Direction    string
-	Leverage     float64
-	RewardSpotID *int
-	RewardSymbol string
-	RewardVenue  string
-	Name         string
-	Symbol       string
-	InitialBuy   float64
+	Mode             string
+	PerpMarketID     *int
+	PerpSymbol       string
+	PerpMaxLeverage  int
+	Direction        string
+	Leverage         float64
+	RewardSpotID     *int
+	RewardSymbol     string
+	RewardVenue      string
+	Name             string
+	Symbol           string
+	Description      string
+	Socials          string
+	InitialBuy       float64
+	PictureFileID    string
+	PictureImageURL  string
+	AwaitingField    string
+	PanelMessageID   int64
+	PanelPhotoFileID string
 }
 
 type Bot struct {
@@ -60,9 +78,10 @@ type Bot struct {
 	emojis      *EmojiPackManager
 	botUsername string
 
-	mu       sync.Mutex
-	sessions map[int64]*userSession
-	watchers map[int64]*coreCardWatcher
+	mu               sync.Mutex
+	sessions         map[int64]*userSession
+	watchers         map[int64]*coreCardWatcher
+	posHiddenWallets map[int64]map[string]bool
 }
 
 func NewBot(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub) *Bot {
@@ -72,20 +91,56 @@ func NewBot(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub) *Bot
 		emojis = NewEmojiPackManager(eng.db, tg, cfg)
 	}
 	return &Bot{
-		cfg:         cfg,
-		eng:         eng,
-		lighter:     lighter,
-		hub:         hub,
-		tg:          tg,
-		emojis:      emojis,
-		botUsername: cfg.TelegramBotUsername,
-		sessions:    make(map[int64]*userSession),
-		watchers:    make(map[int64]*coreCardWatcher),
+		cfg:              cfg,
+		eng:              eng,
+		lighter:          lighter,
+		hub:              hub,
+		tg:               tg,
+		emojis:           emojis,
+		botUsername:      cfg.TelegramBotUsername,
+		sessions:         make(map[int64]*userSession),
+		watchers:         make(map[int64]*coreCardWatcher),
+		posHiddenWallets: make(map[int64]map[string]bool),
 	}
 }
 
+func (b *Bot) resetPositionsWalletFilter(tgID int64) {
+	b.mu.Lock()
+	delete(b.posHiddenWallets, tgID)
+	b.mu.Unlock()
+}
+
+func (b *Bot) togglePositionsWallet(tgID int64, walletID string) {
+	walletID = strings.TrimSpace(walletID)
+	if walletID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m := b.posHiddenWallets[tgID]
+	if m == nil {
+		m = make(map[string]bool)
+		b.posHiddenWallets[tgID] = m
+	}
+	if m[walletID] {
+		delete(m, walletID)
+	} else {
+		m[walletID] = true
+	}
+}
+
+func (b *Bot) isPositionsWalletEnabled(tgID int64, walletID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m := b.posHiddenWallets[tgID]
+	if m == nil {
+		return true
+	}
+	return !m[walletID]
+}
+
 func (b *Bot) setSession(tgID int64, s *userSession) {
-	s.ExpiresAt = time.Now().Add(10 * time.Minute)
+	s.ExpiresAt = time.Now().Add(30 * time.Minute)
 	b.mu.Lock()
 	b.sessions[tgID] = s
 	b.mu.Unlock()
@@ -131,7 +186,8 @@ func (b *Bot) handleUpdate(ctx context.Context, upd tgUpdate) {
 func (b *Bot) handleMessage(ctx context.Context, msg *tgMessage) {
 	chatID := msg.Chat.ID
 	text := strings.TrimSpace(msg.Text)
-	if text == "" {
+	hasPhoto := len(msg.Photo) > 0
+	if text == "" && !hasPhoto {
 		return
 	}
 	group := isGroupChat(msg.Chat)
@@ -168,7 +224,11 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgMessage) {
 	}
 
 	if sess := b.getSession(u.TelegramID); sess != nil && sess.Kind != "" {
-		b.handlePendingInput(ctx, chatID, msg.MessageID, u, w, sess, text)
+		b.handlePendingInput(ctx, chatID, msg, u, w, sess, text)
+		return
+	}
+
+	if text == "" {
 		return
 	}
 
@@ -197,17 +257,12 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgMessage) {
 	}
 
 	_, _ = b.tg.sendRich(ctx, chatID,
-		fmt.Sprintf("Token <code>%s</code> not found.\nPaste any 0x address or ticker (e.g. <code>BTC</code>, <code>LIT</code>, <code>BTC5X</code>, <code>WETH</code>).", htmlEsc(text)),
+		fmt.Sprintf("Token <code>%s</code> not found.\nPaste any 0x address or ticker (e.g. <code>BTC</code>, <code>ETH</code>, <code>LIT</code>, <code>WETH</code>).", htmlEsc(text)),
 		nil, [][]tgButton{
 			{
-				{Text: "Perps", CallbackData: "pr:ALL:0"},
-				{Text: "Spot", CallbackData: "pr:SPOT:0"},
+				{Text: "Back", CallbackData: "h"},
+				{Text: "Close", CallbackData: "del"},
 			},
-			{
-				{Text: "Lighter EVM", CallbackData: "m:E:A:m:0"},
-				{Text: "LightFun", CallbackData: "m:L:A:m:0"},
-			},
-			{{Text: "Back", CallbackData: "h"}},
 		}, nil, "")
 }
 
@@ -237,8 +292,11 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		return
 
 	case "/p", "/price", "/info":
+		if !group {
+			return
+		}
 		if arg == "" {
-			_, _ = b.tg.sendRich(ctx, chatID, "Usage: <code>/p BTC</code>, <code>/p BTC5X</code> or <code>/p 0x...</code>", nil, nil, nil, "")
+			_, _ = b.tg.sendRich(ctx, chatID, "Usage: <code>/p BTC</code>, <code>/p LIT</code> or <code>/p 0x...</code>", nil, nil, nil, "")
 			return
 		}
 		if d, err := b.eng.ResolveLaunchExact(arg); err == nil && d != nil {
@@ -280,29 +338,14 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		b.handlePnLCommand(ctx, chatID, w, arg)
 		return
 
-	case "/auction", "/auctions":
-		body, kb := b.renderAuctions(group)
-		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
-		return
-
-	case "/evm":
+	case "/evm", "/lighterevm":
 		body, kb := b.renderMarkets("E", "A", "m", 0)
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 		return
 
-	case "/lightfun":
+	case "/lightfun", "/fun":
 		body, kb := b.renderMarkets("L", "A", "m", 0)
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
-		return
-
-	case "/core":
-		if !group && w != nil {
-			body, kb := b.renderLighterCoreView(ctx, w, 0)
-			_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
-		} else {
-			body, kb := b.renderPerpsBoard("SPOT", 0)
-			_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
-		}
 		return
 
 	case "/perps":
@@ -323,14 +366,6 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		}
 		body, kb := b.renderPerpsBoard("SPOT", 0)
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
-		return
-
-	case "/cancel":
-		b.clearSession(u.TelegramID)
-		if !group {
-			body, kb := b.renderHome(ctx, u, w, "Cancelled.")
-			_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
-		}
 		return
 	}
 
@@ -367,7 +402,8 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case "/positions", "/portfolio":
-		body, kb := b.renderPortfolio(ctx, w, 0)
+		b.resetPositionsWalletFilter(u.TelegramID)
+		body, kb := b.renderPortfolio(ctx, u, w, 0)
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case "/trade":
@@ -387,11 +423,7 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		body, kb := b.renderMarkets("E", "A", "m", 0)
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
-	case "/orders":
-		body, kb := b.renderOrders(u, w)
-		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
-
-	case "/funds", "/bridge":
+	case "/bridge":
 		body, kb := b.renderBridge(ctx, w, "")
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
@@ -399,7 +431,11 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		body, kb := b.renderLaunchModeStep()
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
-	case "/wallet", "/wallets":
+	case "/wallet":
+		body, kb := b.renderWalletManage(ctx, u, w, "")
+		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
+
+	case "/wallets":
 		body, kb := b.renderWallets(ctx, u, "")
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
@@ -438,7 +474,7 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case "/settings":
-		body, kb := b.renderSettings(u)
+		body, kb := b.renderSettings(u, "")
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	default:
@@ -449,7 +485,7 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 
 func (b *Bot) handleChartCommand(ctx context.Context, chatID int64, group bool, u *TgUser, w *TgWallet, args []string) {
 	if len(args) == 0 {
-		_, _ = b.tg.sendRich(ctx, chatID, "Usage: <code>/chart BTC 15m</code> or <code>/chart BTC5X</code>", nil, nil, nil, "")
+		_, _ = b.tg.sendRich(ctx, chatID, "Usage: <code>/chart BTC 15m</code> or <code>/chart ETH 1h</code>", nil, nil, nil, "")
 		return
 	}
 	tf := "15m"
@@ -582,8 +618,8 @@ func (b *Bot) handlePnLCommand(ctx context.Context, chatID int64, w *TgWallet, a
 	if err != nil {
 		return
 	}
-	body := fmt.Sprintf("%s <b>$%s PNL: %s (%s)</b>",
-		pnlEmoji(target.UnrealizedPnlUsdc), htmlEsc(target.Symbol), fmtSignedMoney(target.UnrealizedPnlUsdc), fmtSignedPct(target.UnrealizedPnlPct))
+	body := fmt.Sprintf("<b>$%s PNL: %s (%s)</b>",
+		htmlEsc(target.Symbol), fmtSignedMoney(target.UnrealizedPnlUsdc), fmtSignedPct(target.UnrealizedPnlPct))
 	_, _ = b.tg.sendRich(ctx, chatID, body, nil, [][]tgButton{{
 		{Text: "Trade " + target.Symbol, IconID: emojiWallet, Style: "success", URL: fmt.Sprintf("https://t.me/%s?start=tok_%s", b.botUsername, target.LaunchID)},
 		{Text: "Close", CallbackData: "del"},
@@ -668,7 +704,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		return
 	}
 
-	if group && op != "m" && op != "pr" && op != "au" {
+	if group && op != "m" && op != "pr" {
 		b.tg.answerCallback(ctx, cb.ID, "Open @"+b.botUsername+" in DM to trade", true)
 		return
 	}
@@ -693,14 +729,54 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 	case "cm", "co", "cox", "cc", "ccx", "brd", "brr", "plv", "pls", "plx", "po", "so", "pcp", "cpp", "cw", "prsearch":
 		b.handleCoreCallback(ctx, cb, u, w, parts)
 
-	case "lc": // Lighter Core overview: ONLY open Perps positions + Spot tokens
+	case "lc": // Lighter Core: ONLY open Perps & held Spot positions across user's wallets
 		b.stopChatLiveWatcher(chatID)
 		page := 0
 		if len(parts) > 1 {
 			page, _ = strconv.Atoi(parts[1])
 		}
 		b.tg.answerCallback(ctx, cb.ID, "", false)
-		body, kb := b.renderLighterCoreView(ctx, w, page)
+		body, kb := b.renderLighterCoreView(ctx, u, w, page)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "lcp": // Perps: ONLY open Perps positions across user's wallets
+		b.stopChatLiveWatcher(chatID)
+		page := 0
+		if len(parts) > 1 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderLighterCorePerpsView(ctx, u, w, page)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "lcs": // Spot: ONLY held Spot positions across user's wallets
+		b.stopChatLiveWatcher(chatID)
+		page := 0
+		if len(parts) > 1 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderLighterCoreSpotView(ctx, u, w, page)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "le": // Lighter EVM: ONLY open EVM positions across user's wallets
+		b.stopChatLiveWatcher(chatID)
+		page := 0
+		if len(parts) > 1 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderLighterEvmView(ctx, u, w, page)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "lf": // LightFun: ONLY open Launchpad positions across user's wallets
+		b.stopChatLiveWatcher(chatID)
+		page := 0
+		if len(parts) > 1 {
+			page, _ = strconv.Atoi(parts[1])
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderLightFunView(ctx, u, w, page)
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
 	case "et": // External Lighter EVM ERC-20 token card
@@ -764,24 +840,25 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		if len(parts) < 2 {
 			return
 		}
-		next := 300
-		switch u.SlippageBps {
-		case 100:
-			next = 300
-		case 300:
-			next = 500
-		case 500:
+		sc := u.ScopeSettings("lightfun")
+		next := 1000
+		switch slippageWholePct(sc.SlippageBps) {
+		case 5:
 			next = 1000
+		case 10:
+			next = 2000
+		case 20:
+			next = 5000
 		default:
-			next = 100
+			next = 500
 		}
-		u.SlippageBps = next
+		sc.SlippageBps = next
 		_ = b.eng.UpdateTgUserSettings(u)
 		tf := "5m"
 		if len(parts) > 2 {
 			tf = parts[2]
 		}
-		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Slippage set to %.0f%%", float64(next)/100.0), false)
+		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Slippage set to %d%%", next/100), false)
 		b.sendTokenCard(ctx, chatID, msgID, u, w, parts[1], tf, "")
 
 	case "qb":
@@ -793,11 +870,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 			b.tg.answerCallback(ctx, cb.ID, "Invalid amount", true)
 			return
 		}
-		if u.TurboMode {
-			b.execBuyAndRender(ctx, cb.ID, chatID, msgID, u, w, parts[1], amt)
-		} else {
-			b.showBuyConfirm(ctx, cb.ID, chatID, msgID, parts[1], amt)
-		}
+		b.execBuyAndRender(ctx, cb.ID, chatID, msgID, u, w, parts[1], amt)
 
 	case "cb":
 		if len(parts) < 3 {
@@ -815,11 +888,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 			b.tg.answerCallback(ctx, cb.ID, "Invalid percent", true)
 			return
 		}
-		if u.TurboMode {
-			b.execSellPctAndRender(ctx, cb.ID, chatID, msgID, u, w, parts[1], pct)
-		} else {
-			b.showSellConfirm(ctx, cb.ID, chatID, msgID, w, parts[1], pct)
-		}
+		b.execSellPctAndRender(ctx, cb.ID, chatID, msgID, u, w, parts[1], pct)
 
 	case "cs":
 		if len(parts) < 3 {
@@ -863,8 +932,8 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, "", false)
-		caption := fmt.Sprintf("%s <b>$%s PNL: %s (%s)</b>",
-			pnlEmoji(pos.UnrealizedPnlUsdc), htmlEsc(pos.Symbol), fmtSignedMoney(pos.UnrealizedPnlUsdc), fmtSignedPct(pos.UnrealizedPnlPct))
+		caption := fmt.Sprintf("<b>$%s PNL: %s (%s)</b>",
+			htmlEsc(pos.Symbol), fmtSignedMoney(pos.UnrealizedPnlUsdc), fmtSignedPct(pos.UnrealizedPnlPct))
 		_, _ = b.tg.sendRich(ctx, chatID, caption, nil, [][]tgButton{
 			{{Text: "Trade " + pos.Symbol, IconID: emojiWallet, CallbackData: "t:" + pos.LaunchID + ":5m"}, {Text: "Close", CallbackData: "del"}},
 		}, pngBytes, strings.ToLower(pos.Symbol)+"_pnl.png")
@@ -912,139 +981,16 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 			page, _ = strconv.Atoi(parts[1])
 		}
 		b.tg.answerCallback(ctx, cb.ID, "", false)
-		body, kb := b.renderPortfolio(ctx, w, page)
+		body, kb := b.renderPortfolio(ctx, u, w, page)
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
-	case "ol":
-		b.tg.answerCallback(ctx, cb.ID, "", false)
-		body, kb := b.renderOrders(u, w)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "os":
+	case "pfw": // Toggle wallet visibility in /positions: pfw:<walletID>:<page>
 		if len(parts) < 2 {
 			return
 		}
-		body, kb, err := b.renderOrderSetup(parts[1])
-		if err != nil {
-			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
-			return
-		}
+		b.togglePositionsWallet(u.TelegramID, parts[1])
 		b.tg.answerCallback(ctx, cb.ID, "", false)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "oc":
-		if len(parts) < 4 {
-			return
-		}
-		d, err := b.eng.GetLaunchDetail(parts[1])
-		if err != nil || d == nil {
-			b.tg.answerCallback(ctx, cb.ID, "Token not found", true)
-			return
-		}
-		pct, _ := strconv.ParseFloat(parts[3], 64)
-		targetMcap := math.Max(100, d.MarketCapUsdc*(1+pct/100.0))
-		in := CreateOrderInput{
-			TelegramID:      u.TelegramID,
-			TraderAddress:   w.Address,
-			LaunchID:        d.ID,
-			TriggerMcapUsdc: targetMcap,
-		}
-		switch parts[2] {
-		case "LB":
-			in.OrderType = "LIMIT_BUY"
-			in.AmountUsdc = 250
-		case "TP":
-			in.OrderType = "TAKE_PROFIT"
-			in.SellPct = 50
-		case "SL":
-			in.OrderType = "STOP_LOSS"
-			in.SellPct = 100
-		}
-		ord, err := b.eng.CreateLimitOrder(in)
-		if err != nil {
-			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("%s set at %s MCap", ord.OrderType, fmtCompactUSD(ord.TriggerMcapUsdc)), true)
-		body, kb := b.renderOrders(u, w)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "ox":
-		if len(parts) < 3 {
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, "", false)
-		hint := "Send: <code>TARGET_MCAP USDC_AMOUNT</code> (e.g. <code>20000 300</code>)"
-		if parts[2] != "LB" {
-			hint = "Send: <code>TARGET_MCAP SELL_PCT</code> (e.g. <code>50000 50</code>)"
-		}
-		pID, _ := b.tg.sendRich(ctx, chatID, "<b>Custom Order ("+parts[2]+")</b>\n"+hint,
-			nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-		b.setSession(u.TelegramID, &userSession{Kind: inCustomOrder, LaunchID: parts[1], Extra: parts[2], PromptMsg: pID})
-
-	case "od":
-		if len(parts) < 2 {
-			return
-		}
-		if err := b.eng.CancelLimitOrder(parts[1], w.Address); err != nil {
-			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, "Order cancelled", false)
-		body, kb := b.renderOrders(u, w)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "as":
-		if len(parts) < 2 {
-			return
-		}
-		body, kb, err := b.renderAlertSetup(parts[1])
-		if err != nil {
-			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, "", false)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "ac":
-		if len(parts) < 3 {
-			return
-		}
-		d, err := b.eng.GetLaunchDetail(parts[1])
-		if err != nil || d == nil {
-			b.tg.answerCallback(ctx, cb.ID, "Token not found", true)
-			return
-		}
-		pct, _ := strconv.ParseFloat(parts[2], 64)
-		target := math.Max(100, d.MarketCapUsdc*(1+pct/100.0))
-		dir := "ABOVE"
-		if pct < 0 {
-			dir = "BELOW"
-		}
-		if _, err := b.eng.CreatePriceAlert(u.TelegramID, d.ID, dir, target); err != nil {
-			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Alert %s @ %s MCap", d.Symbol, fmtCompactUSD(target)), true)
-		body, kb := b.renderOrders(u, w)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "ax":
-		if len(parts) < 2 {
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, "", false)
-		pID, _ := b.tg.sendRich(ctx, chatID, "Enter target <b>Market Cap (USDC)</b> (e.g. <code>100K</code>):",
-			nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-		b.setSession(u.TelegramID, &userSession{Kind: inCustomAlert, LaunchID: parts[1], PromptMsg: pID})
-
-	case "ad":
-		if len(parts) < 2 {
-			return
-		}
-		_ = b.eng.DeletePriceAlert(parts[1], u.TelegramID)
-		b.tg.answerCallback(ctx, cb.ID, "Alert removed", false)
-		body, kb := b.renderOrders(u, w)
+		body, kb := b.renderPortfolio(ctx, u, w, 0)
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
 	case "br":
@@ -1052,26 +998,67 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		body, kb := b.renderBridge(ctx, w, "")
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
+	case "wbr": // Wallet-scoped Bridge menu: wbr:<walletID>
+		walletID := ""
+		if len(parts) > 1 {
+			walletID = parts[1]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, "")
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "bri": // Bridge In menu: bri:<walletID>[:<P|S|E>]
+		walletID, destArg := "", "P"
+		if len(parts) > 1 {
+			walletID = parts[1]
+		}
+		if len(parts) > 2 {
+			destArg = parts[2]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderBridgeIn(ctx, u, target, destArg, "")
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "bro": // Bridge Out menu: bro:<walletID>[:<auto|P|S|E>]
+		walletID, srcArg := "", "auto"
+		if len(parts) > 1 {
+			walletID = parts[1]
+		}
+		if len(parts) > 2 {
+			srcArg = parts[2]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderBridgeOut(ctx, u, target, srcArg, "")
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
 	case "bg":
 		if len(parts) < 3 {
 			return
 		}
+		walletID := ""
+		if len(parts) > 3 {
+			walletID = parts[3]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
 		fromR, toR := "LIGHTER_CORE", "LIGHTER_EVM"
 		if parts[1] == "EC" {
 			fromR, toR = "LIGHTER_EVM", "LIGHTER_CORE"
 		}
 		if parts[2] == "X" {
 			b.tg.answerCallback(ctx, cb.ID, "", false)
-			dir := "Lighter Core → Lighter EVM"
+			dir := "Lighter Core → LighterEVM"
 			if parts[1] == "EC" {
-				dir = "Lighter EVM → Lighter Core"
+				dir = "LighterEVM → Lighter Core"
 			}
 			pID, _ := b.tg.sendRich(ctx, chatID, "<b>"+dir+"</b>\nEnter USDC amount:",
 				nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-			b.setSession(u.TelegramID, &userSession{Kind: inCustomBridge, Extra: parts[1], PromptMsg: pID})
+			b.setSession(u.TelegramID, &userSession{Kind: inCustomBridge, Extra: parts[1] + ":" + target.ID, PromptMsg: pID})
 			return
 		}
-		coreBal, evmBal := b.eng.GetLiveRealmBalances(ctx, w.Address)
+		coreBal, evmBal := b.eng.GetLiveRealmBalances(ctx, target.Address)
 		var amt float64
 		if parts[2] == "A" {
 			if fromR == "LIGHTER_CORE" {
@@ -1082,13 +1069,13 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		} else {
 			amt, _ = strconv.ParseFloat(parts[2], 64)
 		}
-		bt, err := b.eng.BridgeUSDCForUser(u.TelegramID, w.Address, fromR, toR, amt)
+		bt, err := b.eng.BridgeUSDCForUser(u.TelegramID, target.Address, fromR, toR, amt)
 		if err != nil {
 			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, "Transferred "+fmtMoney(bt.AmountUsdc), false)
-		body, kb := b.renderBridge(ctx, w, "Transferred "+fmtMoney(bt.AmountUsdc))
+		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, "Transferred "+fmtMoney(bt.AmountUsdc))
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
 	case "fc":
@@ -1103,9 +1090,204 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
 	case "wl":
+		b.clearSession(u.TelegramID)
 		b.tg.answerCallback(ctx, cb.ID, "", false)
 		body, kb := b.renderWallets(ctx, u, "")
 		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "wm": // Manage single wallet (/wallet): wm:<walletID>
+		b.clearSession(u.TelegramID)
+		walletID := ""
+		if len(parts) > 1 {
+			walletID = parts[1]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderWalletManage(ctx, u, target, "")
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "wa": // Add wallet menu: Create wallet / Import key / Link web wallet
+		b.clearSession(u.TelegramID)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderAddWalletMenu(u)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "wsnd": // Send USDC menu (Spot <-> Perps | To Another Wallet + wallet picker): wsnd:<walletID>
+		walletID := ""
+		if len(parts) > 1 {
+			walletID = parts[1]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		if target == nil {
+			b.tg.answerCallback(ctx, cb.ID, "Wallet not found", true)
+			return
+		}
+		if target.IsWatchOnly {
+			b.tg.answerCallback(ctx, cb.ID, "Watch-only wallet cannot sign transfers", true)
+			return
+		}
+		b.clearSession(u.TelegramID)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderWalletSend(ctx, u, target, "")
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "wsr": // Spot <-> Perps smart route screen: wsr:<walletID>:<auto|S|P>
+		walletID, fromArg := "", "auto"
+		if len(parts) > 1 {
+			walletID = parts[1]
+		}
+		if len(parts) > 2 {
+			fromArg = parts[2]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		if target == nil || target.IsWatchOnly {
+			b.tg.answerCallback(ctx, cb.ID, "Select a managed wallet", true)
+			return
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb, fromCode := b.renderWalletSendRoute(ctx, u, target, fromArg, "")
+		b.renderTo(ctx, chatID, msgID, body, kb)
+		b.setSession(u.TelegramID, &userSession{Kind: inSendRoute, Extra: target.ID + ":" + fromCode})
+
+	case "wsrx": // Execute Spot <-> Perps quick % or custom: wsrx:<walletID>:<S|P>:<25|50|100|X>
+		if len(parts) < 4 {
+			return
+		}
+		target := b.findUserWalletByID(u, w, parts[1])
+		if target == nil || target.IsWatchOnly {
+			b.tg.answerCallback(ctx, cb.ID, "Select a managed wallet", true)
+			return
+		}
+		fromCode := strings.ToUpper(parts[2])
+		fromRoute, toRoute, dirLabel := "PERPS", "SPOT", "Perps → Spot"
+		if fromCode == "S" {
+			fromRoute, toRoute, dirLabel = "SPOT", "PERPS", "Spot → Perps"
+		} else {
+			fromCode = "P"
+		}
+		if strings.EqualFold(parts[3], "X") {
+			b.tg.answerCallback(ctx, cb.ID, "", false)
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf(`Send USDC amount to transfer <b>%s</b> for <b>"%s"</b> (e.g. <code>50</code>):`, dirLabel, htmlEsc(target.Label)))
+			b.setSession(u.TelegramID, &userSession{Kind: inSendRoute, Extra: target.ID + ":" + fromCode, PromptMsg: pID})
+			return
+		}
+		pct, _ := strconv.ParseFloat(parts[3], 64)
+		if pct <= 0 || pct > 100 {
+			b.tg.answerCallback(ctx, cb.ID, "Invalid percentage", true)
+			return
+		}
+		ov, _ := b.eng.GetWalletOverview(ctx, target.Address)
+		spot, perps, _, _, _ := b.computeWalletBuckets(ov)
+		avail := perps
+		if fromRoute == "SPOT" {
+			avail = spot
+		}
+		amt := math.Floor((avail*(pct/100.0))*100) / 100
+		if amt < 0.01 {
+			b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("No %s USDC balance available", fromRoute), true)
+			return
+		}
+		res, err := b.eng.TransferCoreRouteForUser(ctx, u.TelegramID, target.Address, fromRoute, toRoute, amt)
+		if err != nil {
+			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
+			return
+		}
+		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Sent %s (%s)", fmtMoney(res.AmountUsdc), dirLabel), false)
+		body, kb, nextCode := b.renderWalletSendRoute(ctx, u, target, fromCode,
+			fmt.Sprintf("Transferred %s (%s · TX %s)", fmtMoney(res.AmountUsdc), dirLabel, shortAddress(res.TxHash)))
+		b.renderTo(ctx, chatID, msgID, body, kb)
+		b.setSession(u.TelegramID, &userSession{Kind: inSendRoute, Extra: target.ID + ":" + nextCode})
+
+	case "wsa": // To Another Wallet smart screen: wsa:<walletID>:<auto|S|P>
+		walletID, fromArg := "", "auto"
+		if len(parts) > 1 {
+			walletID = parts[1]
+		}
+		if len(parts) > 2 {
+			fromArg = parts[2]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		if target == nil || target.IsWatchOnly {
+			b.tg.answerCallback(ctx, cb.ID, "Select a managed wallet", true)
+			return
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb, fromCode := b.renderWalletSendExternal(ctx, u, target, fromArg, "")
+		b.renderTo(ctx, chatID, msgID, body, kb)
+		b.setSession(u.TelegramID, &userSession{Kind: inWalletSend, Extra: target.ID + ":" + fromCode})
+
+	case "wsat": // Quick-send to another of user's own wallets: wsat:<fromWalletID>:<S|P>:<toWalletID>
+		if len(parts) < 4 {
+			return
+		}
+		src := b.findUserWalletByID(u, w, parts[1])
+		dst := b.findUserWalletByID(u, w, parts[3])
+		if src == nil || dst == nil || src.IsWatchOnly {
+			b.tg.answerCallback(ctx, cb.ID, "Wallet not found", true)
+			return
+		}
+		fromCode := "P"
+		fromLabel := "Perps"
+		if strings.EqualFold(parts[2], "S") {
+			fromCode = "S"
+			fromLabel = "Spot"
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		pID, _ := b.tg.sendForceReply(ctx, chatID,
+			fmt.Sprintf(`Send USDC amount from <b>"%s"</b> (%s) to <b>"%s"</b> (%s), e.g. <code>50</code>:`,
+				htmlEsc(src.Label), fromLabel, htmlEsc(dst.Label), shortAddress(dst.Address)))
+		b.setSession(u.TelegramID, &userSession{Kind: inWalletSendPreset, Extra: src.ID + ":" + fromCode + ":" + dst.ID, PromptMsg: pID})
+
+	case "wsax": // Prompt custom 0x recipient & amount: wsax:<fromWalletID>:<S|P>
+		if len(parts) < 3 {
+			return
+		}
+		src := b.findUserWalletByID(u, w, parts[1])
+		if src == nil || src.IsWatchOnly {
+			b.tg.answerCallback(ctx, cb.ID, "Select a managed wallet", true)
+			return
+		}
+		fromCode := "P"
+		fromLabel := "Perps"
+		if strings.EqualFold(parts[2], "S") {
+			fromCode = "S"
+			fromLabel = "Spot"
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		pID, _ := b.tg.sendForceReply(ctx, chatID,
+			fmt.Sprintf(`Send <code>0xRecipient AMOUNT</code> from <b>"%s"</b> (%s), e.g. <code>0x1234... 50</code>:`,
+				htmlEsc(src.Label), fromLabel))
+		b.setSession(u.TelegramID, &userSession{Kind: inWalletSend, Extra: src.ID + ":" + fromCode, PromptMsg: pID})
+
+	case "wwo": // Withdraw route from Bridge Out: wwo:<P|S>:<walletID>
+		route := "PERPS"
+		if len(parts) > 1 && strings.EqualFold(parts[1], "S") {
+			route = "SPOT"
+		}
+		walletID := ""
+		if len(parts) > 2 {
+			walletID = parts[2]
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		if target == nil {
+			b.tg.answerCallback(ctx, cb.ID, "Wallet not found", true)
+			return
+		}
+		if target.IsWatchOnly {
+			b.tg.answerCallback(ctx, cb.ID, "Watch-only wallet cannot sign withdrawals", true)
+			return
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		routeLabel := "Perps"
+		if route == "SPOT" {
+			routeLabel = "Spot"
+		}
+		pID, _ := b.tg.sendRich(ctx, chatID,
+			fmt.Sprintf("<b>Withdraw %s USDC → Ethereum L1</b>\n\nSend USDC amount (e.g. <code>50</code>) to withdraw from <b>\"%s\"</b> to L1 address %s",
+				routeLabel, htmlEsc(target.Label), copyAddrHTML(target.Address)),
+			nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
+		b.setSession(u.TelegramID, &userSession{Kind: inWithdraw, Extra: route + ":" + target.ID, PromptMsg: pID})
 
 	case "ws":
 		if len(parts) < 2 {
@@ -1127,7 +1309,9 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
 			return
 		}
-		u.ActiveWalletID = nw.ID
+		if u.ActiveWalletID == "" {
+			u.ActiveWalletID = nw.ID
+		}
 		b.tg.answerCallback(ctx, cb.ID, "Created "+nw.Label, false)
 		body, kb := b.renderWallets(ctx, u, fmt.Sprintf(`Created "%s" (%s)`, nw.Label, shortAddress(nw.Address)))
 		b.renderTo(ctx, chatID, msgID, body, kb)
@@ -1139,6 +1323,10 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 
 	case "wd":
 		if len(parts) < 2 {
+			return
+		}
+		if parts[1] == u.ActiveWalletID {
+			b.tg.answerCallback(ctx, cb.ID, "Switch active wallet before deleting", true)
 			return
 		}
 		if err := b.eng.DeleteTgWallet(u.TelegramID, parts[1]); err != nil {
@@ -1168,9 +1356,14 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		if len(parts) < 2 {
 			return
 		}
+		target := b.findUserWalletByID(u, w, parts[1])
+		label := "selected"
+		if target != nil && target.Label != "" {
+			label = fmt.Sprintf(`"%s"`, htmlEsc(target.Label))
+		}
 		b.tg.answerCallback(ctx, cb.ID, "", false)
 		_, _ = b.tg.sendRich(ctx, chatID,
-			"<b>Export Private Key</b>\n\nNever share your key. Reveal active wallet private key?",
+			fmt.Sprintf("<b>Export Private Key</b>\n\nNever share your key. Reveal private key for %s wallet?", label),
 			nil, [][]tgButton{{
 				{Text: "Reveal Key", Style: "danger", CallbackData: "wx:" + parts[1]},
 				{Text: "Cancel", CallbackData: "del"},
@@ -1195,49 +1388,119 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		pID, _ := b.tg.sendRich(ctx, chatID,
 			"<b>Withdraw Lighter Core USDC → Ethereum L1</b>\n\nSend amount (e.g. <code>50</code> or <code>50 spot</code>) to withdraw from Lighter L2 to your L1 wallet "+copyAddrHTML(w.Address),
 			nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-		b.setSession(u.TelegramID, &userSession{Kind: inWithdraw, PromptMsg: pID})
+		b.setSession(u.TelegramID, &userSession{Kind: inWithdraw, Extra: "PERPS:" + w.ID, PromptMsg: pID})
 
 	case "st":
+		b.clearSession(u.TelegramID)
 		b.tg.answerCallback(ctx, cb.ID, "", false)
-		body, kb := b.renderSettings(u)
+		if len(parts) >= 2 && parts[1] == "trade" {
+			scope := "core"
+			if len(parts) >= 3 {
+				scope = normalizeSettingsScopeName(parts[2])
+			}
+			body, kb := b.renderSettingsTrade(ctx, u, w, scope, "")
+			b.renderTo(ctx, chatID, msgID, body, kb)
+			return
+		}
+		if len(parts) >= 2 && parts[1] == "general" {
+			body, kb := b.renderSettingsGeneral(u, "")
+			b.renderTo(ctx, chatID, msgID, body, kb)
+			return
+		}
+		body, kb := b.renderSettingsMain("")
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
-	case "sg":
+	case "sg": // Trade settings actions: sg:<scope>:<action>[:<val>]
 		if len(parts) < 3 {
 			return
 		}
-		switch parts[1] {
-		case "tb":
-			u.TurboMode = !u.TurboMode
-			_ = b.eng.UpdateTgUserSettings(u)
-		case "sl":
-			if v, err := strconv.Atoi(parts[2]); err == nil && v >= 50 && v <= 5000 {
-				u.SlippageBps = v
-				_ = b.eng.UpdateTgUserSettings(u)
+		scope := normalizeSettingsScopeName(parts[1])
+		action := parts[2]
+		valArg := ""
+		if len(parts) >= 4 {
+			valArg = parts[3]
+		}
+		// Backward compatibility for legacy sg:<action>:<val> callbacks
+		if parts[1] != "core" && parts[1] != "evm" && parts[1] != "lightfun" {
+			scope = "lightfun"
+			action = parts[1]
+			valArg = parts[2]
+		}
+		sc := u.ScopeSettings(scope)
+		scopeLabel, _ := settingsScopeDisplay(scope)
+		note := ""
+		switch action {
+		case "uta":
+			if w == nil || w.IsWatchOnly {
+				b.tg.answerCallback(ctx, cb.ID, "Select a managed wallet first", true)
+				return
 			}
-		case "al":
-			u.AlertsNewLaunches = !u.AlertsNewLaunches
-			_ = b.eng.UpdateTgUserSettings(u)
-		case "ar":
-			u.AlertsRewards = !u.AlertsRewards
-			_ = b.eng.UpdateTgUserSettings(u)
-		case "bp":
-			b.tg.answerCallback(ctx, cb.ID, "", false)
-			pID, _ := b.tg.sendRich(ctx, chatID,
-				"Send 2 Buy USDC presets separated by space (e.g. <code>50 250</code>):",
-				nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-			b.setSession(u.TelegramID, &userSession{Kind: inBuyPresets, PromptMsg: pID})
+			curSnap := b.lighter.FetchCoreAccount(ctx, w.Address)
+			wantEnable := curSnap.AccountTradingMode != 1
+			_, _, err := b.eng.SetCoreUnifiedBalanceForUser(ctx, u.TelegramID, w.Address, wantEnable)
+			if err != nil {
+				alertTxt := err.Error()
+				if len(alertTxt) > 190 {
+					alertTxt = alertTxt[:187] + "..."
+				}
+				b.tg.answerCallback(ctx, cb.ID, alertTxt, true)
+				body, kb := b.renderSettingsTrade(ctx, u, w, "core", err.Error())
+				b.renderTo(ctx, chatID, msgID, body, kb)
+				return
+			}
+			stateLabel := "OFF"
+			if wantEnable {
+				stateLabel = "ON"
+			}
+			b.tg.answerCallback(ctx, cb.ID, "Unified Lighter Balance: "+stateLabel, false)
+			body, kb := b.renderSettingsTrade(ctx, u, w, "core", fmt.Sprintf(`Unified Lighter Balance set to %s for "%s"`, stateLabel, w.Label))
+			b.renderTo(ctx, chatID, msgID, body, kb)
 			return
-		case "sp":
+		case "sl":
+			if v, err := strconv.Atoi(valArg); err == nil {
+				pct := v
+				if pct >= 100 && pct%100 == 0 {
+					pct = pct / 100
+				}
+				if pct >= 1 && pct <= 50 {
+					sc.SlippageBps = pct * 100
+					_ = b.eng.UpdateTgUserSettings(u)
+					note = fmt.Sprintf("%s Max Slippage set to %d%%", scopeLabel, pct)
+				}
+			}
+		case "slx":
 			b.tg.answerCallback(ctx, cb.ID, "", false)
-			pID, _ := b.tg.sendRich(ctx, chatID,
-				"Send 2 Sell % presets separated by space (e.g. <code>50 100</code>):",
-				nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-			b.setSession(u.TelegramID, &userSession{Kind: inSellPresets, PromptMsg: pID})
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf("Send <b>%s</b> max slippage as a whole percent from <code>1</code> to <code>50</code> (e.g. <code>10</code>):", htmlEsc(scopeLabel)))
+			b.setSession(u.TelegramID, &userSession{Kind: inCustomSlippage, Extra: scope, PromptMsg: pID})
+			return
+		case "bl":
+			b.tg.answerCallback(ctx, cb.ID, "", false)
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf("Send USDC amount for <b>%s BUY LEFT</b> button (whole number, e.g. <code>50</code>):", htmlEsc(scopeLabel)))
+			b.setSession(u.TelegramID, &userSession{Kind: inBuyPresetSlot, Extra: scope + ":L", PromptMsg: pID})
+			return
+		case "br":
+			b.tg.answerCallback(ctx, cb.ID, "", false)
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf("Send USDC amount for <b>%s BUY RIGHT</b> button (whole number, e.g. <code>250</code>):", htmlEsc(scopeLabel)))
+			b.setSession(u.TelegramID, &userSession{Kind: inBuyPresetSlot, Extra: scope + ":R", PromptMsg: pID})
+			return
+		case "sl1":
+			b.tg.answerCallback(ctx, cb.ID, "", false)
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf("Send whole percent (<code>1</code>–<code>100</code>) for <b>%s SELL LEFT</b> button (e.g. <code>50</code>):", htmlEsc(scopeLabel)))
+			b.setSession(u.TelegramID, &userSession{Kind: inSellPresetSlot, Extra: scope + ":L", PromptMsg: pID})
+			return
+		case "sl2":
+			b.tg.answerCallback(ctx, cb.ID, "", false)
+			pID, _ := b.tg.sendForceReply(ctx, chatID,
+				fmt.Sprintf("Send whole percent (<code>1</code>–<code>100</code>) for <b>%s SELL RIGHT</b> button (e.g. <code>100</code>):", htmlEsc(scopeLabel)))
+			b.setSession(u.TelegramID, &userSession{Kind: inSellPresetSlot, Extra: scope + ":R", PromptMsg: pID})
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, "Saved", false)
-		body, kb := b.renderSettings(u)
+		body, kb := b.renderSettingsTrade(ctx, u, w, scope, note)
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
 	case "pr":
@@ -1252,25 +1515,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		body, kb := b.renderPerpsBoard(cat, page)
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
-	case "au":
-		b.tg.answerCallback(ctx, cb.ID, "", false)
-		body, kb := b.renderAuctions(group)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "aclaim":
-		if len(parts) < 2 {
-			return
-		}
-		auc, err := b.eng.ClaimAuction(parts[1], w.Address)
-		if err != nil {
-			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Claimed $%s for %s", auc.Ticker, fmtWholeMoney(auc.CurrentPriceUsdc)), true)
-		body, kb := b.renderAuctions(false)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "lz", "lm", "lp", "ld", "lb", "lgo":
+	case "lz", "lm", "lp", "lpp", "lps", "lpr", "lprs", "ld", "ldx", "ldback", "lfset", "lb", "lgo":
 		b.handleLaunchCallback(ctx, cb, u, w, parts)
 
 	default:
@@ -1347,7 +1592,7 @@ func (b *Bot) execBuyAndRender(ctx context.Context, cbID string, chatID, msgID i
 		TraderAddress:    w.Address,
 		Side:             "BUY",
 		Amount:           amt,
-		MaxSlippageBps:   u.SlippageBps,
+		MaxSlippageBps:   u.ScopeSettings("lightfun").SlippageBps,
 		CallerTelegramID: u.TelegramID,
 	})
 	if err != nil {
@@ -1368,7 +1613,7 @@ func (b *Bot) execSellPctAndRender(ctx context.Context, cbID string, chatID, msg
 		TraderAddress:    w.Address,
 		Side:             "SELL",
 		Amount:           pos.Balance * (pct / 100.0),
-		MaxSlippageBps:   u.SlippageBps,
+		MaxSlippageBps:   u.ScopeSettings("lightfun").SlippageBps,
 		CallerTelegramID: u.TelegramID,
 	})
 	if err != nil {

@@ -340,7 +340,7 @@ func (e *Engine) ExecuteSubaccountPerpOrder(ctx context.Context, vaultID string,
 	if e.vaults == nil || vaultID == "" || market == nil || marginUsdc < 1.0 {
 		return "", 0, errors.New("invalid subaccount perp order parameters")
 	}
-	tc, _, _, err := e.vaults.buildVaultTxClient(ctx, vaultID, true)
+	tc, _, subIdx, err := e.vaults.buildVaultTxClient(ctx, vaultID, true)
 	if err != nil {
 		return "", 0, err
 	}
@@ -384,7 +384,7 @@ func (e *Engine) ExecuteSubaccountPerpOrder(ctx context.Context, vaultID string,
 		scaledPrice = 1
 	}
 
-	ordTx, err := tc.GetCreateOrderTransaction(&lightertypes.CreateOrderTxReq{
+	ordReq := &lightertypes.CreateOrderTxReq{
 		MarketIndex:      int64(market.MarketID),
 		ClientOrderIndex: time.Now().UnixMicro() & ((1 << 48) - 1),
 		BaseAmount:       scaledBase,
@@ -394,11 +394,19 @@ func (e *Engine) ExecuteSubaccountPerpOrder(ctx context.Context, vaultID string,
 		TimeInForce:      txtypes.ImmediateOrCancel,
 		ReduceOnly:       0,
 		OrderExpiry:      0,
-	}, nil)
+	}
+	partnerOpts := buildZeroFeePartnerOpts(e.cfg.LighterIntegratorAccountIndex, subIdx)
+	ordTx, err := tc.GetCreateOrderTransaction(ordReq, partnerOpts)
 	if err != nil {
 		return "", 0, err
 	}
 	txHash, err := e.lighter.SendSignedTx(ctx, ordTx)
+	if err != nil && partnerOpts != nil && isPartnerAttributionError(err) {
+		ordReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
+		if plainTx, pErr := tc.GetCreateOrderTransaction(ordReq, nil); pErr == nil {
+			txHash, err = e.lighter.SendSignedTx(ctx, plainTx)
+		}
+	}
 	return txHash, refPrice, err
 }
 
@@ -436,7 +444,7 @@ func (e *Engine) CloseSubaccountPerpAndSweep(ctx context.Context, launchID, vaul
 		scaledBase := int64(math.Round(activePos.SizeBase * math.Pow10(market.SizeDecimals)))
 		scaledPrice := uint32(math.Round(execPrice * math.Pow10(market.PriceDecimals)))
 		if scaledBase > 0 && scaledPrice > 0 {
-			closeTx, err := tc.GetCreateOrderTransaction(&lightertypes.CreateOrderTxReq{
+			closeReq := &lightertypes.CreateOrderTxReq{
 				MarketIndex:      int64(market.MarketID),
 				ClientOrderIndex: time.Now().UnixMicro() & ((1 << 48) - 1),
 				BaseAmount:       scaledBase,
@@ -446,12 +454,26 @@ func (e *Engine) CloseSubaccountPerpAndSweep(ctx context.Context, launchID, vaul
 				TimeInForce:      txtypes.ImmediateOrCancel,
 				ReduceOnly:       1,
 				OrderExpiry:      0,
-			}, nil)
+			}
+			partnerOpts := buildZeroFeePartnerOpts(e.cfg.LighterIntegratorAccountIndex, subIdx)
+			closeTx, err := tc.GetCreateOrderTransaction(closeReq, partnerOpts)
 			if err != nil {
 				return 0, "", err
 			}
 			if _, err := e.lighter.SendSignedTx(ctx, closeTx); err != nil {
-				return 0, "", err
+				if partnerOpts != nil && isPartnerAttributionError(err) {
+					closeReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
+					if plainTx, pErr := tc.GetCreateOrderTransaction(closeReq, nil); pErr == nil {
+						if _, retryErr := e.lighter.SendSignedTx(ctx, plainTx); retryErr == nil {
+							err = nil
+						} else {
+							err = retryErr
+						}
+					}
+				}
+				if err != nil {
+					return 0, "", err
+				}
 			}
 		}
 		time.Sleep(1200 * time.Millisecond)
@@ -516,7 +538,7 @@ func (e *Engine) ExecuteSubaccountSpotBuy(ctx context.Context, vaultID string, s
 		return "", errors.New("spot order size below market minimum")
 	}
 
-	ordTx, err := tc.GetCreateOrderTransaction(&lightertypes.CreateOrderTxReq{
+	ordReq := &lightertypes.CreateOrderTxReq{
 		MarketIndex:      int64(spot.MarketID),
 		ClientOrderIndex: time.Now().UnixMicro() & ((1 << 48) - 1),
 		BaseAmount:       scaledBase,
@@ -526,11 +548,20 @@ func (e *Engine) ExecuteSubaccountSpotBuy(ctx context.Context, vaultID string, s
 		TimeInForce:      txtypes.ImmediateOrCancel,
 		ReduceOnly:       0,
 		OrderExpiry:      0,
-	}, nil)
+	}
+	partnerOpts := buildZeroFeePartnerOpts(e.cfg.LighterIntegratorAccountIndex, subIdx)
+	ordTx, err := tc.GetCreateOrderTransaction(ordReq, partnerOpts)
 	if err != nil {
 		return "", err
 	}
-	return e.lighter.SendSignedTx(ctx, ordTx)
+	txHash, err := e.lighter.SendSignedTx(ctx, ordTx)
+	if err != nil && partnerOpts != nil && isPartnerAttributionError(err) {
+		ordReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
+		if plainTx, pErr := tc.GetCreateOrderTransaction(ordReq, nil); pErr == nil {
+			txHash, err = e.lighter.SendSignedTx(ctx, plainTx)
+		}
+	}
+	return txHash, err
 }
 
 // --- Non-Custodial Browser Web3 Signing (Prepare -> Client personal_sign -> Submit) ---

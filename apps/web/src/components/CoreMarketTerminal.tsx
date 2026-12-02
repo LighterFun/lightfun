@@ -239,6 +239,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const loadingOlderRef = useRef(false);
   const hasMoreHistoryRef = useRef(true);
   const historyRetryAfterRef = useRef(0);
+  const headResyncAtRef = useRef(0);
   const priceDecimalsRef = useRef(priceDecimals);
   priceDecimalsRef.current = priceDecimals;
 
@@ -364,7 +365,20 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       const older = await api.marketCandles(marketId, tf, 500, earliestMs);
       if (activeSeriesKeyRef.current !== reqKey) return;
 
-      const strictlyOlder = older.filter((c) => c.t < earliestMs);
+      const maxGapMs = CORE_TF_SECONDS[tf] * 2000;
+      const strictlyOlder = dedupeSortCandles(
+        older.filter((c) => c.t < earliestMs),
+        CORE_TF_SECONDS[tf],
+      );
+      if (
+        strictlyOlder.length === 0 ||
+        earliestMs - strictlyOlder[strictlyOlder.length - 1].t > maxGapMs
+      ) {
+        // Never stitch disconnected ancient bars across a multi-bar gap onto the left edge.
+        hasMoreHistoryRef.current = false;
+        markCachedSeriesHasMore(marketId, tf, false);
+        return;
+      }
       const beforeCount = barsRef.current.length;
       const merged = dedupeSortCandles([...strictlyOlder, ...barsRef.current], CORE_TF_SECONDS[tf]);
       const added = merged.length - beforeCount;
@@ -406,6 +420,48 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const loadOlderHistoryRef = useRef(loadOlderHistory);
   loadOlderHistoryRef.current = loadOlderHistory;
   const loadedMarketIdRef = useRef<number | null>(null);
+
+  // Self-heal chart head whenever the rightmost bar falls >1 bucket behind live time (e.g. tab sleep or reconnect)
+  const resyncStaleHead = useCallback(() => {
+    const now = Date.now();
+    if (now - headResyncAtRef.current < 10_000) return;
+    headResyncAtRef.current = now;
+    const reqKey = `${marketId}:${tf}`;
+    fetchAndCacheCandles(marketId, tf, 500, false)
+      .then((fresh) => {
+        if (activeSeriesKeyRef.current !== reqKey || fresh.length === 0) return;
+        const prevRange = chartRef.current?.timeScale().getVisibleLogicalRange();
+        const prevCount = barsRef.current.length;
+        const wasNearRight = !prevRange || prevRange.to >= prevCount - 5;
+        applySeriesData(fresh);
+        if (wasNearRight) {
+          applyInitialViewport(fresh.length);
+        } else if (prevRange && chartRef.current) {
+          const delta = fresh.length - prevCount;
+          chartRef.current.timeScale().setVisibleLogicalRange({
+            from: prevRange.from + delta,
+            to: prevRange.to + delta,
+          });
+        }
+      })
+      .catch(() => {});
+  }, [marketId, tf, applySeriesData, applyInitialViewport]);
+
+  // Re-sync chart automatically when returning to a backgrounded browser tab
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState !== "visible") return;
+      const last = latestCandleRef.current;
+      if (!last) return;
+      const tfMs = CORE_TF_SECONDS[tf] * 1000;
+      const currentBucketMs = Math.floor(Date.now() / tfMs) * tfMs;
+      if (currentBucketMs > last.t + tfMs) {
+        resyncStaleHead();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [tf, resyncStaleHead]);
 
   // 2. Instant 0ms render from client RAM candle cache + silent backend RAM/bundle pre-warming
   useEffect(() => {
@@ -569,8 +625,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             if (sec < lastSec) {
               return;
             }
-            // Never append a detached candle across a multi-bar gap (e.g. after tab sleep)
+            // Never append a detached candle across a multi-bar gap: re-sync fresh contiguous head instead!
             if (sec > lastSec + tfSec) {
+              resyncStaleHead();
               return;
             }
             let bar: LighterCandle;
@@ -631,7 +688,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         reloadPortfolio();
       }
     });
-  }, [marketId, tf, walletAddress, reloadPortfolio]);
+  }, [marketId, tf, walletAddress, reloadPortfolio, resyncStaleHead]);
 
   // 5. Initialize TradingView Lightweight Chart once per market (never tear down on priceDecimals hydration!)
   useEffect(() => {
@@ -800,7 +857,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     const tfMs = CORE_TF_SECONDS[tf] * 1000;
     const currentBucketMs = Math.floor(Date.now() / tfMs) * tfMs;
     if (currentBucketMs > last.t + tfMs) {
-      // Multi-bar gap (e.g. tab resumed from sleep): avoid mutating an old bar
+      // Multi-bar gap (e.g. tab resumed from sleep): fetch missing bars instead of freezing the chart!
+      resyncStaleHead();
       return;
     }
 
@@ -851,7 +909,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     } catch {
       // ignore series teardown race
     }
-  }, [chartLivePrice, tf]);
+  }, [chartLivePrice, tf, resyncStaleHead]);
 
   const change24h = isSpot ? spot?.dailyPriceChange ?? 0 : perp?.dailyPriceChange ?? 0;
 

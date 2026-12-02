@@ -6,10 +6,7 @@ import { LedProgressBar } from "./LedProgressBar";
 import { LighterMatrixCanvas, type MatrixPulseSignal } from "./LighterMatrixCanvas";
 import { PixelEmblem } from "./PixelEmblem";
 
-export type EcosystemRealm = "EVM" | "CORE";
-
 interface IgnitionBannerProps {
-  realm: EcosystemRealm;
   king: LaunchListItem | null;
   totalVolume24h: number;
   marketsCount: number;
@@ -22,13 +19,12 @@ interface IgnitionBannerProps {
 }
 
 function getModeAccent(mode: LaunchListItem["mode"]): { label: string; color: string } {
-  if (mode === "EVM_PERP_BACKED") return { label: "PERP-BACKED", color: "#3cffb2" };
+  if (mode === "EVM_PERP_BACKED") return { label: "PERP BACKED", color: "#3cffb2" };
   if (mode === "EVM_CLASSIC_REWARDS") return { label: "SPOT REWARDS", color: "#45f3ff" };
-  return { label: "LIGHTER CORE", color: "#f5c95c" };
+  return { label: "LAUNCH", color: "#f5c95c" };
 }
 
 export const IgnitionBanner: React.FC<IgnitionBannerProps> = ({
-  realm,
   king,
   totalVolume24h,
   marketsCount,
@@ -220,12 +216,10 @@ export const IgnitionBanner: React.FC<IgnitionBannerProps> = ({
           <div className="flex items-center justify-between gap-4 py-1">
             <div>
               <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-[#45f3ff]">
-                {realm === "CORE" ? "Lighter Core Launchpad" : "Lighter EVM Launchpad"}
+                LightFun Launches
               </div>
               <p className="text-[13px] text-[#c7cbd6] mt-0.5">
-                {realm === "CORE"
-                  ? "Reserve a canonical Core spot ticker and stage liquidity for L1Interop migration."
-                  : "Launch Perp-Backed or Spot Rewards tokens synced with live Lighter Mainnet markets."}
+                Launch Perp Backed or Spot Rewards tokens synced with live Lighter Mainnet markets.
               </p>
             </div>
             <button
@@ -243,7 +237,7 @@ export const IgnitionBanner: React.FC<IgnitionBannerProps> = ({
       <div className="relative z-10 lg:col-span-3 p-3 sm:px-4 flex lg:flex-col justify-between gap-3 bg-[#08090f]/86">
         <div className="flex items-center justify-between lg:block">
           <div className="font-mono text-[9px] uppercase tracking-[0.12em] text-[#6d7184]">
-            {realm === "CORE" ? "Core 24H Volume" : "EVM 24H Volume"}
+            Launches 24H Volume
           </div>
           <div className="font-mono text-[15px] font-semibold tabular-nums text-white mt-0.5">
             {fmtUsd(totalVolume24h, true)}
@@ -255,27 +249,15 @@ export const IgnitionBanner: React.FC<IgnitionBannerProps> = ({
 
         <div className="h-px bg-white/[0.06] hidden lg:block" />
 
-        {realm === "EVM" ? (
-          <div className="flex items-center justify-between lg:block">
-            <div className="font-mono text-[9px] uppercase tracking-[0.12em] text-[#6d7184]">
-              Live Perp Feed
-            </div>
-            <div className="font-mono text-[14px] font-semibold tabular-nums text-white mt-0.5">
-              {health?.lighterSync.perpsCount ?? 209}{" "}
-              <span className="text-[10px] font-normal text-[#3cffb2]">MAINNET</span>
-            </div>
+        <div className="flex items-center justify-between lg:block">
+          <div className="font-mono text-[9px] uppercase tracking-[0.12em] text-[#6d7184]">
+            Live Perp Feed
           </div>
-        ) : (
-          <div className="flex items-center justify-between lg:block">
-            <div className="font-mono text-[9px] uppercase tracking-[0.12em] text-[#6d7184]">
-              Live Spot Feed
-            </div>
-            <div className="font-mono text-[14px] font-semibold tabular-nums text-white mt-0.5">
-              {health?.lighterSync.spotsCount ?? 11}{" "}
-              <span className="text-[10px] font-normal text-[#f5c95c]">CORE SPOT</span>
-            </div>
+          <div className="font-mono text-[14px] font-semibold tabular-nums text-white mt-0.5">
+            {health?.lighterSync.perpsCount ?? 210}{" "}
+            <span className="text-[10px] font-normal text-[#3cffb2]">MAINNET</span>
           </div>
-        )}
+        </div>
       </div>
     </section>
   );

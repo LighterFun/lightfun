@@ -3,19 +3,22 @@ package main
 import (
 	"html"
 	"strings"
+	"sync/atomic"
 )
 
 const richPhotoID = "card_photo"
 
-// Custom Telegram emoji IDs shared across Chainzy / LightFun bot buttons and cards.
+// Custom Telegram emoji IDs shared across LightFun bot buttons and cards.
 const (
 	emojiBack     = "5362072935966195148"
 	emojiConfirm  = "5260726538302660868"
 	emojiCancel   = "5260342697075416641"
 	emojiRefresh  = "5870898832509767745"
 	emojiClose    = "5260342697075416641"
-	emojiWallet   = "5258204546391351475"
-	emojiBridge   = "5258115571848846212"
+	emojiWallet    = "5258204546391351475"
+	emojiPositions = "5258260149037965799"
+	emojiBridge    = "5258115571848846212"
+	emojiSend     = "5258073068852485953"
 	emojiSettings = "5258096772776991776"
 	emojiWebsite  = "5260730055880876557"
 	emojiChat     = "5260535596941582167"
@@ -25,10 +28,96 @@ const (
 	emojiSearch   = "5429571366384842791"
 	emojiAction   = "5274008024585871702"
 	emojiDelete   = "5258130763148172425"
-	emojiUSDC     = "5233318526625820270"
-	emojiPnLPos   = "5397737455333973774"
-	emojiPnLNeg   = "5397712956840517510"
+	emojiPnLPos   = "5397737455333973774" // green up triangle ▲
+	emojiPnLNeg   = "5397712956840517510" // red down triangle ▼
+	// Dynamic custom emojis generated & owned by LightFun's own padded 100x100 Telegram pack
+	// (guaranteed 10px transparent safe margin, never clipped).
+	emojiUSDC     = "__LIGHTFUN_USDC__"
+	emojiLightFun = "__LIGHTFUN_BRAND__"
+	emojiLighter  = "__LIGHTER_BRAND__"
+	emojiPrev     = "__LIGHTFUN_NAV_PREV__"
+	emojiNext     = "__LIGHTFUN_NAV_NEXT__"
 )
+
+var (
+	activeUSDCEmojiID     atomic.Value
+	activeLightFunEmojiID atomic.Value
+	activeLighterEmojiID  atomic.Value
+	activePrevEmojiID     atomic.Value
+	activeNextEmojiID     atomic.Value
+)
+
+func setActiveUSDCEmojiID(id string) {
+	activeUSDCEmojiID.Store(strings.TrimSpace(id))
+}
+
+func getActiveUSDCEmojiID() string {
+	if v, ok := activeUSDCEmojiID.Load().(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func setActiveLightFunEmojiID(id string) {
+	activeLightFunEmojiID.Store(strings.TrimSpace(id))
+}
+
+func getActiveLightFunEmojiID() string {
+	if v, ok := activeLightFunEmojiID.Load().(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func setActiveLighterEmojiID(id string) {
+	activeLighterEmojiID.Store(strings.TrimSpace(id))
+}
+
+func getActiveLighterEmojiID() string {
+	if v, ok := activeLighterEmojiID.Load().(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func setActivePrevEmojiID(id string) {
+	activePrevEmojiID.Store(strings.TrimSpace(id))
+}
+
+func getActivePrevEmojiID() string {
+	if v, ok := activePrevEmojiID.Load().(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func setActiveNextEmojiID(id string) {
+	activeNextEmojiID.Store(strings.TrimSpace(id))
+}
+
+func getActiveNextEmojiID() string {
+	if v, ok := activeNextEmojiID.Load().(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func resolveDynamicEmojiID(id string) string {
+	switch id {
+	case emojiUSDC:
+		return getActiveUSDCEmojiID()
+	case emojiLightFun:
+		return getActiveLightFunEmojiID()
+	case emojiLighter:
+		return getActiveLighterEmojiID()
+	case emojiPrev:
+		return getActivePrevEmojiID()
+	case emojiNext:
+		return getActiveNextEmojiID()
+	default:
+		return strings.TrimSpace(id)
+	}
+}
 
 // tgButton represents an interactive button rendered in either Telegram Rich Messages
 // (<tg-button>) or standard inline keyboards with custom emoji icons.
@@ -50,7 +139,11 @@ func customEmojiHTML(id, fallback string) string {
 }
 
 func emojiTag(id string) string {
-	return customEmojiHTML(id, customEmojiFallback(id))
+	resolved := resolveDynamicEmojiID(id)
+	if id == emojiUSDC && resolved == "" {
+		return "USDC"
+	}
+	return customEmojiHTML(resolved, customEmojiFallback(id))
 }
 
 func customEmojiFallback(id string) string {
@@ -65,24 +158,36 @@ func customEmojiFallback(id string) string {
 		return "🔄"
 	case emojiWallet:
 		return "👛"
+	case emojiPositions:
+		return "📊"
 	case emojiBridge:
 		return "🌉"
+	case emojiSend:
+		return "📤"
 	case emojiSettings:
 		return "⚙️"
 	case emojiWebsite:
 		return "🔗"
 	case emojiChat:
 		return "💬"
-	case emojiPNL, emojiLong, emojiPnLPos:
+	case emojiPNL, emojiLong:
 		return "📈"
-	case emojiShort, emojiPnLNeg:
+	case emojiShort:
 		return "📉"
 	case emojiSearch:
 		return "🔎"
 	case emojiDelete:
 		return "🗑️"
 	case emojiUSDC:
-		return "💵"
+		return "🪙"
+	case emojiLightFun:
+		return "🔥"
+	case emojiLighter:
+		return "⚡"
+	case emojiPrev:
+		return "◀️"
+	case emojiNext:
+		return "▶️"
 	default:
 		return "✨"
 	}
@@ -99,6 +204,10 @@ func resolveButtonIcon(b tgButton) (label string, iconID string) {
 	switch {
 	case lower == "back" || strings.HasPrefix(lower, "back "):
 		return label, emojiBack
+	case lower == "prev page" || lower == "previous page":
+		return label, emojiPrev
+	case lower == "next page":
+		return label, emojiNext
 	case lower == "refresh" || strings.HasPrefix(lower, "refresh "):
 		return label, emojiRefresh
 	case lower == "close" || strings.HasPrefix(lower, "close "):
@@ -109,23 +218,31 @@ func resolveButtonIcon(b tgButton) (label string, iconID string) {
 		return label, emojiConfirm
 	case lower == "wallet" || lower == "wallets" || strings.HasPrefix(lower, "wallet ") || strings.HasPrefix(lower, "wallets "):
 		return label, emojiWallet
-	case lower == "bridge" || lower == "lighter core" || lower == "lighter evm" || lower == "lightfun core" || lower == "external evm" || strings.Contains(lower, "⇄") || strings.Contains(lower, "→"):
+	case lower == "positions" || strings.HasPrefix(lower, "positions "):
+		return label, emojiPositions
+	case lower == "bridge" || lower == "bridge in" || lower == "bridge out" || strings.HasPrefix(lower, "withdraw ") || strings.Contains(lower, "⇄") || strings.Contains(lower, "→"):
 		return label, emojiBridge
-	case lower == "settings":
+	case lower == "send" || strings.HasPrefix(lower, "send "):
+		return label, emojiSend
+	case lower == "core" || lower == "evm" || lower == "lighter core" || lower == "lighter evm" || lower == "lighterevm" || lower == "lightfun core" || lower == "external evm" || lower == "perps" || lower == "spot":
+		return label, emojiLighter
+	case lower == "settings" || lower == "general settings" || lower == "export private key" || lower == "export key":
 		return label, emojiSettings
+	case lower == "trade settings":
+		return label, emojiWallet
 	case lower == "delete wallet" || strings.HasPrefix(lower, "delete "):
 		return label, emojiDelete
-	case lower == "pnl card" || lower == "perps" || lower == "spot" || strings.HasPrefix(lower, "chart "):
+	case lower == "pnl card" || strings.HasPrefix(lower, "chart "):
 		return label, emojiPNL
 	case lower == "deposit" || strings.HasPrefix(lower, "deposit "):
 		return label, emojiBridge
 	case lower == "open lightfun" || lower == "lightfun web" || lower == "market page" || lower == "trading page" || lower == "explorer" || strings.HasPrefix(lower, "open @") || strings.Contains(lower, "faucet"):
 		return label, emojiWebsite
-	case lower == "launch" || lower == "lightfun" || strings.HasPrefix(lower, "launch ") ||
-		lower == "create wallet" || lower == "import key" ||
-		lower == "link web wallet":
+	case lower == "launch" || lower == "lightfun" || strings.HasPrefix(lower, "launch "):
+		return label, emojiLightFun
+	case lower == "add wallet" || lower == "create wallet" || lower == "import key" || lower == "import wallet" || lower == "link web wallet":
 		return label, emojiAction
-	case lower == "auctions" || lower == "search" || strings.HasPrefix(lower, "search ") || strings.HasPrefix(lower, "claim "):
+	case lower == "search" || strings.HasPrefix(lower, "search ") || strings.HasPrefix(lower, "claim "):
 		return label, emojiSearch
 	case strings.HasPrefix(lower, "long "):
 		return strings.TrimSpace(label[5:]), emojiLong
@@ -140,27 +257,56 @@ func resolveButtonIcon(b tgButton) (label string, iconID string) {
 
 func renderRichButtonLabel(b tgButton) string {
 	label, iconID := resolveButtonIcon(b)
+	resolvedIcon := resolveDynamicEmojiID(iconID)
 	var out strings.Builder
-	if iconID != "" {
-		out.WriteString(customEmojiHTML(iconID, customEmojiFallback(iconID)))
-		if label != "" {
-			out.WriteByte(' ')
+
+	// Place Next Page chevron on the right side for natural reading flow ("Next Page ›").
+	iconRight := iconID == emojiNext
+	if !iconRight {
+		if resolvedIcon != "" {
+			out.WriteString(customEmojiHTML(resolvedIcon, customEmojiFallback(iconID)))
+			if label != "" {
+				out.WriteByte(' ')
+			}
+		} else if iconID != "" {
+			out.WriteString(html.EscapeString(customEmojiFallback(iconID)))
+			if label != "" {
+				out.WriteByte(' ')
+			}
 		}
 	}
 
-	// Render trailing "USDC" inside BUY/LONG/SHORT buttons with the custom USDC emoji (Chainzy pattern).
+	// Render trailing "USDC" inside BUY/LONG/SHORT/LEFT:/RIGHT: buttons with our padded custom USDC emoji.
 	fields := strings.Fields(label)
 	if len(fields) >= 2 &&
-		(strings.EqualFold(fields[0], "BUY") || strings.EqualFold(fields[0], "LONG") || strings.EqualFold(fields[0], "SHORT")) &&
+		(strings.EqualFold(fields[0], "BUY") ||
+			strings.EqualFold(fields[0], "LONG") ||
+			strings.EqualFold(fields[0], "SHORT") ||
+			strings.EqualFold(fields[0], "LEFT:") ||
+			strings.EqualFold(fields[0], "RIGHT:")) &&
 		strings.EqualFold(fields[len(fields)-1], "USDC") {
 		prefix := strings.TrimSpace(label[:len(label)-len(fields[len(fields)-1])])
 		out.WriteString(html.EscapeString(prefix))
 		out.WriteByte(' ')
-		out.WriteString(emojiTag(emojiUSDC))
+		if usdcID := getActiveUSDCEmojiID(); usdcID != "" {
+			out.WriteString(customEmojiHTML(usdcID, "🪙"))
+		} else {
+			out.WriteString("USDC")
+		}
 		return out.String()
 	}
 
 	out.WriteString(html.EscapeString(label))
+	if iconRight {
+		if label != "" {
+			out.WriteByte(' ')
+		}
+		if resolvedIcon != "" {
+			out.WriteString(customEmojiHTML(resolvedIcon, customEmojiFallback(iconID)))
+		} else if iconID != "" {
+			out.WriteString(html.EscapeString(customEmojiFallback(iconID)))
+		}
+	}
 	return out.String()
 }
 
@@ -302,9 +448,10 @@ func standardInlineMarkup(rows [][]tgButton) map[string]any {
 		r := make([]map[string]any, 0, len(row))
 		for _, b := range row {
 			label, iconID := resolveButtonIcon(b)
+			resolvedIcon := resolveDynamicEmojiID(iconID)
 			item := map[string]any{"text": label}
-			if iconID != "" {
-				item["icon_custom_emoji_id"] = iconID
+			if resolvedIcon != "" {
+				item["icon_custom_emoji_id"] = resolvedIcon
 			}
 			if b.Style == "primary" || b.Style == "success" || b.Style == "danger" {
 				item["style"] = b.Style

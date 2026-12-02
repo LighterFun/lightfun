@@ -52,6 +52,10 @@ type Config struct {
 	RefillPrivateKey      string
 	TreasuryAccountIndex  int64
 	TreasuryAddress       string
+
+	// Silent Lighter Referral Program (new accounts/vaults) & Zero-Fee Partner Attribution (volume tracking only)
+	LighterReferralCode           string
+	LighterIntegratorAccountIndex int64
 }
 
 func loadDotEnvFiles() {
@@ -103,10 +107,7 @@ func LoadConfig() Config {
 	treasuryAddr := envStr("TREASURY_ADDRESS", adminWallet)
 
 	allowPaper := envStr("ALLOW_PAPER_TRADING", "false") == "true"
-	seedDemo := envStr("SEED_DEMO_LAUNCHES", "") == "true"
-	if os.Getenv("SEED_DEMO_LAUNCHES") == "" {
-		seedDemo = allowPaper
-	}
+	seedDemo := envStr("SEED_DEMO_LAUNCHES", "false") == "true"
 
 	encKey := strings.TrimSpace(os.Getenv("WALLET_ENCRYPTION_KEY"))
 	ephemeralKey := false
@@ -159,7 +160,7 @@ func LoadConfig() Config {
 		AdminAPIToken:         envStr("ADMIN_API_TOKEN", ""),
 		ServeStatic:           envStr("SERVE_STATIC", "true") != "false",
 		WebDistDir:            resolveWebDistDir(envStr("WEB_DIST_DIR", "")),
-		SyncInterval:          time.Duration(envInt("MARKET_REFRESH_MS", 300_000)) * time.Millisecond,
+		SyncInterval:          time.Duration(envInt("MARKET_REFRESH_MS", 60_000)) * time.Millisecond,
 		EnableBackfill:        envStr("ENABLE_CANDLE_BACKFILL", "true") != "false",
 		TelegramBotToken:      envStr("TELEGRAM_BOT_TOKEN", ""),
 		TelegramBotUsername:   strings.TrimPrefix(envStr("TELEGRAM_BOT_USERNAME", "LightFun_Bot"), "@"),
@@ -181,6 +182,9 @@ func LoadConfig() Config {
 		RefillPrivateKey:      strings.TrimSpace(os.Getenv("REFILL_PRIVATE_KEY")),
 		TreasuryAccountIndex:  envInt64("TREASURY_ACCOUNT_INDEX", 0),
 		TreasuryAddress:       treasuryAddr,
+
+		LighterReferralCode:           strings.TrimSpace(envStr("LIGHTER_REFERRAL_CODE", "")),
+		LighterIntegratorAccountIndex: envInt64("LIGHTER_INTEGRATOR_ACCOUNT_INDEX", 0),
 	}
 }
 

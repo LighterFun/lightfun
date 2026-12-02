@@ -7,15 +7,15 @@ import type {
 } from "@lighter-pad/shared";
 import { BridgeModal } from "./components/BridgeModal";
 import { CoreMarketTerminal } from "./components/CoreMarketTerminal";
-import { IgnitionBanner, type EcosystemRealm } from "./components/IgnitionBanner";
+import { IgnitionBanner } from "./components/IgnitionBanner";
 import { LaunchStudio } from "./components/LaunchStudio";
 import type { MatrixPulseSignal } from "./components/LighterMatrixCanvas";
 import { LiveTradeStrip, type TapeEntry } from "./components/LiveTradeStrip";
 import { preloadMarketAvatars, type MarketAvatarDescriptor } from "./components/MarketAvatar";
 import {
   MarketsTerminal,
-  type EvmSubFilter,
   type GradFilter,
+  type LaunchCategoryFilter,
   type MarketSortOption,
   type QuickBuyPreset,
   type RowFlashState,
@@ -141,7 +141,6 @@ export const App: React.FC = () => {
   const [view, setView] = useState<View>(
     initialRouteParam ? "TOKEN" : initialCoreRoute ? "CORE_TERMINAL" : "MARKETS",
   );
-  const [realm, setRealm] = useState<EcosystemRealm>("EVM");
   const [routeTokenParam, setRouteTokenParam] = useState<string | null>(initialRouteParam);
   const [routeCoreParam, setRouteCoreParam] = useState<ParsedCoreRoute | null>(
     initialCoreRoute,
@@ -173,7 +172,7 @@ export const App: React.FC = () => {
   const [priceChanges, setPriceChanges] = useState<Record<string, number>>({});
   const [tape, setTape] = useState<TapeEntry[]>([]);
 
-  const [evmFilter, setEvmFilter] = useState<EvmSubFilter>("ALL");
+  const [categoryFilter, setCategoryFilter] = useState<LaunchCategoryFilter>("ALL");
   const [gradFilter, setGradFilter] = useState<GradFilter>("ALL");
   const [sortBy, setSortBy] = useState<MarketSortOption>("mcap");
   const [search, setSearch] = useState("");
@@ -603,7 +602,7 @@ export const App: React.FC = () => {
     }
   }, [routeCoreParam, perps, spots]);
 
-  // Resolve /0x... (or /lnch_...) route to actual launch ID & realm once launches load
+  // Resolve /0x... (or /lnch_...) route to actual launch ID once launches load
   useEffect(() => {
     if (!routeTokenParam || launches.length === 0) return;
     const target = routeTokenParam.toLowerCase();
@@ -613,7 +612,6 @@ export const App: React.FC = () => {
     );
     if (match) {
       setSelectedLaunchId(match.id);
-      setRealm(match.mode === "CORE_TICKER_LAUNCH" ? "CORE" : "EVM");
       setView("TOKEN");
       const canonicalPath = `/${match.evmTokenAddress}`;
       if (window.location.pathname !== canonicalPath) {
@@ -628,19 +626,18 @@ export const App: React.FC = () => {
     }
   }, [launches, loading, routeTokenParam]);
 
-  const realmLaunches = useMemo(() => {
-    if (realm === "CORE") {
-      return launches.filter((item) => item.mode === "CORE_TICKER_LAUNCH");
-    }
-    return launches.filter(
-      (item) => item.mode === "EVM_PERP_BACKED" || item.mode === "EVM_CLASSIC_REWARDS",
-    );
-  }, [launches, realm]);
+  const allLaunches = useMemo(
+    () =>
+      launches.filter(
+        (item) => item.mode === "EVM_PERP_BACKED" || item.mode === "EVM_CLASSIC_REWARDS",
+      ),
+    [launches],
+  );
 
   const filteredLaunches = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = realmLaunches.filter((item) => {
-      if (realm === "EVM" && evmFilter !== "ALL" && item.mode !== evmFilter) return false;
+    const list = allLaunches.filter((item) => {
+      if (categoryFilter !== "ALL" && item.mode !== categoryFilter) return false;
       if (gradFilter === "GRADUATED" && !isTokenGraduated(item)) return false;
       if (
         q &&
@@ -668,21 +665,21 @@ export const App: React.FC = () => {
       sorted.sort((a, b) => b.createdAt - a.createdAt);
     }
     return sorted;
-  }, [realmLaunches, realm, evmFilter, gradFilter, search, sortBy]);
+  }, [allLaunches, categoryFilter, gradFilter, search, sortBy]);
 
   const kingLaunch = useMemo(() => {
-    if (realmLaunches.length === 0) return null;
-    return [...realmLaunches].sort((a, b) => {
+    if (allLaunches.length === 0) return null;
+    return [...allLaunches].sort((a, b) => {
       const ga = a.realUsdcReserve / Math.max(1, a.graduationTargetUsdc);
       const gb = b.realUsdcReserve / Math.max(1, b.graduationTargetUsdc);
       if (Math.abs(gb - ga) > 0.001) return gb - ga;
       return b.marketCapUsdc - a.marketCapUsdc;
     })[0];
-  }, [realmLaunches]);
+  }, [allLaunches]);
 
-  const realmVolume24h = useMemo(
-    () => realmLaunches.reduce((sum, item) => sum + item.volume24hUsdc, 0),
-    [realmLaunches],
+  const launchesVolume24h = useMemo(
+    () => allLaunches.reduce((sum, item) => sum + item.volume24hUsdc, 0),
+    [allLaunches],
   );
 
   const bottomTickerMarks = useMemo(() => {
@@ -859,8 +856,7 @@ export const App: React.FC = () => {
     [firePulse, showToast, triggerRowFlash, walletAddress],
   );
 
-  const goHome = useCallback((nextRealm?: EcosystemRealm) => {
-    if (nextRealm) setRealm(nextRealm);
+  const goHome = useCallback(() => {
     setRouteTokenParam(null);
     setRouteCoreParam(null);
     setSelectedLaunchId(null);
@@ -929,9 +925,6 @@ export const App: React.FC = () => {
       const tokenPath = explicitAddress || found?.evmTokenAddress || id;
       setSelectedLaunchId(id);
       setRouteTokenParam(tokenPath);
-      if (found) {
-        setRealm(found.mode === "CORE_TICKER_LAUNCH" ? "CORE" : "EVM");
-      }
       setView("TOKEN");
       const nextUrl = `/${tokenPath}`;
       if (window.location.pathname !== nextUrl) {
@@ -943,7 +936,7 @@ export const App: React.FC = () => {
 
   const openLaunchStudio = (mode?: LaunchMode) => {
     setRouteTokenParam(null);
-    setLaunchInitialMode(mode ?? (realm === "CORE" ? "CORE_TICKER_LAUNCH" : "EVM_PERP_BACKED"));
+    setLaunchInitialMode(mode ?? "EVM_PERP_BACKED");
     setView("LAUNCH");
     if (window.location.pathname !== "/") {
       window.history.pushState(null, "", "/");
@@ -951,7 +944,6 @@ export const App: React.FC = () => {
   };
 
   const handleLaunched = (detail: LaunchDetail) => {
-    setRealm(detail.mode === "CORE_TICKER_LAUNCH" ? "CORE" : "EVM");
     firePulse("cyan");
     void loadAll();
     openToken(detail.id, detail.evmTokenAddress);
@@ -985,7 +977,7 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-5">
             <button
               type="button"
-              onClick={() => goHome("EVM")}
+              onClick={goHome}
               className="flex items-center gap-1.5 cursor-pointer group select-none"
             >
               <img
@@ -1013,49 +1005,19 @@ export const App: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => goHome("EVM")}
+                onClick={goHome}
                 className={`px-3 py-1.5 rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer ${
-                  (view === "MARKETS" || view === "TOKEN") && realm === "EVM"
+                  view === "MARKETS" || view === "TOKEN"
                     ? "bg-white/[0.09] text-white font-medium"
                     : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
                 }`}
               >
-                EVM
-              </button>
-
-              <button
-                type="button"
-                onClick={() => goHome("CORE")}
-                className={`px-3 py-1.5 rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer ${
-                  (view === "MARKETS" || view === "TOKEN") && realm === "CORE"
-                    ? "bg-white/[0.09] text-white font-medium"
-                    : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
-                }`}
-              >
-                Core
+                Launches
               </button>
             </nav>
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setBridgeOpen(true)}
-              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 h-[34px] bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.09] text-[#c8cddb] hover:text-white text-[12px] font-medium rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer shrink-0"
-            >
-              Bridge
-            </button>
-
-            <a
-              href="https://t.me/LightFun_Bot"
-              target="_blank"
-              rel="noreferrer"
-              className="hidden md:inline-flex items-center gap-1.5 px-2.5 h-[34px] bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.09] text-[#c8cddb] hover:text-white text-[12px] font-medium rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] shrink-0"
-            >
-              <span className="w-1.5 h-1.5 rounded-[1px] bg-[#45f3ff]" />
-              TG Bot
-            </a>
-
             <button
               type="button"
               onClick={() => openLaunchStudio()}
@@ -1120,10 +1082,9 @@ export const App: React.FC = () => {
           {view === "MARKETS" && (
             <div className="w-full">
               <IgnitionBanner
-                realm={realm}
                 king={kingLaunch}
-                totalVolume24h={realmVolume24h}
-                marketsCount={realmLaunches.length}
+                totalVolume24h={launchesVolume24h}
+                marketsCount={allLaunches.length}
                 health={health}
                 pulse={matrixPulse}
                 busyLaunchId={busyLaunchId}
@@ -1135,11 +1096,10 @@ export const App: React.FC = () => {
               <LiveTradeStrip entries={tape} onSelectToken={openToken} />
 
               <MarketsTerminal
-                realm={realm}
                 launches={filteredLaunches}
-                realmLaunches={realmLaunches}
+                allLaunches={allLaunches}
                 loading={loading}
-                evmFilter={evmFilter}
+                categoryFilter={categoryFilter}
                 gradFilter={gradFilter}
                 sortBy={sortBy}
                 search={search}
@@ -1147,7 +1107,7 @@ export const App: React.FC = () => {
                 priceChanges={priceChanges}
                 busyLaunchId={busyLaunchId}
                 flashRow={flashRow}
-                onEvmFilterChange={setEvmFilter}
+                onCategoryFilterChange={setCategoryFilter}
                 onGradFilterChange={setGradFilter}
                 onSortChange={setSortBy}
                 onSearchChange={setSearch}
@@ -1189,8 +1149,6 @@ export const App: React.FC = () => {
               <span className="w-1.5 h-1.5 rounded-[1px] bg-[#3cffb2]" />
               ONLINE
             </span>
-            <span className="text-white/15">|</span>
-            <span>DEVNET</span>
             <span className="hidden sm:inline text-white/15">|</span>
             <a
               href={health?.evm.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz"}
@@ -1207,6 +1165,23 @@ export const App: React.FC = () => {
               className="hidden sm:inline hover:text-white transition-colors"
             >
               EXPLORER
+            </a>
+            <span className="text-white/15">|</span>
+            <a
+              href="https://t.me/LightFunChat"
+              target="_blank"
+              rel="noreferrer"
+              className="hover:text-white transition-colors"
+            >
+              CHAT
+            </a>
+            <a
+              href="https://t.me/LightFun_Bot"
+              target="_blank"
+              rel="noreferrer"
+              className="hover:text-white transition-colors"
+            >
+              BOT
             </a>
           </div>
 

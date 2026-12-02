@@ -19,22 +19,105 @@ import (
 	"golang.org/x/crypto/sha3"
 )
 
-const MaxWalletsPerUser = 5
+const (
+	MaxWalletsPerUser  = 5
+	DefaultSlippageBps = 1000 // 10%
+)
+
+type TradeScopeSettings struct {
+	BuyLeft     float64 `json:"buyLeft"`
+	BuyRight    float64 `json:"buyRight"`
+	SellLeft    int     `json:"sellLeft"`
+	SellRight   int     `json:"sellRight"`
+	SlippageBps int     `json:"slippageBps"`
+}
+
+type UserTradeSettings struct {
+	Core     TradeScopeSettings `json:"core"`
+	EVM      TradeScopeSettings `json:"evm"`
+	LightFun TradeScopeSettings `json:"lightfun"`
+}
+
+func defaultTradeScopeSettings() TradeScopeSettings {
+	return TradeScopeSettings{
+		BuyLeft:     50,
+		BuyRight:    250,
+		SellLeft:    50,
+		SellRight:   100,
+		SlippageBps: DefaultSlippageBps,
+	}
+}
+
+func defaultUserTradeSettings() UserTradeSettings {
+	return UserTradeSettings{
+		Core:     defaultTradeScopeSettings(),
+		EVM:      defaultTradeScopeSettings(),
+		LightFun: defaultTradeScopeSettings(),
+	}
+}
+
+func normalizeTradeScope(s *TradeScopeSettings) {
+	if s.BuyLeft <= 0 {
+		s.BuyLeft = 50
+	}
+	if s.BuyRight <= 0 {
+		s.BuyRight = 250
+	}
+	if s.SellLeft < 1 || s.SellLeft > 100 {
+		s.SellLeft = 50
+	}
+	if s.SellRight < 1 || s.SellRight > 100 {
+		s.SellRight = 100
+	}
+	if s.SlippageBps < 100 || s.SlippageBps > 5000 {
+		s.SlippageBps = DefaultSlippageBps
+	}
+}
+
+func (ts *UserTradeSettings) Normalize() {
+	normalizeTradeScope(&ts.Core)
+	normalizeTradeScope(&ts.EVM)
+	normalizeTradeScope(&ts.LightFun)
+}
+
+func normalizeSettingsScopeName(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "evm", "lighterevm":
+		return "evm"
+	case "lightfun", "fun":
+		return "lightfun"
+	default:
+		return "core"
+	}
+}
 
 type TgUser struct {
-	TelegramID        int64     `json:"telegramId"`
-	Username          string    `json:"username"`
-	FirstName         string    `json:"firstName"`
-	ActiveWalletID    string    `json:"activeWalletId"`
-	SlippageBps       int       `json:"slippageBps"`
-	TurboMode         bool      `json:"turboMode"`
-	BuyPresets        []float64 `json:"buyPresets"`
-	SellPresets       []int     `json:"sellPresets"`
-	AlertsNewLaunches bool      `json:"alertsNewLaunches"`
-	AlertsRewards     bool      `json:"alertsRewards"`
-	HasVaultPin       bool      `json:"hasVaultPin"`
-	CreatedAt         int64     `json:"createdAt"`
-	UpdatedAt         int64     `json:"updatedAt"`
+	TelegramID        int64             `json:"telegramId"`
+	Username          string            `json:"username"`
+	FirstName         string            `json:"firstName"`
+	ActiveWalletID    string            `json:"activeWalletId"`
+	SlippageBps       int               `json:"slippageBps"`
+	TurboMode         bool              `json:"turboMode"`
+	BuyPresets        []float64         `json:"buyPresets"`
+	SellPresets       []int             `json:"sellPresets"`
+	TradeSettings     UserTradeSettings `json:"tradeSettings"`
+	AlertsNewLaunches bool              `json:"alertsNewLaunches"`
+	AlertsRewards     bool              `json:"alertsRewards"`
+	HasVaultPin       bool              `json:"hasVaultPin"`
+	CreatedAt         int64             `json:"createdAt"`
+	UpdatedAt         int64             `json:"updatedAt"`
+}
+
+func (u *TgUser) ScopeSettings(scope string) *TradeScopeSettings {
+	u.TradeSettings.Normalize()
+	switch normalizeSettingsScopeName(scope) {
+	case "evm":
+		return &u.TradeSettings.EVM
+	case "lightfun":
+		return &u.TradeSettings.LightFun
+	default:
+		return &u.TradeSettings.Core
+	}
 }
 
 type TgWallet struct {
@@ -182,6 +265,7 @@ func (e *Engine) EnsureTgUser(telegramID int64, username, firstName string) (*Tg
 		wid := uid("wlt")
 		buyJSON, _ := json.Marshal(defaultBuyPresets())
 		sellJSON, _ := json.Marshal(defaultSellPresets())
+		tsJSON, _ := json.Marshal(defaultUserTradeSettings())
 
 		tx, err := e.db.Begin()
 		if err != nil {
@@ -196,9 +280,9 @@ func (e *Engine) EnsureTgUser(telegramID int64, username, firstName string) (*Tg
 		}
 		_, err = tx.Exec(`INSERT INTO tg_users (
 			telegram_id, username, first_name, active_wallet_id, slippage_bps, turbo_mode,
-			buy_presets_json, sell_presets_json, alerts_new_launches, alerts_rewards, created_at, updated_at
-		) VALUES (?, ?, ?, ?, 300, 1, ?, ?, 1, 1, ?, ?)`,
-			telegramID, username, firstName, wid, string(buyJSON), string(sellJSON), now, now)
+			buy_presets_json, sell_presets_json, trade_settings_json, alerts_new_launches, alerts_rewards, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 0, ?, ?)`,
+			telegramID, username, firstName, wid, DefaultSlippageBps, string(buyJSON), string(sellJSON), string(tsJSON), now, now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -240,13 +324,13 @@ func (e *Engine) EnsureTgUser(telegramID int64, username, firstName string) (*Tg
 func (e *Engine) GetTgUser(telegramID int64) (*TgUser, error) {
 	var u TgUser
 	var turbo, aLaunch, aRew int
-	var buyJ, sellJ, pinHash string
+	var buyJ, sellJ, tsJ, pinHash string
 	err := e.db.QueryRow(`SELECT telegram_id, username, first_name, active_wallet_id, slippage_bps,
-		turbo_mode, buy_presets_json, sell_presets_json, alerts_new_launches, alerts_rewards,
-		COALESCE(vault_pin_hash, ''), created_at, updated_at
+		turbo_mode, buy_presets_json, sell_presets_json, COALESCE(trade_settings_json, ''),
+		alerts_new_launches, alerts_rewards, COALESCE(vault_pin_hash, ''), created_at, updated_at
 		FROM tg_users WHERE telegram_id=? LIMIT 1`, telegramID).Scan(
 		&u.TelegramID, &u.Username, &u.FirstName, &u.ActiveWalletID, &u.SlippageBps,
-		&turbo, &buyJ, &sellJ, &aLaunch, &aRew, &pinHash, &u.CreatedAt, &u.UpdatedAt,
+		&turbo, &buyJ, &sellJ, &tsJ, &aLaunch, &aRew, &pinHash, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -255,7 +339,7 @@ func (e *Engine) GetTgUser(telegramID int64) (*TgUser, error) {
 		return nil, err
 	}
 	u.HasVaultPin = strings.TrimSpace(pinHash) != ""
-	u.TurboMode = turbo != 0
+	u.TurboMode = true // Always 1-tap execution
 	u.AlertsNewLaunches = aLaunch != 0
 	u.AlertsRewards = aRew != 0
 	if json.Unmarshal([]byte(buyJ), &u.BuyPresets) != nil || len(u.BuyPresets) == 0 {
@@ -264,27 +348,56 @@ func (e *Engine) GetTgUser(telegramID int64) (*TgUser, error) {
 	if json.Unmarshal([]byte(sellJ), &u.SellPresets) != nil || len(u.SellPresets) == 0 {
 		u.SellPresets = defaultSellPresets()
 	}
+	if strings.TrimSpace(tsJ) != "" && json.Unmarshal([]byte(tsJ), &u.TradeSettings) == nil {
+		u.TradeSettings.Normalize()
+	} else {
+		base := defaultTradeScopeSettings()
+		if len(u.BuyPresets) >= 1 && u.BuyPresets[0] > 0 {
+			base.BuyLeft = u.BuyPresets[0]
+		}
+		if len(u.BuyPresets) >= 2 && u.BuyPresets[1] > 0 {
+			base.BuyRight = u.BuyPresets[1]
+		}
+		if len(u.SellPresets) >= 1 && u.SellPresets[0] > 0 {
+			base.SellLeft = u.SellPresets[0]
+		}
+		if len(u.SellPresets) >= 2 && u.SellPresets[1] > 0 {
+			base.SellRight = u.SellPresets[1]
+		}
+		// Migrate legacy 3% default to new 10% default; preserve explicit custom values.
+		if u.SlippageBps >= 100 && u.SlippageBps <= 5000 && u.SlippageBps != 300 {
+			base.SlippageBps = u.SlippageBps
+		}
+		u.TradeSettings = UserTradeSettings{Core: base, EVM: base, LightFun: base}
+		u.TradeSettings.Normalize()
+	}
+	u.SlippageBps = u.TradeSettings.LightFun.SlippageBps
+	u.BuyPresets = []float64{u.TradeSettings.LightFun.BuyLeft, u.TradeSettings.LightFun.BuyRight}
+	u.SellPresets = []int{u.TradeSettings.LightFun.SellLeft, u.TradeSettings.LightFun.SellRight}
 	return &u, nil
 }
 
 func (e *Engine) UpdateTgUserSettings(u *TgUser) error {
 	now := time.Now().UnixMilli()
+	u.TurboMode = true
+	u.TradeSettings.Normalize()
+	u.SlippageBps = u.TradeSettings.LightFun.SlippageBps
+	u.BuyPresets = []float64{u.TradeSettings.LightFun.BuyLeft, u.TradeSettings.LightFun.BuyRight}
+	u.SellPresets = []int{u.TradeSettings.LightFun.SellLeft, u.TradeSettings.LightFun.SellRight}
 	buyJ, _ := json.Marshal(u.BuyPresets)
 	sellJ, _ := json.Marshal(u.SellPresets)
-	turbo, aLaunch, aRew := 0, 0, 0
-	if u.TurboMode {
-		turbo = 1
-	}
+	tsJ, _ := json.Marshal(u.TradeSettings)
+	aLaunch, aRew := 0, 0
 	if u.AlertsNewLaunches {
 		aLaunch = 1
 	}
 	if u.AlertsRewards {
 		aRew = 1
 	}
-	_, err := e.db.Exec(`UPDATE tg_users SET active_wallet_id=?, slippage_bps=?, turbo_mode=?,
-		buy_presets_json=?, sell_presets_json=?, alerts_new_launches=?, alerts_rewards=?, updated_at=?
+	_, err := e.db.Exec(`UPDATE tg_users SET active_wallet_id=?, slippage_bps=?, turbo_mode=1,
+		buy_presets_json=?, sell_presets_json=?, trade_settings_json=?, alerts_new_launches=?, alerts_rewards=?, updated_at=?
 		WHERE telegram_id=?`,
-		u.ActiveWalletID, u.SlippageBps, turbo, string(buyJ), string(sellJ), aLaunch, aRew, now, u.TelegramID,
+		u.ActiveWalletID, u.SlippageBps, string(buyJ), string(sellJ), string(tsJ), aLaunch, aRew, now, u.TelegramID,
 	)
 	return err
 }
@@ -343,6 +456,23 @@ func (e *Engine) resolveUserPinSecret(telegramID int64) ([]byte, error) {
 	return secret, nil
 }
 
+func nextShortWalletLabel(existing []TgWallet) string {
+	if len(existing) == 0 {
+		return "Main"
+	}
+	used := make(map[string]bool, len(existing))
+	for _, w := range existing {
+		used[strings.ToUpper(strings.TrimSpace(w.Label))] = true
+	}
+	for n := 2; n <= MaxWalletsPerUser+10; n++ {
+		cand := fmt.Sprintf("W%d", n)
+		if !used[cand] {
+			return cand
+		}
+	}
+	return fmt.Sprintf("W%d", len(existing)+1)
+}
+
 func (e *Engine) CreateTgWallet(telegramID int64, label string) (*TgWallet, error) {
 	if telegramID <= 0 {
 		return nil, errors.New("valid Telegram user ID required")
@@ -361,7 +491,7 @@ func (e *Engine) CreateTgWallet(telegramID int64, label string) (*TgWallet, erro
 		return nil, fmt.Errorf("wallet limit reached (%d max)", MaxWalletsPerUser)
 	}
 	if strings.TrimSpace(label) == "" {
-		label = fmt.Sprintf("Wallet #%d", len(wallets)+1)
+		label = nextShortWalletLabel(wallets)
 	}
 	privHex, addr, err := GenerateEvmKeypair()
 	if err != nil {
@@ -379,7 +509,9 @@ func (e *Engine) CreateTgWallet(telegramID int64, label string) (*TgWallet, erro
 		return nil, err
 	}
 	_ = e.EnsureWalletBalanceRow(addr)
-	_, _ = e.db.Exec("UPDATE tg_users SET active_wallet_id=?, updated_at=? WHERE telegram_id=?", wid, now, telegramID)
+	if len(wallets) == 0 {
+		_, _ = e.db.Exec("UPDATE tg_users SET active_wallet_id=?, updated_at=? WHERE telegram_id=?", wid, now, telegramID)
+	}
 	return &TgWallet{ID: wid, TelegramID: telegramID, Label: label, Address: addr, CreatedAt: now}, nil
 }
 
@@ -412,7 +544,7 @@ func (e *Engine) ImportTgWallet(telegramID int64, privInput, label string) (*TgW
 		}
 	}
 	if strings.TrimSpace(label) == "" {
-		label = fmt.Sprintf("Imported #%d", len(wallets)+1)
+		label = nextShortWalletLabel(wallets)
 	}
 	enc, err := encryptScopedSecret(privHex, e.cfg.WalletEncKey, userSecret, walletScope(telegramID, addr))
 	if err != nil {
@@ -426,7 +558,9 @@ func (e *Engine) ImportTgWallet(telegramID int64, privInput, label string) (*TgW
 		return nil, err
 	}
 	_ = e.EnsureWalletBalanceRow(addr)
-	_, _ = e.db.Exec("UPDATE tg_users SET active_wallet_id=?, updated_at=? WHERE telegram_id=?", wid, now, telegramID)
+	if len(wallets) == 0 {
+		_, _ = e.db.Exec("UPDATE tg_users SET active_wallet_id=?, updated_at=? WHERE telegram_id=?", wid, now, telegramID)
+	}
 	return &TgWallet{ID: wid, TelegramID: telegramID, Label: label, Address: addr, CreatedAt: now}, nil
 }
 

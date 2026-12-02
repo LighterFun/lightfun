@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"math/big"
 	"net/http"
@@ -126,10 +127,11 @@ type CoreOnChainPosition struct {
 }
 
 type CoreAccountSnapshot struct {
-	Found            bool                  `json:"found"`
-	Source           string                `json:"source"`
-	AccountIndex     int64                 `json:"accountIndex"`
-	AvailableUsdc    float64               `json:"availableUsdc"`
+	Found              bool                  `json:"found"`
+	Source             string                `json:"source"`
+	AccountIndex       int64                 `json:"accountIndex"`
+	AccountTradingMode int                   `json:"accountTradingMode"` // 0 = Classic/Simple, 1 = Unified Trading Account (UTA)
+	AvailableUsdc      float64               `json:"availableUsdc"`
 	CollateralUsdc   float64               `json:"collateralUsdc"`
 	TotalAssetValue  float64               `json:"totalAssetValue"`
 	OpenPerpsCount   int                   `json:"openPerpsCount"`
@@ -159,18 +161,21 @@ type LighterClient struct {
 	http    *http.Client
 	candles *CandleStore
 	stream  *LighterStream
+	hub     *EventHub
 
-	mu           sync.RWMutex
-	perps        []LighterPerpMarket
-	spots        []LighterSpotMarket
-	evmTokens    []EvmEcosystemToken
-	perpIdx      map[int]int
-	spotIdx      map[int]int
-	funding      []FundingRateItem
-	fundingByID  map[int]float64
-	source       string
-	lastSyncedAt int64
-	lastErr      string
+	mu              sync.RWMutex
+	perps           []LighterPerpMarket
+	spots           []LighterSpotMarket
+	evmTokens       []EvmEcosystemToken
+	perpIdx         map[int]int
+	spotIdx         map[int]int
+	funding         []FundingRateItem
+	fundingByID     map[int]float64
+	source          string
+	lastSyncedAt    int64
+	lastErr         string
+	onNewMarkets    func(perps []LighterPerpMarket, spots []LighterSpotMarket)
+	lastUnknownSync time.Time
 
 	candleMu    sync.RWMutex
 	candleCache map[string]candleCacheEntry
@@ -214,6 +219,15 @@ func NewLighterClient(cfg Config) *LighterClient {
 func (c *LighterClient) AttachRealtime(candles *CandleStore, stream *LighterStream) {
 	c.candles = candles
 	c.stream = stream
+}
+
+// AttachDiscoveryHooks connects real-time SSE broadcasting and background asset/emoji
+// warming whenever Lighter lists a new Perp or Spot market.
+func (c *LighterClient) AttachDiscoveryHooks(hub *EventHub, onNew func(perps []LighterPerpMarket, spots []LighterSpotMarket)) {
+	c.mu.Lock()
+	c.hub = hub
+	c.onNewMarkets = onNew
+	c.mu.Unlock()
 }
 
 func (c *LighterClient) rebuildIndexesLocked() {
@@ -455,9 +469,16 @@ func (c *LighterClient) SyncOnce(ctx context.Context) {
 	}
 	sort.Slice(spots, func(i, j int) bool { return spots[i].DailyQuoteVolume > spots[j].DailyQuoteVolume })
 
+	var newPerps []LighterPerpMarket
+	var newSpots []LighterSpotMarket
+	var hub *EventHub
+	var onNew func([]LighterPerpMarket, []LighterSpotMarket)
+	var candles *CandleStore
+
 	c.mu.Lock()
+	wasLive := c.source == "LIVE_LIGHTER_MAINNET"
 	if len(perps) > 0 {
-		// Preserve fresher WS bid/ask/mid/funding if already populated
+		// Preserve fresher WS bid/ask/mid/funding if already populated and detect newly listed perps.
 		for i := range perps {
 			if oldIdx, ok := c.perpIdx[perps[i].MarketID]; ok && oldIdx < len(c.perps) {
 				old := c.perps[oldIdx]
@@ -473,6 +494,8 @@ func (c *LighterClient) SyncOnce(ctx context.Context) {
 				if perps[i].FundingRate == 0 && old.FundingRate != 0 {
 					perps[i].FundingRate = old.FundingRate
 				}
+			} else if wasLive {
+				newPerps = append(newPerps, perps[i])
 			}
 		}
 		c.perps = perps
@@ -493,6 +516,8 @@ func (c *LighterClient) SyncOnce(ctx context.Context) {
 				if spots[i].BestAskPrice == 0 && old.BestAskPrice > 0 {
 					spots[i].BestAskPrice = old.BestAskPrice
 				}
+			} else if wasLive {
+				newSpots = append(newSpots, spots[i])
 			}
 		}
 		c.spots = spots
@@ -505,7 +530,42 @@ func (c *LighterClient) SyncOnce(ctx context.Context) {
 	c.lastSyncedAt = nowMs
 	c.source = "LIVE_LIGHTER_MAINNET"
 	c.lastErr = ""
+	hub = c.hub
+	onNew = c.onNewMarkets
+	candles = c.candles
 	c.mu.Unlock()
+
+	if len(newPerps) > 0 || len(newSpots) > 0 {
+		perpSyms := make([]string, 0, len(newPerps))
+		for _, p := range newPerps {
+			perpSyms = append(perpSyms, fmt.Sprintf("%s#%d(%dx)", p.Symbol, p.MarketID, p.MaxLeverage))
+			if candles != nil {
+				candles.PrioritizeMarket(p.MarketID)
+			}
+		}
+		spotSyms := make([]string, 0, len(newSpots))
+		for _, s := range newSpots {
+			spotSyms = append(spotSyms, fmt.Sprintf("%s#%d", s.Symbol, s.MarketID))
+			if candles != nil {
+				candles.PrioritizeMarket(s.MarketID)
+			}
+		}
+		log.Printf("lighter auto-discovery: +%d new perps %v, +%d new spots %v", len(newPerps), perpSyms, len(newSpots), spotSyms)
+
+		if hub != nil {
+			payload := map[string]any{}
+			if len(newPerps) > 0 {
+				payload["perps"] = newPerps
+			}
+			if len(newSpots) > 0 {
+				payload["spots"] = newSpots
+			}
+			hub.PublishTopic("markets", "MARKET_STATS", payload)
+		}
+		if onNew != nil {
+			go onNew(newPerps, newSpots)
+		}
+	}
 
 	go c.SyncEvmEcosystemTokens(context.Background())
 }
@@ -552,9 +612,9 @@ func (c *LighterClient) GetFundingRates() []FundingRateItem {
 // ApplyLiveMarketStats merges real-time WebSocket `market_stats:all` and `spot_market_stats:all` deltas into RAM in O(1) per market.
 func (c *LighterClient) ApplyLiveMarketStats(stats map[string]wsMarketStatItem, nowMs int64) []int {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	changed := make([]int, 0, len(stats))
+	hasUnknownActive := false
 	for _, st := range stats {
 		if idx, ok := c.perpIdx[st.MarketID]; ok && idx < len(c.perps) {
 			p := &c.perps[idx]
@@ -640,6 +700,11 @@ func (c *LighterClient) ApplyLiveMarketStats(stats map[string]wsMarketStatItem, 
 			}
 			sp.UpdatedAt = nowMs
 			changed = append(changed, st.MarketID)
+			continue
+		}
+		// Unknown market_id emitting live price ticks on Lighter WS -> likely a brand-new Perp/Spot listing!
+		if st.MarketID > 0 && (float64(st.MarkPrice) > 0 || float64(st.IndexPrice) > 0 || float64(st.MidPrice) > 0 || float64(st.LastTradePrice) > 0) {
+			hasUnknownActive = true
 		}
 	}
 	if len(changed) > 0 {
@@ -647,6 +712,20 @@ func (c *LighterClient) ApplyLiveMarketStats(stats map[string]wsMarketStatItem, 
 		if c.source == "FALLBACK_SNAPSHOT" {
 			c.source = "LIVE_LIGHTER_MAINNET"
 		}
+	}
+	triggerDiscoverySync := false
+	if hasUnknownActive && c.source == "LIVE_LIGHTER_MAINNET" && c.cfg.LighterAPIBase != "" && time.Since(c.lastUnknownSync) >= 30*time.Second {
+		c.lastUnknownSync = time.Now()
+		triggerDiscoverySync = true
+	}
+	c.mu.Unlock()
+
+	if triggerDiscoverySync {
+		go func() {
+			sCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			c.SyncOnce(sCtx)
+		}()
 	}
 	return changed
 }
@@ -1222,8 +1301,9 @@ func (c *LighterClient) fetchAllCoreAccountsURL(ctx context.Context, url, source
 	var raw struct {
 		Code     int `json:"code"`
 		Accounts []struct {
-			AccountIndex      int64     `json:"account_index"`
-			AvailableBalance  flexFloat `json:"available_balance"`
+			AccountIndex       int64     `json:"account_index"`
+			AccountTradingMode int       `json:"account_trading_mode"`
+			AvailableBalance   flexFloat `json:"available_balance"`
 			Collateral        flexFloat `json:"collateral"`
 			TotalAssetValue   flexFloat `json:"total_asset_value"`
 			PendingOrderCount int       `json:"pending_order_count"`
@@ -1300,10 +1380,11 @@ func (c *LighterClient) fetchAllCoreAccountsURL(ctx context.Context, url, source
 			})
 		}
 		out = append(out, CoreAccountSnapshot{
-			Found:           true,
-			Source:          source,
-			AccountIndex:    acc.AccountIndex,
-			AvailableUsdc:   float64(acc.AvailableBalance),
+			Found:              true,
+			Source:             source,
+			AccountIndex:       acc.AccountIndex,
+			AccountTradingMode: acc.AccountTradingMode,
+			AvailableUsdc:      float64(acc.AvailableBalance),
 			CollateralUsdc:  float64(acc.Collateral),
 			TotalAssetValue: float64(acc.TotalAssetValue),
 			OpenPerpsCount:  len(positions),

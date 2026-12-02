@@ -133,6 +133,36 @@ func normalizeCandleContinuity(rows []LighterCandle, bucketMs int64) []LighterCa
 	return out
 }
 
+// trimToContiguousTail guarantees no multi-bar gap (> 2*bucketMs) can ever appear in a series.
+// Scanning backward from the newest bar, any older segment separated by a gap > 2*bucketMs
+// is dropped so charts can never stitch disconnected months (e.g. Aug -> Nov) together.
+func trimToContiguousTail(rows []LighterCandle, bucketMs int64) []LighterCandle {
+	if len(rows) <= 1 || bucketMs <= 0 {
+		return rows
+	}
+	maxGap := bucketMs * 2
+	for i := len(rows) - 1; i >= 1; i-- {
+		if rows[i].T-rows[i-1].T > maxGap {
+			return rows[i:]
+		}
+	}
+	return rows
+}
+
+// findNewestGap scans backward for any timestamp gap exceeding 1 bar (> bucketMs)
+// and returns the timestamp right after the gap so callers can heal that exact window.
+func findNewestGap(rows []LighterCandle, bucketMs int64) (bool, int64) {
+	if len(rows) <= 1 || bucketMs <= 0 {
+		return false, 0
+	}
+	for i := len(rows) - 1; i >= 1; i-- {
+		if rows[i].T-rows[i-1].T > bucketMs {
+			return true, rows[i].T
+		}
+	}
+	return false, 0
+}
+
 // migrateCandleStoreSchema upgrades legacy trade-only fragmented/flat SQLite candle caches
 // to schema v3 (continuous Lighter markPriceCandles OHLC + merged trade volume).
 func (s *CandleStore) migrateCandleStoreSchema() {
@@ -237,24 +267,67 @@ func (s *CandleStore) updateHotTailLocked(key candleKey, bar LighterCandle, step
 	}
 }
 
-func (s *CandleStore) mergeHotLocked(key candleKey, incoming []LighterCandle, markDone bool, bucketMs int64) {
+func (s *CandleStore) mergeHotLocked(key candleKey, incoming []LighterCandle, markDone bool, bucketMs int64, isHistorical bool) {
 	if len(incoming) == 0 && !markDone {
 		return
 	}
 	hs, ok := s.hot[key]
+	if isHistorical {
+		// Historical backfill / left-scroll chunks (endSec > 0) must NEVER create a cold hot-cache
+		// entry or splice ancient disconnected bars across a gap into the live tail cache.
+		if !ok {
+			return
+		}
+		if markDone {
+			hs.backfillDone = true
+		}
+		if len(incoming) > 0 && len(hs.bars) > 0 {
+			normIn := normalizeCandleContinuity(incoming, bucketMs)
+			if len(normIn) > 0 {
+				inMax := normIn[len(normIn)-1].T
+				maxGap := bucketMs * 2
+				if maxGap <= 0 {
+					maxGap = 60_000
+				}
+				// Only merge into hot RAM if contiguous with or overlapping the current left edge.
+				if inMax >= hs.bars[0].T-maxGap {
+					combined := make([]LighterCandle, 0, len(hs.bars)+len(normIn))
+					combined = append(combined, normIn...)
+					combined = append(combined, hs.bars...)
+					merged := trimToContiguousTail(normalizeCandleContinuity(combined, bucketMs), bucketMs)
+					if len(merged) > maxHotBarsPerSeries {
+						merged = merged[len(merged)-maxHotBarsPerSeries:]
+					}
+					hs.bars = merged
+				}
+			}
+		}
+		hs.lastAccess = time.Now()
+		return
+	}
+
 	if !ok {
 		hs = &hotCandleSeries{}
 		s.hot[key] = hs
 	}
 	if len(incoming) > 0 {
-		combined := make([]LighterCandle, 0, len(hs.bars)+len(incoming))
-		combined = append(combined, hs.bars...)
-		combined = append(combined, incoming...)
-		merged := normalizeCandleContinuity(combined, bucketMs)
-		if len(merged) > maxHotBarsPerSeries {
-			merged = merged[len(merged)-maxHotBarsPerSeries:]
+		normIn := trimToContiguousTail(normalizeCandleContinuity(incoming, bucketMs), bucketMs)
+		if len(normIn) > 0 {
+			maxGap := bucketMs * 2
+			if len(hs.bars) > 0 && maxGap > 0 && normIn[0].T > hs.bars[len(hs.bars)-1].T+maxGap {
+				// Existing hot tail is stale across a multi-bar gap: replace instead of stitching a cliff.
+				hs.bars = normIn
+			} else {
+				combined := make([]LighterCandle, 0, len(hs.bars)+len(normIn))
+				combined = append(combined, hs.bars...)
+				combined = append(combined, normIn...)
+				merged := trimToContiguousTail(normalizeCandleContinuity(combined, bucketMs), bucketMs)
+				if len(merged) > maxHotBarsPerSeries {
+					merged = merged[len(merged)-maxHotBarsPerSeries:]
+				}
+				hs.bars = merged
+			}
 		}
-		hs.bars = merged
 	}
 	if markDone {
 		hs.backfillDone = true
@@ -290,7 +363,7 @@ func (s *CandleStore) hydrateHotFromSQLite(marketID int, tf string, bucketMs int
 	if len(rows) == 0 {
 		return nil, 0, doneInt != 0
 	}
-	norm := normalizeCandleContinuity(rows, bucketMs)
+	norm := trimToContiguousTail(normalizeCandleContinuity(rows, bucketMs), bucketMs)
 	key := candleKey{marketID: marketID, tf: tf}
 	s.mu.Lock()
 	s.hot[key] = &hotCandleSeries{
@@ -579,7 +652,9 @@ func (s *CandleStore) GetCandles(ctx context.Context, marketID int, res string, 
 	prevClosedBucketMs := currentBucketMs - bucketMs
 
 	rows, latestTs, backfillDone, hotHit := s.readHotTail(marketID, tf, countBack)
-	if !hotHit || (len(rows) < countBack && !backfillDone) {
+	hotStale := latestTs == 0 || latestTs < prevClosedBucketMs
+	hotGap, _ := findNewestGap(rows, bucketMs)
+	if !hotHit || (len(rows) < countBack && !backfillDone) || hotStale || hotGap {
 		allHot, lts, done := s.hydrateHotFromSQLite(marketID, tf, bucketMs)
 		if len(allHot) > 0 {
 			start := 0
@@ -612,13 +687,7 @@ func (s *CandleStore) GetCandles(ctx context.Context, marketID int, res string, 
 	}
 	bgCooldownOK := lastSync.IsZero() || time.Since(lastSync) >= bgCooldown
 
-	hasGap := false
-	for i := 1; i < len(rows); i++ {
-		if rows[i].T-rows[i-1].T > bucketMs {
-			hasGap = true
-			break
-		}
-	}
+	hasGap, _ := findNewestGap(rows, bucketMs)
 
 	isCold := len(rows) == 0 || (len(rows) < minInt(countBack, 40) && !backfillDone && staleCooldownOK)
 	headStale := latestTs > 0 && latestTs < prevClosedBucketMs
@@ -710,11 +779,14 @@ func (s *CandleStore) GetCandles(ctx context.Context, marketID int, res string, 
 				if len(rows) > countBack {
 					rows = rows[len(rows)-countBack:]
 				}
+			} else if liveCopy.T > last.T+bucketMs && staleCooldownOK {
+				// Live WS ticks are ahead of cached head across a gap: trigger async head reconciliation.
+				go s.refreshHeadAsync(marketID, tf, 250)
 			}
 		}
 	}
 
-	return normalizeCandleContinuity(rows, bucketMs), nil
+	return trimToContiguousTail(normalizeCandleContinuity(rows, bucketMs), bucketMs), nil
 }
 
 // GetCandlesBundle returns candles for all 6 timeframes (1m..1d) in one parallel call
@@ -779,10 +851,14 @@ func (s *CandleStore) GetCandlesBefore(ctx context.Context, marketID int, res st
 
 	// Fast path 0: entire older page already resides in hot RAM (<0.1ms, zero SQLite lock!)
 	if hotRows, done, hit := s.readHotBefore(marketID, tf, endTsMs, countBack); hit {
-		if !done && len(hotRows) > 0 && hotRows[0].T > 1000 && !s.hasEnoughOlderInSQLite(marketID, tf, hotRows[0].T, countBack) {
-			go s.prefetchOlderAsync(marketID, tf, 500, (hotRows[0].T/1000)-1)
+		hotBoundaryOK := len(hotRows) == 0 || endTsMs-hotRows[len(hotRows)-1].T <= bucketMs*2
+		hotGap, _ := findNewestGap(hotRows, bucketMs)
+		if hotBoundaryOK && !hotGap {
+			if !done && len(hotRows) > 0 && hotRows[0].T > 1000 && !s.hasEnoughOlderInSQLite(marketID, tf, hotRows[0].T, countBack) {
+				go s.prefetchOlderAsync(marketID, tf, 500, (hotRows[0].T/1000)-1)
+			}
+			return hotRows, nil
 		}
-		return hotRows, nil
 	}
 
 	rows := s.readSQLiteCandlesBefore(marketID, tf, endTsMs, countBack)
@@ -792,39 +868,50 @@ func (s *CandleStore) GetCandlesBefore(ctx context.Context, marketID int, res st
 		_ = s.db.QueryRow(`SELECT backfill_done FROM lighter_candle_sync WHERE market_id=? AND tf=?`, marketID, tf).Scan(&backfillDone)
 	}
 
-	// Fast path 1: full page already cached in SQLite (<2ms)
-	if len(rows) >= countBack {
+	boundaryGap := len(rows) > 0 && endTsMs-rows[len(rows)-1].T > bucketMs*2
+	internalGap, gapAtTs := findNewestGap(rows, bucketMs)
+
+	// Fast path 1: full contiguous page already cached in SQLite (<2ms)
+	if len(rows) >= countBack && !boundaryGap && !internalGap {
 		if backfillDone == 0 && rows[0].T > 1000 && !s.hasEnoughOlderInSQLite(marketID, tf, rows[0].T, countBack) {
 			go s.prefetchOlderAsync(marketID, tf, 500, (rows[0].T/1000)-1)
 		}
-		return normalizeCandleContinuity(rows, bucketMs), nil
+		return trimToContiguousTail(normalizeCandleContinuity(rows, bucketMs), bucketMs), nil
 	}
 
-	// Fast path 2: deep backfill already reached exchange genesis
-	if backfillDone != 0 {
-		return normalizeCandleContinuity(rows, bucketMs), nil
+	// Fast path 2: deep backfill already reached exchange genesis and no gap exists
+	if backfillDone != 0 && !boundaryGap && !internalGap {
+		return trimToContiguousTail(normalizeCandleContinuity(rows, bucketMs), bucketMs), nil
 	}
 
-	// Fast path 3: substantial partial page already in SQLite -> return immediately & prefetch older chunk asynchronously
+	// Fast path 3: substantial contiguous partial page already in SQLite -> return immediately & prefetch older chunk asynchronously
 	fastThreshold := minInt(countBack/2, 100)
-	if len(rows) >= fastThreshold && rows[0].T > 1000 {
+	if len(rows) >= fastThreshold && !boundaryGap && !internalGap && rows[0].T > 1000 {
 		go s.prefetchOlderAsync(marketID, tf, 500, (rows[0].T/1000)-1)
-		return normalizeCandleContinuity(rows, bucketMs), nil
+		return trimToContiguousTail(normalizeCandleContinuity(rows, bucketMs), bucketMs), nil
 	}
 
-	// Cache miss: fetch 500 older bars from Lighter REST and persist to SQLite so subsequent scrolls are instant.
+	// Cache miss or gap detected: fetch 500 older bars from Lighter REST and persist to SQLite.
 	// Lighter /api/v1/markPriceCandles treats end_timestamp inclusively, so stepping back by 1 second guarantees zero gap.
 	fetchEndSec := (endTsMs / 1000) - 1
-	if len(rows) > 0 && rows[0].T > 1000 {
+	if boundaryGap {
+		fetchEndSec = (endTsMs / 1000) - 1
+	} else if internalGap && gapAtTs > 1000 {
+		fetchEndSec = (gapAtTs / 1000) - 1
+	} else if len(rows) > 0 && rows[0].T > 1000 {
 		fetchEndSec = (rows[0].T / 1000) - 1
 	}
 	if fetchEndSec <= 0 {
-		return normalizeCandleContinuity(rows, bucketMs), nil
+		return trimToContiguousTail(normalizeCandleContinuity(rows, bucketMs), bucketMs), nil
 	}
 	if err := s.fetchAndPersistSingleflight(ctx, marketID, tf, 500, fetchEndSec); err != nil && len(rows) == 0 {
 		return nil, err
 	}
-	fresh := normalizeCandleContinuity(s.readSQLiteCandlesBefore(marketID, tf, endTsMs, countBack), bucketMs)
+	fresh := trimToContiguousTail(normalizeCandleContinuity(s.readSQLiteCandlesBefore(marketID, tf, endTsMs, countBack), bucketMs), bucketMs)
+	// Never return disconnected ancient bars across a multi-bar gap before endTsMs.
+	if len(fresh) > 0 && endTsMs-fresh[len(fresh)-1].T > bucketMs*2 {
+		return nil, nil
+	}
 	if len(fresh) >= countBack && fresh[0].T > 1000 && !s.hasEnoughOlderInSQLite(marketID, tf, fresh[0].T, countBack) {
 		go s.prefetchOlderAsync(marketID, tf, 500, (fresh[0].T/1000)-1)
 	}
@@ -982,10 +1069,14 @@ func (s *CandleStore) fetchAndPersist(ctx context.Context, marketID int, tf stri
 		}
 		return nil
 	}
-	return s.persistBatch(marketID, tf, candles, endSec > 0 && len(candles) < 20)
+	return s.persistBatchWithMode(marketID, tf, candles, endSec > 0 && len(candles) < 20, endSec > 0)
 }
 
 func (s *CandleStore) persistBatch(marketID int, tf string, candles []LighterCandle, markDone bool) error {
+	return s.persistBatchWithMode(marketID, tf, candles, markDone, false)
+}
+
+func (s *CandleStore) persistBatchWithMode(marketID int, tf string, candles []LighterCandle, markDone bool, isHistorical bool) error {
 	if s == nil || s.db == nil || len(candles) == 0 {
 		return nil
 	}
@@ -1069,7 +1160,7 @@ func (s *CandleStore) persistBatch(marketID int, tf string, candles []LighterCan
 	// Sync RAM hot series + live bar with authoritative OHLCV from exchange REST
 	key := candleKey{marketID: marketID, tf: tf}
 	s.mu.Lock()
-	s.mergeHotLocked(key, candles, markDone, bucketMs)
+	s.mergeHotLocked(key, candles, markDone, bucketMs, isHistorical)
 	if latestOpenBar != nil {
 		ent := s.live[key]
 		if ent == nil || ent.candle.T < latestOpenBar.T {
@@ -1212,21 +1303,15 @@ func (s *CandleStore) runBackfillLoop(ctx context.Context) {
 	case <-time.After(3 * time.Second):
 	}
 
-	// Rate limit: 1 market-TF pair (markPriceCandles + candles volume = 2 req) every 3.5s (~34 req/min, safely below 60 req/min free cap)
-	ticker := time.NewTicker(3500 * time.Millisecond)
+	// Rate limit: 1 market-TF pair (markPriceCandles + candles volume = 2 req) every 3.0s (~40 req/min, safely below 60 req/min free cap)
+	ticker := time.NewTicker(3000 * time.Millisecond)
 	defer ticker.Stop()
 
-	type task struct {
-		marketID int
-		tf       string
-		deep     bool
-	}
-
-	// Stage 1: warm primary TFs (15m, 1h, 1d) for top volume markets + all 12 spot markets
-	// Stage 2: warm remaining TFs (1m, 5m, 4h) and walk backwards for deep history
-	stageTFs := []string{"15m", "1h", "1d", "5m", "1m", "4h"}
+	// Priority order for stale-head healing and deep history backfill
+	stageTFs := []string{"15m", "1h", "5m", "1m", "4h", "1d"}
 	marketIdx := 0
 	tfIdx := 0
+	headAttemptedAt := make(map[candleKey]time.Time)
 
 	for {
 		select {
@@ -1251,6 +1336,18 @@ func (s *CandleStore) runBackfillLoop(ctx context.Context) {
 			if len(allIDs) == 0 {
 				continue
 			}
+
+			// Phase A (ALWAYS FIRST): heal any missing or stale (>2 bars behind) head across ALL markets & TFs
+			// before spending any REST budget on deep historical backfill.
+			if staleMid, staleTF, ok := s.nextStaleOrMissingHead(allIDs, stageTFs, headAttemptedAt); ok {
+				headAttemptedAt[candleKey{marketID: staleMid, tf: staleTF}] = time.Now()
+				if fErr := s.fetchAndPersistSingleflight(ctx, staleMid, staleTF, 500, 0); fErr != nil {
+					log.Printf("candle head heal market=%d tf=%s: %v", staleMid, staleTF, fErr)
+				}
+				continue
+			}
+
+			// Phase B: all market heads are live & contiguous -> walk history backwards safely.
 			if marketIdx >= len(allIDs) {
 				marketIdx = 0
 				tfIdx = (tfIdx + 1) % len(stageTFs)
@@ -1266,7 +1363,6 @@ func (s *CandleStore) runBackfillLoop(ctx context.Context) {
 			bucketMs := sec * 1000
 			prevClosedMs := ((time.Now().UnixMilli() / bucketMs) * bucketMs) - bucketMs
 			if err == sql.ErrNoRows || latest == 0 || latest < prevClosedMs {
-				// Cold market or stale head after downtime: fetch latest 500 bars to guarantee zero gap
 				if fErr := s.fetchAndPersistSingleflight(ctx, mid, tf, 500, 0); fErr != nil {
 					log.Printf("candle backfill warm market=%d tf=%s: %v", mid, tf, fErr)
 				}
@@ -1290,6 +1386,44 @@ func (s *CandleStore) runBackfillLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (s *CandleStore) nextStaleOrMissingHead(allIDs []int, stageTFs []string, attempted map[candleKey]time.Time) (int, string, bool) {
+	if s == nil || s.db == nil {
+		return 0, "", false
+	}
+	latestByKey := make(map[candleKey]int64, len(allIDs)*len(stageTFs))
+	rows, err := s.db.Query(`SELECT market_id, tf, latest_ts FROM lighter_candle_sync`)
+	if err == nil {
+		for rows.Next() {
+			var k candleKey
+			var lts int64
+			if rows.Scan(&k.marketID, &k.tf, &lts) == nil {
+				latestByKey[k] = lts
+			}
+		}
+		_ = rows.Close()
+	}
+
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	for _, tf := range stageTFs {
+		_, sec := normalizeTF(tf)
+		bucketMs := sec * 1000
+		// Allow 2 bars slack so live WS bars waiting for 2s SQLite flush are not treated as stale.
+		staleBeforeMs := ((nowMs / bucketMs) * bucketMs) - 2*bucketMs
+		for _, mid := range allIDs {
+			k := candleKey{marketID: mid, tf: tf}
+			if lastTry, ok := attempted[k]; ok && now.Sub(lastTry) < 90*time.Second {
+				continue
+			}
+			lts, exists := latestByKey[k]
+			if !exists || lts == 0 || lts < staleBeforeMs {
+				return mid, tf, true
+			}
+		}
+	}
+	return 0, "", false
 }
 
 func (s *CandleStore) tfNeedsWarm(marketID int, tf string) bool {

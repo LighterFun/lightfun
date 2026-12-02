@@ -157,7 +157,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
             {
               id: "EVM_CLASSIC_REWARDS",
               title: "Spot Holder Rewards",
-              sub: "Lighter EVM · 1h Drops",
+              sub: "Lighter EVM · 1h Airdrops",
               variant: "rewards" as const,
               accent: "#45f3ff",
             },
@@ -534,7 +534,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#7e8192]">Drop Cycle</span>
+                  <span className="text-[#7e8192]">Airdrop Cycle</span>
                   <span className="text-[#b4b7c5]">1h · Min $15 · Full-Hr Hold</span>
                 </div>
               </>

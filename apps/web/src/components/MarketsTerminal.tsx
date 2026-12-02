@@ -4,12 +4,11 @@ import { Check, ChevronDown, LayoutGrid, List, Search, X, Zap } from "lucide-rea
 import type { LaunchListItem } from "../lib/api";
 import { fmtAgo, fmtChange24h, fmtUsd } from "../lib/format";
 import { DotMatrixIcon } from "./DotMatrixIcon";
-import type { EcosystemRealm } from "./IgnitionBanner";
 import { LedProgressBar } from "./LedProgressBar";
 import { PixelEmblem } from "./PixelEmblem";
 
 export type MarketSortOption = "mcap" | "volume" | "grad" | "newest";
-export type EvmSubFilter = "ALL" | "EVM_PERP_BACKED" | "EVM_CLASSIC_REWARDS";
+export type LaunchCategoryFilter = "ALL" | "EVM_PERP_BACKED" | "EVM_CLASSIC_REWARDS";
 export type GradFilter = "ALL" | "GRADUATED";
 export type QuickBuyPreset = number;
 const QUICK_BUY_PRESETS = [50, 250, 1000] as const;
@@ -41,11 +40,10 @@ export interface RowFlashState {
 }
 
 interface MarketsTerminalProps {
-  realm: EcosystemRealm;
   launches: LaunchListItem[];
-  realmLaunches: LaunchListItem[];
+  allLaunches: LaunchListItem[];
   loading: boolean;
-  evmFilter: EvmSubFilter;
+  categoryFilter: LaunchCategoryFilter;
   gradFilter: GradFilter;
   sortBy: MarketSortOption;
   search: string;
@@ -53,7 +51,7 @@ interface MarketsTerminalProps {
   priceChanges: Record<string, number>;
   busyLaunchId: string | null;
   flashRow: RowFlashState | null;
-  onEvmFilterChange: (filter: EvmSubFilter) => void;
+  onCategoryFilterChange: (filter: LaunchCategoryFilter) => void;
   onGradFilterChange: (filter: GradFilter) => void;
   onSortChange: (sort: MarketSortOption) => void;
   onSearchChange: (value: string) => void;
@@ -118,11 +116,10 @@ function resolveChangePct(item: LaunchListItem, priceChanges: Record<string, num
 }
 
 export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
-  realm,
   launches,
-  realmLaunches,
+  allLaunches,
   loading,
-  evmFilter,
+  categoryFilter,
   gradFilter,
   sortBy,
   search,
@@ -130,7 +127,7 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
   priceChanges,
   busyLaunchId,
   flashRow,
-  onEvmFilterChange,
+  onCategoryFilterChange,
   onGradFilterChange,
   onSortChange,
   onSearchChange,
@@ -209,10 +206,10 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
     onQuickBuy(item, quickPreset);
   };
 
-  const evmCounts = {
-    ALL: realmLaunches.length,
-    EVM_PERP_BACKED: realmLaunches.filter((x) => x.mode === "EVM_PERP_BACKED").length,
-    EVM_CLASSIC_REWARDS: realmLaunches.filter((x) => x.mode === "EVM_CLASSIC_REWARDS").length,
+  const categoryCounts = {
+    ALL: allLaunches.length,
+    EVM_PERP_BACKED: allLaunches.filter((x) => x.mode === "EVM_PERP_BACKED").length,
+    EVM_CLASSIC_REWARDS: allLaunches.filter((x) => x.mode === "EVM_CLASSIC_REWARDS").length,
   };
 
   const presetLabel = fmtQuickBuyAmount(quickPreset);
@@ -231,57 +228,47 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.07] bg-[#090a10] px-3 py-2">
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Category Filters first */}
-          {realm === "EVM" ? (
-            <div
-              role="tablist"
-              aria-label="EVM market filters"
-              className="flex flex-wrap items-center gap-1 text-[13px]"
-            >
-              {(
-                [
-                  { id: "ALL", label: "All Markets", dot: null },
-                  { id: "EVM_PERP_BACKED", label: "Perp-Backed", dot: "#3cffb2" },
-                  { id: "EVM_CLASSIC_REWARDS", label: "Spot Rewards", dot: "#45f3ff" },
-                ] as const
-              ).map((tab) => {
-                const active = evmFilter === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => onEvmFilterChange(tab.id)}
-                    className={`h-9 px-3 rounded-[3px] inline-flex items-center gap-1.5 transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer ${
-                      active
-                        ? "bg-white/[0.09] text-white font-medium"
-                        : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.03]"
-                    }`}
-                  >
-                    {tab.dot && (
-                      <span
-                        className="w-1.5 h-1.5 rounded-[1px]"
-                        style={{ backgroundColor: tab.dot }}
-                        aria-hidden="true"
-                      />
-                    )}
-                    <span>{tab.label}</span>
-                    <span className="font-mono text-[11.5px] text-[#6d7184] tabular-nums">
-                      {evmCounts[tab.id]}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="flex items-center gap-2 text-[13px] px-1">
-              <span className="w-1.5 h-1.5 rounded-[1px] bg-[#f5c95c]" aria-hidden="true" />
-              <span className="font-medium text-white">Lighter Core</span>
-              <span className="font-mono text-[11.5px] text-[#6d7184] tabular-nums">
-                {realmLaunches.length}
-              </span>
-            </div>
-          )}
+          <div
+            role="tablist"
+            aria-label="Launch market filters"
+            className="flex flex-wrap items-center gap-1 text-[13px]"
+          >
+            {(
+              [
+                { id: "ALL", label: "All Markets", dot: null },
+                { id: "EVM_PERP_BACKED", label: "Perp Backed", dot: "#3cffb2" },
+                { id: "EVM_CLASSIC_REWARDS", label: "Spot Rewards", dot: "#45f3ff" },
+              ] as const
+            ).map((tab) => {
+              const active = categoryFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => onCategoryFilterChange(tab.id)}
+                  className={`h-9 px-3 rounded-[3px] inline-flex items-center gap-1.5 transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer ${
+                    active
+                      ? "bg-white/[0.09] text-white font-medium"
+                      : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.03]"
+                  }`}
+                >
+                  {tab.dot && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-[1px]"
+                      style={{ backgroundColor: tab.dot }}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{tab.label}</span>
+                  <span className="font-mono text-[11.5px] text-[#6d7184] tabular-nums">
+                    {categoryCounts[tab.id]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
 
           <span className="h-4 w-px bg-white/[0.08] hidden sm:inline-block" />
 
@@ -561,8 +548,8 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
           <span className="font-mono text-[11px] uppercase tracking-widest text-[#7e8192]">
             {search.trim()
               ? "NO MATCHING MARKETS FOUND"
-              : realm === "CORE"
-                ? "NO LIGHTER CORE MARKETS YET"
+              : categoryFilter === "ALL"
+                ? "NO LAUNCHES YET"
                 : "NO MARKETS IN THIS CATEGORY YET"}
           </span>
           <div className="flex items-center gap-2 mt-1">
@@ -579,11 +566,7 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
                 type="button"
                 onClick={() =>
                   onOpenLaunch(
-                    realm === "CORE"
-                      ? "CORE_TICKER_LAUNCH"
-                      : evmFilter === "ALL"
-                        ? "EVM_PERP_BACKED"
-                        : evmFilter,
+                    categoryFilter === "ALL" ? "EVM_PERP_BACKED" : categoryFilter,
                   )
                 }
                 className="px-3 h-7 rounded-[2px] bg-[#45f3ff] hover:bg-[#6ef5ff] text-[#05060b] text-[12px] font-semibold cursor-pointer"
@@ -749,7 +732,7 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
             <thead>
               <tr className="text-[11px] uppercase tracking-[0.08em] text-[#6d7184] border-b border-white/[0.07] bg-[#0b0c13]/90 text-left">
                 <th className="py-2.5 pl-4 pr-3 font-medium">Market</th>
-                {realm === "EVM" && <th className="py-2.5 px-3 font-medium">Engine</th>}
+                <th className="py-2.5 px-3 font-medium">Engine</th>
                 <th className="py-2.5 px-3 font-medium" aria-label="Details" />
                 <th className="py-2.5 px-3 font-medium">24h Vol</th>
                 <th className="py-2.5 px-3 font-medium">Holders</th>
@@ -800,19 +783,17 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
                       </div>
                     </td>
 
-                    {realm === "EVM" && (
-                      <td className="py-4 px-3">
+                    <td className="py-4 px-3">
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-semibold tracking-[0.06em] border rounded-[2px] ${style.pillClass}`}
+                      >
                         <span
-                          className={`inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-semibold tracking-[0.06em] border rounded-[2px] ${style.pillClass}`}
-                        >
-                          <span
-                            className="w-1.5 h-1.5 rounded-[1px]"
-                            style={{ backgroundColor: style.color }}
-                          />
-                          {style.short}
-                        </span>
-                      </td>
-                    )}
+                          className="w-1.5 h-1.5 rounded-[1px]"
+                          style={{ backgroundColor: style.color }}
+                        />
+                        {style.short}
+                      </span>
+                    </td>
 
                     <td className="py-4 px-3">
                       <span className="text-[13px] text-[#d5d8e2] font-medium">{infoLabel}</span>

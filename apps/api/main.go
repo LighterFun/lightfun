@@ -46,6 +46,11 @@ func main() {
 	eng.StartReconcileLoop(ctx)
 
 	bot := NewBot(cfg, eng, lighter, hub)
+	lighter.AttachDiscoveryHooks(hub, func(newPerps []LighterPerpMarket, newSpots []LighterSpotMarket) {
+		if bot.emojis != nil {
+			bot.emojis.WarmNewMarkets(ctx, newPerps, newSpots)
+		}
+	})
 	bot.Start(ctx)
 	if bot.emojis != nil {
 		go bot.emojis.PrewarmWebAvatars(ctx, lighter)
