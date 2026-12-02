@@ -6,21 +6,26 @@ import {
   type LaunchMode,
   type LighterPerpMarket,
   type LighterSpotMarket,
-  type TickerAuction,
+  type VaultPoolStatus,
 } from "@lighter-pad/shared";
 import { api } from "../lib/api";
 import { fmtPct, fmtUsd } from "../lib/format";
+import { ensureWebTradingSession, hasTelegramWebAppAuth, personalSign } from "../lib/webWallet";
 import { DotMatrixIcon } from "./DotMatrixIcon";
 
 interface LaunchStudioProps {
   perps: LighterPerpMarket[];
   spots: LighterSpotMarket[];
   walletAddress: string | null;
+  isLiveCore?: boolean;
+  vaultPool?: VaultPoolStatus | null;
   initialMode?: LaunchMode;
-  preselectedAuction?: TickerAuction | null;
   onConnectWallet: () => void;
+  onOpenBridge?: () => void;
   onLaunched: (detail: LaunchDetail) => void;
 }
+
+type LiveLaunchMode = "EVM_PERP_BACKED" | "EVM_CLASSIC_REWARDS";
 
 const PERP_CATS = ["ALL", "CRYPTO", "PRE_IPO", "EQUITIES", "COMMODITIES", "FOREX"] as const;
 
@@ -28,31 +33,30 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
   perps,
   spots,
   walletAddress,
+  isLiveCore = true,
+  vaultPool = null,
   initialMode = "EVM_PERP_BACKED",
-  preselectedAuction = null,
   onConnectWallet,
+  onOpenBridge,
   onLaunched,
 }) => {
-  const [mode, setMode] = useState<LaunchMode>(
-    preselectedAuction ? "CORE_TICKER_LAUNCH" : initialMode,
+  const [mode, setMode] = useState<LiveLaunchMode>(
+    initialMode === "EVM_CLASSIC_REWARDS" ? "EVM_CLASSIC_REWARDS" : "EVM_PERP_BACKED",
   );
 
-  const [name, setName] = useState(
-    preselectedAuction ? `${preselectedAuction.ticker} Token` : "",
-  );
-  const [symbol, setSymbol] = useState(preselectedAuction ? preselectedAuction.ticker : "");
+  const [name, setName] = useState("");
+  const [symbol, setSymbol] = useState("");
   const [description, setDescription] = useState("");
   const [twitter, setTwitter] = useState("");
   const [website, setWebsite] = useState("");
-  const [initialBuyUsdc, setInitialBuyUsdc] = useState("250");
-  const [graduationTargetUsdc, setGraduationTargetUsdc] = useState("50000");
+  const [initialBuyUsdc, setInitialBuyUsdc] = useState("25");
 
   const [perpCat, setPerpCat] = useState<(typeof PERP_CATS)[number]>("ALL");
   const [perpSearch, setPerpSearch] = useState("");
   const [selectedPerpId, setSelectedPerpId] = useState<number>(() => {
     const preferred =
       perps.find((p) => p.symbol === "BTC") ||
-      perps.find((p) => p.symbol === "SPACEX") ||
+      perps.find((p) => p.symbol === "ETH") ||
       perps[0];
     return preferred?.marketId ?? 1;
   });
@@ -63,13 +67,6 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
     const lit = spots.find((s) => s.baseSymbol === "LIT") || spots[0];
     return lit?.baseSymbol ?? "USDC";
   });
-  const [rewardVenue, setRewardVenue] = useState<"LIGHTER_CORE" | "LIGHTER_EVM">("LIGHTER_EVM");
-
-  const [auctionBidUsdc, setAuctionBidUsdc] = useState(
-    preselectedAuction
-      ? String(preselectedAuction.paidPriceUsdc ?? preselectedAuction.currentPriceUsdc)
-      : "500",
-  );
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -79,7 +76,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
     return perps
       .filter((p) => (perpCat === "ALL" ? true : p.category === perpCat))
       .filter((p) => (q ? p.symbol.toLowerCase().includes(q) : true))
-      .slice(0, 60);
+      .slice(0, 80);
   }, [perps, perpCat, perpSearch]);
 
   const selectedPerp = useMemo(
@@ -93,6 +90,9 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
   );
 
   const fixedFees = useMemo(() => getFixedFeeSplit(mode), [mode]);
+  const creationFeeUsdc = vaultPool?.creationFeeUsdc ?? LAUNCH_CREATION_FEE_USDC;
+  const parsedInitialBuy = Math.max(0, Number(initialBuyUsdc) || 0);
+  const totalTransferUsdc = creationFeeUsdc + parsedInitialBuy;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -108,7 +108,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
     setSubmitting(true);
     setError(null);
     try {
-      const created = await api.createLaunch({
+      const payload = {
         mode,
         name: name.trim(),
         symbol: symbol.trim().toUpperCase(),
@@ -116,8 +116,8 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
         twitter: twitter.trim() || undefined,
         website: website.trim() || undefined,
         creatorAddress: walletAddress,
-        initialBuyUsdc: Math.max(0, Number(initialBuyUsdc) || 0),
-        graduationTargetUsdc: Math.max(5000, Number(graduationTargetUsdc) || 50000),
+        initialBuyUsdc: parsedInitialBuy,
+        graduationTargetUsdc: 50000,
         feeSplit: fixedFees,
         perpMarketId: mode === "EVM_PERP_BACKED" ? selectedPerp?.marketId : undefined,
         perpDirection,
@@ -126,13 +126,28 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
         profitRatchetPct: 0,
         rewardSpotMarketId: mode === "EVM_CLASSIC_REWARDS" ? (selectedSpot?.marketId ?? null) : undefined,
         rewardSymbol: mode === "EVM_CLASSIC_REWARDS" ? selectedRewardSymbol : undefined,
-        rewardVenue: mode === "EVM_CLASSIC_REWARDS" ? rewardVenue : undefined,
-        auctionId: mode === "CORE_TICKER_LAUNCH" ? preselectedAuction?.id : undefined,
-        auctionBidUsdc: mode === "CORE_TICKER_LAUNCH" ? Number(auctionBidUsdc) || 0 : undefined,
-      });
+        rewardVenue: mode === "EVM_CLASSIC_REWARDS" ? ("LIGHTER_CORE" as const) : undefined,
+      };
+
+      let created: LaunchDetail;
+      if (isLiveCore && !hasTelegramWebAppAuth()) {
+        await ensureWebTradingSession(walletAddress);
+        const prep = await api.prepareLaunch(payload);
+        const l1Sig = await personalSign(walletAddress, prep.l1SignatureBody);
+        created = await api.submitSignedLaunch({
+          intentId: prep.intentId,
+          l1Sig,
+        });
+      } else {
+        created = await api.createLaunch(payload);
+      }
       onLaunched(created);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Deploy failed");
+      const msg = err instanceof Error ? err.message : "Deploy failed";
+      setError(msg);
+      if (onOpenBridge && msg.toLowerCase().includes("deposit")) {
+        onOpenBridge();
+      }
     } finally {
       setSubmitting(false);
     }
@@ -143,30 +158,23 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
       onSubmit={handleSubmit}
       className="bg-[#0b0c12] border border-white/[0.07] divide-y divide-white/[0.07]"
     >
-      {/* Fused Mode Switcher Header */}
-      <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-white/[0.07]">
+      {/* Clean 2-Mode Switcher Header (Live Lighter Core Architectures Only) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-white/[0.07]">
         {(
           [
             {
               id: "EVM_PERP_BACKED",
               title: "Backed by Perps",
-              sub: "Lighter EVM · Core Interop",
+              sub: "Lighter Core · 24h Perp Cycles & 0% Buyback",
               variant: "perp" as const,
               accent: "#3cffb2",
             },
             {
               id: "EVM_CLASSIC_REWARDS",
               title: "Spot Holder Rewards",
-              sub: "Lighter EVM · 1h Airdrops",
+              sub: "Lighter Core · 1h Automatic Spot Airdrops",
               variant: "rewards" as const,
               accent: "#45f3ff",
-            },
-            {
-              id: "CORE_TICKER_LAUNCH",
-              title: "Core Ticker Spot",
-              sub: "Lighter Core · HIP-1 Style",
-              variant: "core" as const,
-              accent: "#f5c95c",
             },
           ] as const
         ).map((item) => {
@@ -206,7 +214,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="SpaceX Turbo"
+                  placeholder="Bitcoin Turbo"
                   required
                   className="w-full px-2.5 h-9 bg-white/[0.04] border border-white/[0.08] focus:border-white/25 rounded-[3px] outline-none font-mono text-xs text-white"
                 />
@@ -218,7 +226,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                   onChange={(e) =>
                     setSymbol(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""))
                   }
-                  placeholder="SPACEX5X"
+                  placeholder="BTC5X"
                   maxLength={12}
                   required
                   className="w-full px-2.5 h-9 bg-white/[0.04] border border-white/[0.08] focus:border-white/25 rounded-[3px] outline-none font-mono text-xs text-white uppercase"
@@ -232,6 +240,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                 <input
                   type="number"
                   min={0}
+                  step="any"
                   value={initialBuyUsdc}
                   onChange={(e) => setInitialBuyUsdc(e.target.value)}
                   className="w-full px-2.5 h-9 bg-white/[0.04] border border-white/[0.08] focus:border-white/25 rounded-[3px] outline-none font-mono text-xs text-white tabular-nums"
@@ -288,7 +297,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                 <input
                   value={perpSearch}
                   onChange={(e) => setPerpSearch(e.target.value)}
-                  placeholder="Search BTC, SPACEX, XAU, TSLA..."
+                  placeholder="Search BTC, ETH, XAU, TSLA..."
                   className="px-2.5 h-7 bg-white/[0.04] border border-white/[0.08] rounded-[3px] outline-none font-mono text-[11px] text-white w-52"
                 />
               </div>
@@ -377,41 +386,21 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
           {mode === "EVM_CLASSIC_REWARDS" && (
             <div className="p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-[11px] text-[#7e8192]">Spot Holder Reward Asset</div>
-                <div className="inline-flex items-center bg-[#06060c] border border-white/[0.08] rounded-[2px] p-0.5 font-mono text-[10px]">
-                  <button
-                    type="button"
-                    onClick={() => setRewardVenue("LIGHTER_EVM")}
-                    className={`px-2 py-0.5 rounded-[2px] cursor-pointer transition-colors ${
-                      rewardVenue === "LIGHTER_EVM"
-                        ? "bg-white/[0.12] text-white font-semibold"
-                        : "text-[#7e8192] hover:text-white"
-                    }`}
-                  >
-                    Lighter EVM
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRewardVenue("LIGHTER_CORE")}
-                    className={`px-2 py-0.5 rounded-[2px] cursor-pointer transition-colors ${
-                      rewardVenue === "LIGHTER_CORE"
-                        ? "bg-white/[0.12] text-white font-semibold"
-                        : "text-[#7e8192] hover:text-white"
-                    }`}
-                  >
-                    Lighter Core
-                  </button>
+                <div className="text-[11px] text-[#7e8192]">
+                  Spot Holder Reward Asset (Lighter Core Mainnet)
                 </div>
+                <span className="font-mono text-[10px] text-[#3cffb2]">
+                  Live Lighter Spot Markets
+                </span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                 {[
                   ...spots.map((s) => ({
                     symbol: s.baseSymbol,
                     price: fmtUsd(s.lastTradePrice),
-                    venueLabel: s.venue === "LIGHTER_EVM" ? "Lighter EVM" : "Lighter Core",
+                    sub: s.symbol,
                   })),
-                  { symbol: "USDC", price: "$1.00", venueLabel: "Lighter EVM" },
-                  { symbol: "NONE", price: "Off", venueLabel: "" },
+                  { symbol: "USDC", price: "$1.00", sub: "Native USDC" },
                 ].map((opt) => (
                   <button
                     key={opt.symbol}
@@ -425,43 +414,11 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                   >
                     <div className="flex items-center justify-between gap-1">
                       <span className="text-xs font-semibold text-white">{opt.symbol}</span>
-                      {opt.venueLabel && (
-                        <span className="text-[9px] text-[#7e8192]">{opt.venueLabel}</span>
-                      )}
+                      <span className="text-[9px] text-[#7e8192]">{opt.sub}</span>
                     </div>
                     <div className="text-[10px] text-[#7e8192] mt-0.5">{opt.price}</div>
                   </button>
                 ))}
-              </div>
-            </div>
-          )}
-
-          {mode === "CORE_TICKER_LAUNCH" && (
-            <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-[11px] text-[#7e8192] mb-1">
-                  Ticker Auction Bid (USDC)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={auctionBidUsdc}
-                  onChange={(e) => setAuctionBidUsdc(e.target.value)}
-                  className="w-full px-2.5 h-9 bg-white/[0.04] border border-white/[0.08] rounded-[3px] outline-none font-mono text-xs text-white tabular-nums"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-[#7e8192] mb-1">
-                  Graduation Target (USDC)
-                </label>
-                <input
-                  type="number"
-                  min={5000}
-                  step={5000}
-                  value={graduationTargetUsdc}
-                  onChange={(e) => setGraduationTargetUsdc(e.target.value)}
-                  className="w-full px-2.5 h-9 bg-white/[0.04] border border-white/[0.08] rounded-[3px] outline-none font-mono text-xs text-white tabular-nums"
-                />
               </div>
             </div>
           )}
@@ -473,17 +430,13 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
               <span className="text-white font-semibold">1.00% USDC</span>
             </div>
             <div className="text-[#b4b7c5]">
-              {mode === "CORE_TICKER_LAUNCH" ? (
-                <span>100% LightFun Treasury</span>
-              ) : (
-                <span>
-                  <span className="text-[#3cffb2]">80%</span>{" "}
-                  {mode === "EVM_PERP_BACKED"
-                    ? "Token Perp & 0%-Fee Buyback"
-                    : "1h Holder Rewards"}{" "}
-                  · <span className="text-white">20%</span> LightFun
-                </span>
-              )}
+              <span>
+                <span className="text-[#3cffb2]">80%</span>{" "}
+                {mode === "EVM_PERP_BACKED"
+                  ? "Token Perp & 0%-Fee Buyback"
+                  : "1h Holder Rewards"}{" "}
+                · <span className="text-white">20%</span> LightFun
+              </span>
             </div>
           </div>
         </div>
@@ -491,8 +444,19 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
         {/* Right: Clean Summary & Deploy */}
         <div className="lg:col-span-4 p-4 flex flex-col justify-between gap-4">
           <div className="space-y-2.5 font-mono text-[11px] tabular-nums">
-            <div className="text-xs text-white font-semibold pb-2 border-b border-white/[0.06]">
-              Summary
+            <div className="flex items-center justify-between pb-2 border-b border-white/[0.06]">
+              <span className="text-xs text-white font-semibold">Summary</span>
+              {isLiveCore && vaultPool && (
+                <span
+                  className={`text-[10px] px-1.5 py-0.5 rounded-[2px] border ${
+                    vaultPool.readyCount > 0
+                      ? "text-[#3cffb2] bg-[#3cffb2]/10 border-[#3cffb2]/30"
+                      : "text-[#f5c95c] bg-[#f5c95c]/10 border-[#f5c95c]/30"
+                  }`}
+                >
+                  Vault Pool: {vaultPool.readyCount} ready
+                </span>
+              )}
             </div>
             <div className="flex justify-between">
               <span className="text-[#7e8192]">Token</span>
@@ -501,8 +465,10 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-[#7e8192]">Mode</span>
-              <span className="text-[#45f3ff]">{mode.replace(/_/g, " ")}</span>
+              <span className="text-[#7e8192]">Architecture</span>
+              <span className="text-[#45f3ff]">
+                {mode === "EVM_PERP_BACKED" ? "Perp-Backed" : "Spot Rewards"}
+              </span>
             </div>
             {mode === "EVM_PERP_BACKED" && selectedPerp && (
               <>
@@ -528,9 +494,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                   <span className="text-[#7e8192]">Rewards</span>
                   <span className="text-[#45f3ff]">
                     {selectedRewardSymbol}{" "}
-                    <span className="text-[#7e8192]">
-                      ({rewardVenue === "LIGHTER_CORE" ? "Lighter Core" : "Lighter EVM"})
-                    </span>
+                    <span className="text-[#7e8192]">(Lighter Core)</span>
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -539,37 +503,32 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                 </div>
               </>
             )}
-            {mode === "CORE_TICKER_LAUNCH" && (
-              <div className="flex justify-between">
-                <span className="text-[#7e8192]">Spot Pair</span>
-                <span className="text-[#f5c95c]">{symbol || "TKN"}/USDC</span>
-              </div>
-            )}
             <div className="flex justify-between">
               <span className="text-[#7e8192]">Fee</span>
-              <span className="text-[#b4b7c5]">
-                {mode === "CORE_TICKER_LAUNCH"
-                  ? "1.00% (100% LightFun)"
-                  : "1.00% (80% Token / 20% LightFun)"}
-              </span>
+              <span className="text-[#b4b7c5]">1.00% (80% Token / 20% LightFun)</span>
             </div>
             <div className="flex justify-between">
               <span className="text-[#7e8192]">Vault Creation Fee</span>
-              <span className="text-white">{fmtUsd(LAUNCH_CREATION_FEE_USDC)}</span>
+              <span className="text-white">{fmtUsd(creationFeeUsdc)}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-[#7e8192]">Initial Buy</span>
-              <span className="text-white">{fmtUsd(Number(initialBuyUsdc) || 0)}</span>
+              <span className="text-white">{fmtUsd(parsedInitialBuy)}</span>
             </div>
             <div className="flex justify-between pt-1.5 border-t border-white/[0.06]">
               <span className="text-[#b4b7c5] font-semibold">Total (1 Transfer)</span>
               <span className="text-[#3cffb2] font-semibold">
-                {fmtUsd(LAUNCH_CREATION_FEE_USDC + Math.max(0, Number(initialBuyUsdc) || 0))}
+                {fmtUsd(totalTransferUsdc)}
               </span>
             </div>
             <div className="text-[10px] text-[#7e8192] leading-relaxed">
               Dedicated Lighter Core Master Vault + Strategy Subaccount · 100% verifiable on Lighter Explorer
             </div>
+            {isLiveCore && vaultPool && vaultPool.readyCount === 0 && (
+              <div className="p-2 rounded-[3px] border border-[#f5c95c]/30 bg-[#f5c95c]/10 text-[10.5px] text-[#f5c95c] leading-relaxed">
+                Vault pool has 0 pre-warmed accounts right now. Configure REFILL_PRIVATE_KEY or register a funded vault on the server to enable instant token launches.
+              </div>
+            )}
           </div>
 
           <button
@@ -580,7 +539,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
             {!walletAddress
               ? "Connect Wallet to Deploy"
               : submitting
-                ? "Deploying..."
+                ? "Sign & Deploying..."
                 : `Deploy ${symbol || "Token"}`}
           </button>
         </div>

@@ -372,15 +372,17 @@ type CreateLaunchInput struct {
 	AuctionID            string  `json:"auctionId"`
 	AuctionBidUsdc       float64 `json:"auctionBidUsdc"`
 	CallerTelegramID     int64   `json:"-"` // Set strictly by Telegram bot or HMAC-verified Mini App initData
+	VerifiedWebAddress   string  `json:"-"` // Set strictly by HMAC-verified X-LightFun-Session
 }
 
 type TradeRequestInput struct {
-	TraderAddress    string  `json:"traderAddress"`
-	Side             string  `json:"side"`
-	Amount           float64 `json:"amount"`
-	MaxSlippageBps   int     `json:"maxSlippageBps"`
-	IdempotencyKey   string  `json:"idempotencyKey,omitempty"`
-	CallerTelegramID int64   `json:"-"` // Set strictly by Telegram bot or HMAC-verified Mini App initData
+	TraderAddress      string  `json:"traderAddress"`
+	Side               string  `json:"side"`
+	Amount             float64 `json:"amount"`
+	MaxSlippageBps     int     `json:"maxSlippageBps"`
+	IdempotencyKey     string  `json:"idempotencyKey,omitempty"`
+	CallerTelegramID   int64   `json:"-"` // Set strictly by Telegram bot or HMAC-verified Mini App initData
+	VerifiedWebAddress string  `json:"-"` // Set strictly by HMAC-verified X-LightFun-Session
 }
 
 type CreateAuctionInput struct {

@@ -619,15 +619,13 @@ func (b *Bot) renderLaunchModeStep() (string, [][]tgButton) {
 	lines := []string{
 		emojiTag(emojiLightFun) + " <b>Launch Studio</b>",
 		"",
-		"Select launch architecture:",
-		"<b>├</b> <b>Perp-Backed (LighterEVM)</b> — 80% of fees fund 24h Lighter Core perp cycles &amp; 0% Buyback &amp; Burn",
-		"<b>├</b> <b>Spot Rewards (LighterEVM)</b> — 80% of fees drop hourly to holders in USDC or any live Lighter Spot token",
-		"<b>└</b> <b>Lighter Core Ticker</b> — native spot ticker staged for Lighter Core",
+		"Select launch architecture (Lighter Core Mainnet):",
+		"<b>├</b> <b>Perp-Backed</b> — 80% of fees fund 24h Lighter Core perp cycles &amp; 0% Buyback &amp; Burn",
+		"<b>└</b> <b>Spot Rewards</b> — 80% of fees drop hourly to holders in USDC or any live Lighter Spot token",
 	}
 	kb := [][]tgButton{
-		{{Text: "Perp-Backed (LighterEVM)", Style: "primary", CallbackData: "lm:P"}},
-		{{Text: "Spot Rewards (LighterEVM)", Style: "primary", CallbackData: "lm:R"}},
-		{{Text: "Lighter Core Ticker", Style: "primary", CallbackData: "lm:C"}},
+		{{Text: "Perp-Backed", Style: "primary", CallbackData: "lm:P"}},
+		{{Text: "Spot Rewards", Style: "primary", CallbackData: "lm:R"}},
 		{{Text: "Back", CallbackData: "h"}, {Text: "Close", CallbackData: "del"}},
 	}
 	return strings.Join(lines, "\n"), kb
@@ -1070,15 +1068,14 @@ func (b *Bot) handleLaunchCallback(ctx context.Context, cb *tgCallbackQuery, u *
 			b.renderTo(ctx, chatID, msgID, body, kb)
 
 		case "R":
-			d := &launchDraft{Mode: "EVM_CLASSIC_REWARDS", RewardVenue: "LIGHTER_EVM", RewardSymbol: "USDC", InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}
+			d := &launchDraft{Mode: "EVM_CLASSIC_REWARDS", RewardVenue: "LIGHTER_CORE", RewardSymbol: "USDC", InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}
 			b.setSession(u.TelegramID, &userSession{Draft: d})
 			body, kb := b.renderLaunchRewardStep(0)
 			b.renderTo(ctx, chatID, msgID, body, kb)
 
-		case "C":
-			d := &launchDraft{Mode: "CORE_TICKER_LAUNCH", InitialBuy: MinLaunchInitialBuyUSDC, PanelMessageID: msgID}
-			b.setSession(u.TelegramID, &userSession{Draft: d})
-			b.editOrSendLaunchPanel(ctx, chatID, d, "")
+		default:
+			body, kb := b.renderLaunchModeStep()
+			b.renderTo(ctx, chatID, msgID, body, kb)
 		}
 
 	case "lpp": // Paginate Perp-Backed market picker

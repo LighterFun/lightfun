@@ -1,15 +1,17 @@
 import React, { useEffect, useState } from "react";
 import type { DepositIntentResult, DepositNetwork } from "@lighter-pad/shared";
-import { Check, Copy, X } from "lucide-react";
-import { api, type WalletOverviewResponse } from "../lib/api";
+import { Check, Copy, ExternalLink, X } from "lucide-react";
+import { api, type WebSessionStatus } from "../lib/api";
 import { fmtUsd, shortAddr } from "../lib/format";
+import { ensureWebTradingSession, hasTelegramWebAppAuth, personalSign } from "../lib/webWallet";
 import type { ToastKind } from "./ToastStack";
 
-type BridgeTab = "deposit" | "route" | "evm" | "withdraw";
+type BridgeTab = "deposit" | "route" | "withdraw";
 
 interface BridgeModalProps {
   open: boolean;
   walletAddress: string | null;
+  isLiveCore?: boolean;
   onClose: () => void;
   onConnectWallet: () => void;
   onToast: (text: string, kind?: ToastKind) => void;
@@ -18,6 +20,7 @@ interface BridgeModalProps {
 export const BridgeModal: React.FC<BridgeModalProps> = ({
   open,
   walletAddress,
+  isLiveCore = true,
   onClose,
   onConnectWallet,
   onToast,
@@ -27,9 +30,9 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
   const [selectedChain, setSelectedChain] = useState("42161");
   const [amount, setAmount] = useState("100");
   const [intent, setIntent] = useState<DepositIntentResult | null>(null);
-  const [wallet, setWallet] = useState<WalletOverviewResponse | null>(null);
+  const [sessionStatus, setSessionStatus] = useState<WebSessionStatus | null>(null);
   const [routeDir, setRouteDir] = useState<"PS" | "SP">("PS");
-  const [evmDir, setEvmDir] = useState<"CE" | "EC">("EC");
+  const [withdrawRoute, setWithdrawRoute] = useState<"PERPS" | "SPOT">("PERPS");
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -45,9 +48,16 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
       .catch(() => {});
     if (walletAddress) {
       api
-        .walletBalances(walletAddress)
-        .then(setWallet)
+        .webSessionStatus(walletAddress)
+        .then((st) => {
+          setSessionStatus(st);
+          if (st.availableUsdc <= 0.01 && st.spotUsdc > 0.01) {
+            setWithdrawRoute("SPOT");
+          }
+        })
         .catch(() => {});
+    } else {
+      setSessionStatus(null);
     }
   };
 
@@ -92,14 +102,37 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
       onConnectWallet();
       return;
     }
+    const amt = Number(amount) || 0;
+    if (amt <= 0) {
+      onToast("Enter a positive USDC amount", "err");
+      return;
+    }
     setBusy(true);
     try {
-      const res = await api.bridgeCoreRoute({
-        address: walletAddress,
-        fromRoute: routeDir === "PS" ? "PERPS" : "SPOT",
-        toRoute: routeDir === "PS" ? "SPOT" : "PERPS",
-        amountUsdc: Number(amount) || 0,
-      });
+      const fromRoute = routeDir === "PS" ? "PERPS" : "SPOT";
+      const toRoute = routeDir === "PS" ? "SPOT" : "PERPS";
+      let res: { txHash: string; executionMode: string; amountUsdc: number; feeUsdc: number };
+      if (isLiveCore && !hasTelegramWebAppAuth()) {
+        await ensureWebTradingSession(walletAddress);
+        const prep = await api.prepareCoreRoute({
+          address: walletAddress,
+          fromRoute,
+          toRoute,
+          amountUsdc: amt,
+        });
+        const l1Sig = await personalSign(walletAddress, prep.l1SignatureBody);
+        res = await api.submitSignedCoreRoute({
+          intentId: prep.intentId,
+          l1Sig,
+        });
+      } else {
+        res = await api.bridgeCoreRoute({
+          address: walletAddress,
+          fromRoute,
+          toRoute,
+          amountUsdc: amt,
+        });
+      }
       onToast(
         `Moved ${fmtUsd(res.amountUsdc)} ${routeDir === "PS" ? "Perps → Spot" : "Spot → Perps"}`,
         "ok",
@@ -112,38 +145,27 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
     }
   };
 
-  const handleEvmBridge = async () => {
-    if (!walletAddress) {
-      onConnectWallet();
-      return;
-    }
-    setBusy(true);
-    try {
-      const fromRealm = evmDir === "CE" ? "LIGHTER_CORE" : "LIGHTER_EVM";
-      const toRealm = evmDir === "CE" ? "LIGHTER_EVM" : "LIGHTER_CORE";
-      const res = await api.bridgeUsdc(walletAddress, fromRealm, toRealm, Number(amount) || 0);
-      setWallet(res.wallet);
-      onToast(`Bridged ${fmtUsd(Number(amount) || 0)} ${evmDir === "CE" ? "Core → EVM" : "EVM → Core"}`, "ok");
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "Bridge failed", "err");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleWithdrawL1 = async () => {
     if (!walletAddress) {
       onConnectWallet();
       return;
     }
+    const amt = Number(amount) || 0;
+    if (amt <= 0) {
+      onToast("Enter a positive USDC amount", "err");
+      return;
+    }
     setBusy(true);
     try {
+      if (isLiveCore && !hasTelegramWebAppAuth()) {
+        await ensureWebTradingSession(walletAddress);
+      }
       const res = await api.bridgeWithdrawL1({
         address: walletAddress,
-        route: "PERPS",
-        amountUsdc: Number(amount) || 0,
+        route: withdrawRoute,
+        amountUsdc: amt,
       });
-      onToast(`L1 Withdraw submitted (${shortAddr(res.txHash)})`, "ok");
+      onToast(`Withdraw submitted (${shortAddr(res.txHash)})`, "ok");
       loadState();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Withdraw failed", "err");
@@ -164,7 +186,7 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
         <div className="h-12 px-4 border-b border-white/[0.08] flex items-center justify-between">
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-[1px] bg-[#45f3ff]" />
-            <span className="font-semibold text-[14.5px]">Lighter Bridge &amp; Deposits</span>
+            <span className="font-semibold text-[14.5px]">Lighter Core Bridge</span>
           </div>
           <button
             type="button"
@@ -175,42 +197,52 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
           </button>
         </div>
 
-        {/* Live Balances Strip */}
-        {wallet && (
+        {/* Live Mainnet Balances Strip */}
+        {walletAddress && (
           <div className="grid grid-cols-2 gap-2 px-4 py-2.5 bg-[#06060c] border-b border-white/[0.07] font-mono text-[11.5px]">
             <div>
-              <div className="text-[#6d7184]">Lighter Core (Mainnet L2)</div>
-              <div className="text-white font-semibold mt-0.5">
-                {fmtUsd(wallet.lighterCore.totalCoreUsdc)}
-                {wallet.lighterCore.onChain.found && (
-                  <span className="text-[#3cffb2] ml-1.5">
-                    (Avail {fmtUsd(wallet.lighterCore.tradingUsdc)})
+              <div className="text-[#6d7184] flex items-center gap-1.5">
+                <span>Lighter Perps</span>
+                {sessionStatus?.accountFound && sessionStatus.explorerUrl && (
+                  <a
+                    href={sessionStatus.explorerUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-0.5 text-[#3cffb2] hover:underline"
+                  >
+                    #{sessionStatus.accountIndex}
+                    <ExternalLink className="w-2.5 h-2.5" />
+                  </a>
+                )}
+              </div>
+              <div className="text-white font-semibold mt-0.5 tabular-nums">
+                {fmtUsd(sessionStatus?.availableUsdc ?? 0)}
+                {sessionStatus?.accountFound && (
+                  <span className="text-[#7e8192] font-normal ml-1.5">
+                    (Total {fmtUsd(sessionStatus.totalAssetValue)})
                   </span>
                 )}
               </div>
             </div>
             <div>
-              <div className="text-[#6d7184]">Lighter EVM (Devnet)</div>
-              <div className="text-white font-semibold mt-0.5">
-                {fmtUsd(wallet.lighterEvm.totalEvmUsdc)}
-                {wallet.lighterEvm.onChain.reachable && (
-                  <span className="text-[#45f3ff] ml-1.5">
-                    ({wallet.lighterEvm.onChain.eth.toFixed(3)} ETH)
-                  </span>
+              <div className="text-[#6d7184]">Lighter Spot USDC</div>
+              <div className="text-white font-semibold mt-0.5 tabular-nums">
+                {fmtUsd(sessionStatus?.spotUsdc ?? 0)}
+                {sessionStatus && !sessionStatus.accountFound && (
+                  <span className="text-[#f5c95c] font-normal ml-1.5">Unfunded</span>
                 )}
               </div>
             </div>
           </div>
         )}
 
-        {/* Tabs */}
-        <div className="grid grid-cols-4 border-b border-white/[0.07] font-mono text-[11.5px]">
+        {/* Clean 3 Real Tabs */}
+        <div className="grid grid-cols-3 border-b border-white/[0.07] font-mono text-[11.5px]">
           {(
             [
               { id: "deposit", label: "Deposit" },
               { id: "route", label: "Perps ⇄ Spot" },
-              { id: "evm", label: "Core ⇄ EVM" },
-              { id: "withdraw", label: "Withdraw L1" },
+              { id: "withdraw", label: "Withdraw" },
             ] as const
           ).map((t) => (
             <button
@@ -232,7 +264,9 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
           {tab === "deposit" && (
             <>
               <div className="space-y-1.5">
-                <label className="text-[11px] font-mono text-[#7e8192]">Source Network (Free Lighter Intent)</label>
+                <label className="text-[11px] font-mono text-[#7e8192]">
+                  Select source chain
+                </label>
                 <div className="grid grid-cols-2 gap-1.5">
                   {networks.map((n) => (
                     <button
@@ -255,12 +289,14 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="text-[11px] font-mono text-[#7e8192]">Planned USDC Deposit (Min $5)</label>
+                <label className="text-[11px] font-mono text-[#7e8192]">
+                  Planned USDC Deposit (Min $5)
+                </label>
                 <input
                   type="number"
                   value={amount}
                   onChange={(e) => setAmount(e.target.value)}
-                  className="w-full h-10 px-3 rounded-[3px] bg-[#06060c] border border-white/[0.1] outline-none font-mono text-[13px] text-white"
+                  className="w-full h-10 px-3 rounded-[3px] bg-[#06060c] border border-white/[0.1] outline-none font-mono text-[13px] text-white tabular-nums"
                 />
               </div>
 
@@ -278,7 +314,11 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
                       onClick={() => copyAddr(intent.intentAddress)}
                       className="shrink-0 p-1.5 rounded-[2px] bg-white/[0.08] hover:bg-white/[0.15] cursor-pointer"
                     >
-                      {copied ? <Check className="w-3.5 h-3.5 text-[#3cffb2]" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copied ? (
+                        <Check className="w-3.5 h-3.5 text-[#3cffb2]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
                     </button>
                   </div>
                   <p className="text-[11.5px] text-[#8a8f9e]">{intent.note}</p>
@@ -327,7 +367,7 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 placeholder="USDC amount"
-                className="w-full h-10 px-3 rounded-[3px] bg-[#06060c] border border-white/[0.1] outline-none font-mono text-[13px] text-white"
+                className="w-full h-10 px-3 rounded-[3px] bg-[#06060c] border border-white/[0.1] outline-none font-mono text-[13px] text-white tabular-nums"
               />
               <button
                 type="button"
@@ -335,67 +375,48 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
                 onClick={handleCoreRoute}
                 className="w-full h-10 rounded-[3px] bg-[#45f3ff] hover:bg-[#6ef5ff] text-[#05060b] font-mono text-[12.5px] font-bold cursor-pointer disabled:opacity-50"
               >
-                {busy ? "Transferring..." : "Transfer on Lighter Core"}
-              </button>
-            </>
-          )}
-
-          {tab === "evm" && (
-            <>
-              <div className="grid grid-cols-2 gap-1.5 font-mono text-[12px]">
-                <button
-                  type="button"
-                  onClick={() => setEvmDir("EC")}
-                  className={`h-9 rounded-[3px] border cursor-pointer ${
-                    evmDir === "EC"
-                      ? "bg-[#45f3ff]/12 border-[#45f3ff]/45 text-white"
-                      : "bg-[#06060c] border-white/[0.08] text-[#8a8f9e]"
-                  }`}
-                >
-                  Lighter EVM → Core
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEvmDir("CE")}
-                  className={`h-9 rounded-[3px] border cursor-pointer ${
-                    evmDir === "CE"
-                      ? "bg-[#45f3ff]/12 border-[#45f3ff]/45 text-white"
-                      : "bg-[#06060c] border-white/[0.08] text-[#8a8f9e]"
-                  }`}
-                >
-                  Lighter Core → EVM
-                </button>
-              </div>
-              <input
-                type="number"
-                value={amount}
-                onChange={(e) => setAmount(e.target.value)}
-                placeholder="USDC amount"
-                className="w-full h-10 px-3 rounded-[3px] bg-[#06060c] border border-white/[0.1] outline-none font-mono text-[13px] text-white"
-              />
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleEvmBridge}
-                className="w-full h-10 rounded-[3px] bg-[#45f3ff] hover:bg-[#6ef5ff] text-[#05060b] font-mono text-[12.5px] font-bold cursor-pointer disabled:opacity-50"
-              >
-                {busy ? "Submitting..." : "Bridge On-Chain USDC"}
+                {busy ? "Sign & Transferring..." : "Transfer on Lighter Core"}
               </button>
             </>
           )}
 
           {tab === "withdraw" && (
             <>
+              <div className="grid grid-cols-2 gap-1.5 font-mono text-[12px]">
+                <button
+                  type="button"
+                  onClick={() => setWithdrawRoute("PERPS")}
+                  className={`h-9 rounded-[3px] border cursor-pointer ${
+                    withdrawRoute === "PERPS"
+                      ? "bg-[#45f3ff]/12 border-[#45f3ff]/45 text-white"
+                      : "bg-[#06060c] border-white/[0.08] text-[#8a8f9e]"
+                  }`}
+                >
+                  Perps ({fmtUsd(sessionStatus?.availableUsdc ?? 0)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWithdrawRoute("SPOT")}
+                  className={`h-9 rounded-[3px] border cursor-pointer ${
+                    withdrawRoute === "SPOT"
+                      ? "bg-[#45f3ff]/12 border-[#45f3ff]/45 text-white"
+                      : "bg-[#06060c] border-white/[0.08] text-[#8a8f9e]"
+                  }`}
+                >
+                  Spot ({fmtUsd(sessionStatus?.spotUsdc ?? 0)})
+                </button>
+              </div>
               <p className="text-[12px] text-[#8a8f9e]">
-                Submit a signed L2 withdrawal from your Lighter Core Mainnet account back to your L1
-                Ethereum address ({walletAddress ? shortAddr(walletAddress) : "connect wallet"}).
+                You are bridging out from Lighter{" "}
+                {withdrawRoute === "SPOT" ? "Spot" : "Perps"} to Ethereum (
+                {walletAddress ? shortAddr(walletAddress) : "connect wallet"}).
               </p>
               <input
                 type="number"
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 placeholder="USDC amount"
-                className="w-full h-10 px-3 rounded-[3px] bg-[#06060c] border border-white/[0.1] outline-none font-mono text-[13px] text-white"
+                className="w-full h-10 px-3 rounded-[3px] bg-[#06060c] border border-white/[0.1] outline-none font-mono text-[13px] text-white tabular-nums"
               />
               <button
                 type="button"
@@ -403,7 +424,7 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
                 onClick={handleWithdrawL1}
                 className="w-full h-10 rounded-[3px] bg-[#ff335c] hover:bg-[#ff4b70] text-white font-mono text-[12.5px] font-bold cursor-pointer disabled:opacity-50"
               >
-                {busy ? "Submitting..." : "Withdraw to Ethereum L1"}
+                {busy ? "Submitting..." : "Withdraw to Ethereum"}
               </button>
             </>
           )}

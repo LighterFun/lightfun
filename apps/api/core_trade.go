@@ -38,9 +38,10 @@ type CoreOrderInput struct {
 	SizeBase         float64 `json:"sizeBase"`   // Optional explicit base amount (e.g. SPOT SELL or Close)
 	Price            float64 `json:"price"`      // Optional limit price
 	Leverage         float64 `json:"leverage"`       // 1..maxLev for PERP
-	ReduceOnly       bool    `json:"reduceOnly"`
-	MaxSlippageBps   int     `json:"maxSlippageBps"` // 100..5000 bps (default 1000 = 10%)
-	CallerTelegramID int64   `json:"-"`              // Set strictly by Telegram bot or HMAC-verified Mini App initData
+	ReduceOnly         bool    `json:"reduceOnly"`
+	MaxSlippageBps     int     `json:"maxSlippageBps"` // 100..5000 bps (default 1000 = 10%)
+	CallerTelegramID   int64   `json:"-"`              // Set strictly by Telegram bot or HMAC-verified Mini App initData
+	VerifiedWebAddress string  `json:"-"`              // Set strictly by HMAC-verified X-LightFun-Session
 }
 
 func computeCoreIOCLimitPrice(refPrice float64, isAsk uint8, maxSlippageBps int, priceDec int) float64 {
@@ -439,14 +440,21 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 		return nil, errors.New("minimum order notional is $1")
 	}
 
-	// Attempt real on-chain Lighter Core execution strictly for the verified Telegram owner of this managed wallet.
+	// Attempt real on-chain Lighter Core execution for either:
+	//  1. Verified Telegram managed wallet (API key #3), OR
+	//  2. Verified non-custodial Web browser session (API key #5 via X-LightFun-Session).
 	l1Priv, keyErr := e.lookupManagedL1PrivateKeyForUser(in.CallerTelegramID, in.Address)
 	if errors.Is(keyErr, ErrVaultLocked) {
 		return nil, ErrVaultLocked
 	}
 	hasManagedKey := keyErr == nil && l1Priv != ""
+	hasWebSession := !hasManagedKey && in.VerifiedWebAddress != "" &&
+		strings.EqualFold(in.VerifiedWebAddress, in.Address) &&
+		e.hasRegisteredWebSessionKey(in.Address)
+	hasLiveAuth := hasManagedKey || hasWebSession
+
 	snap := e.lighter.FetchCoreAccount(ctx, in.Address)
-	canLiveExec := hasManagedKey && snap.Found && snap.Source == "MAINNET_CORE" && snap.AccountIndex > 0 &&
+	canLiveExec := hasLiveAuth && snap.Found && snap.Source == "MAINNET_CORE" && snap.AccountIndex > 0 &&
 		((kind == "PERP" && (snap.AvailableUsdc >= marginUsd || in.ReduceOnly)) ||
 			(kind == "SPOT" && ((side == "BUY" && snap.TotalAssetValue >= notionalUsd) || (side == "SELL" && e.spotAssetBalance(snap, spot.BaseSymbol) >= sizeBase*0.99))))
 
@@ -462,8 +470,8 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 	}
 
 	if !e.cfg.AllowPaperTrading {
-		if !hasManagedKey {
-			return nil, errors.New("live Lighter Core trading requires a verified Telegram managed wallet (trade in @LightFun_Bot or Telegram Mini App)")
+		if !hasLiveAuth {
+			return nil, errors.New("click Enable Trading in the header to authorize Lighter Core execution (or trade in @LightFun_Bot)")
 		}
 		if !snap.Found || snap.Source != "MAINNET_CORE" || snap.AccountIndex <= 0 {
 			return nil, errors.New("Lighter Mainnet account not funded yet — deposit USDC via Bridge -> Deposit")
@@ -504,17 +512,28 @@ func (e *Engine) executeLiveLighterOrder(
 	sizeBase, refPrice, notionalUsd float64,
 	sizeDec, priceDec int,
 ) (*CoreOrderRecord, error) {
-	txClient, _, err := e.buildTxClient(ctx, in.Address, l1Priv, snap.AccountIndex)
+	var txClient *lighterclient.TxClient
+	var err error
+	if l1Priv != "" {
+		txClient, _, err = e.buildTxClient(ctx, in.Address, l1Priv, snap.AccountIndex)
+	} else {
+		txClient, _, err = e.buildWebTxClient(ctx, in.Address, snap.AccountIndex)
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	// Auto-route USDC between Perps (0) and Spot (1) if trading Spot BUY using Perps collateral (Chainzy Unified UX)
+	// Auto-route USDC between Perps (0) and Spot (1) if trading Spot BUY using Perps collateral.
+	// Managed Telegram wallets auto-sign L2Transfer; non-custodial web users move funds via Bridge -> Perps <-> Spot.
 	if kind == "SPOT" && side == "BUY" {
 		spotUsdc := e.spotAssetBalance(snap, "USDC")
 		if spotUsdc < notionalUsd && snap.AvailableUsdc >= (notionalUsd-spotUsdc) {
-			need := math.Ceil((notionalUsd-spotUsdc)*100) / 100
-			_, _ = e.TransferCoreRouteForUser(ctx, in.CallerTelegramID, in.Address, "PERPS", "SPOT", need)
+			if l1Priv != "" {
+				need := math.Ceil((notionalUsd-spotUsdc)*100) / 100
+				_, _ = e.TransferCoreRouteForUser(ctx, in.CallerTelegramID, in.Address, "PERPS", "SPOT", need)
+			} else if snap.AccountTradingMode != 1 {
+				return nil, fmt.Errorf("insufficient Spot USDC ($%.2f available, need $%.2f) — move USDC from Perps to Spot in Bridge", spotUsdc, notionalUsd)
+			}
 		}
 	}
 
@@ -814,6 +833,10 @@ func (e *Engine) CloseCorePosition(ctx context.Context, address string, marketID
 }
 
 func (e *Engine) CloseCorePositionForUser(ctx context.Context, callerTgID int64, address string, marketID int, marketKind string, pct float64) (*CoreOrderRecord, error) {
+	return e.CloseCorePositionForCaller(ctx, callerTgID, "", address, marketID, marketKind, pct)
+}
+
+func (e *Engine) CloseCorePositionForCaller(ctx context.Context, callerTgID int64, verifiedWebAddr, address string, marketID int, marketKind string, pct float64) (*CoreOrderRecord, error) {
 	if pct <= 0 || pct > 100 {
 		pct = 100
 	}
@@ -832,14 +855,15 @@ func (e *Engine) CloseCorePositionForUser(ctx context.Context, callerTgID int64,
 		for _, h := range port.SpotHoldings {
 			if h.MarketID == marketID && h.SizeBase > 1e-10 {
 				return e.PlaceCoreOrder(ctx, CoreOrderInput{
-					Address:          address,
-					MarketID:         marketID,
-					MarketKind:       "SPOT",
-					Side:             "SELL",
-					OrderType:        "MARKET",
-					SizeBase:         h.SizeBase * (pct / 100.0),
-					MaxSlippageBps:   slipBps,
-					CallerTelegramID: callerTgID,
+					Address:            address,
+					MarketID:           marketID,
+					MarketKind:         "SPOT",
+					Side:               "SELL",
+					OrderType:          "MARKET",
+					SizeBase:           h.SizeBase * (pct / 100.0),
+					MaxSlippageBps:     slipBps,
+					CallerTelegramID:   callerTgID,
+					VerifiedWebAddress: verifiedWebAddr,
 				})
 			}
 		}
@@ -852,16 +876,17 @@ func (e *Engine) CloseCorePositionForUser(ctx context.Context, callerTgID int64,
 				closeSide = "LONG"
 			}
 			return e.PlaceCoreOrder(ctx, CoreOrderInput{
-				Address:          address,
-				MarketID:         marketID,
-				MarketKind:       "PERP",
-				Side:             closeSide,
-				OrderType:        "MARKET",
-				SizeBase:         p.SizeBase * (pct / 100.0),
-				Leverage:         p.Leverage,
-				ReduceOnly:       true,
-				MaxSlippageBps:   slipBps,
-				CallerTelegramID: callerTgID,
+				Address:            address,
+				MarketID:           marketID,
+				MarketKind:         "PERP",
+				Side:               closeSide,
+				OrderType:          "MARKET",
+				SizeBase:           p.SizeBase * (pct / 100.0),
+				Leverage:           p.Leverage,
+				ReduceOnly:         true,
+				MaxSlippageBps:     slipBps,
+				CallerTelegramID:   callerTgID,
+				VerifiedWebAddress: verifiedWebAddr,
 			})
 		}
 	}

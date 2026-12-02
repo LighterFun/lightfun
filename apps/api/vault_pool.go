@@ -177,11 +177,107 @@ func (m *VaultPoolManager) Status() VaultPoolStatus {
 	return st
 }
 
+// releaseExpiredReservedVaults returns stale web-launch vault reservations (>6m old) back to READY.
+func (m *VaultPoolManager) releaseExpiredReservedVaults() {
+	if m.db == nil {
+		return
+	}
+	cutoff := time.Now().Add(-6 * time.Minute).UnixMilli()
+	_, _ = m.db.Exec(`
+		UPDATE token_vault_pool SET status='READY', assigned_launch_id='', updated_at=?
+		WHERE status='RESERVED' AND updated_at < ?
+	`, time.Now().UnixMilli(), cutoff)
+}
+
+// ReserveReadyVault temporarily reserves one READY Master+Subaccount vault pair for a pending web launch signature.
+func (m *VaultPoolManager) ReserveReadyVault(holdID string) (*TokenVault, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.releaseExpiredReservedVaults()
+
+	tx, err := m.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var v TokenVault
+	err = tx.QueryRow(`
+		SELECT id, master_address, master_account_index, subaccount_index,
+		       master_api_key_index, sub_api_key_index, activation_chain_id, activation_tx_hash,
+		       status, assigned_launch_id, error_msg, created_at, updated_at
+		FROM token_vault_pool
+		WHERE status='READY' AND assigned_launch_id='' AND master_account_index > 0 AND subaccount_index > 0
+		ORDER BY created_at ASC LIMIT 1
+	`).Scan(
+		&v.ID, &v.MasterAddress, &v.MasterAccountIndex, &v.SubaccountIndex,
+		&v.MasterAPIKeyIndex, &v.SubAPIKeyIndex, &v.ActivationChainID, &v.ActivationTxHash,
+		&v.Status, &v.AssignedLaunchID, &v.ErrorMsg, &v.CreatedAt, &v.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		m.TriggerRefill()
+		return nil, errors.New("token vault pool has 0 ready Master+Subaccount vaults right now — configure REFILL_PRIVATE_KEY or register a vault")
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UnixMilli()
+	res, err := tx.Exec(`
+		UPDATE token_vault_pool SET status='RESERVED', assigned_launch_id=?, updated_at=?
+		WHERE id=? AND status='READY' AND assigned_launch_id=''
+	`, holdID, now, v.ID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errors.New("vault already claimed; retry")
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	v.Status = "RESERVED"
+	v.AssignedLaunchID = holdID
+	v.UpdatedAt = now
+	return &v, nil
+}
+
+// CommitReservedVault promotes a reserved vault to ASSIGNED once the user's L2Transfer succeeds on Lighter Core.
+func (m *VaultPoolManager) CommitReservedVault(vaultID, holdID, launchID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UnixMilli()
+	res, err := m.db.Exec(`
+		UPDATE token_vault_pool SET status='ASSIGNED', assigned_launch_id=?, updated_at=?
+		WHERE id=? AND status='RESERVED' AND assigned_launch_id=?
+	`, launchID, now, vaultID, holdID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("reserved vault no longer available")
+	}
+	m.TriggerRefill()
+	return nil
+}
+
+// ReleaseReservedVault returns a reserved vault back to READY when a user cancels or signature fails.
+func (m *VaultPoolManager) ReleaseReservedVault(vaultID, holdID string) {
+	if strings.TrimSpace(vaultID) == "" || m.db == nil {
+		return
+	}
+	_, _ = m.db.Exec(`
+		UPDATE token_vault_pool SET status='READY', assigned_launch_id='', updated_at=?
+		WHERE id=? AND status='RESERVED' AND assigned_launch_id=?
+	`, time.Now().UnixMilli(), vaultID, holdID)
+}
+
 // AcquireReadyVault atomically pops a pre-warmed READY Master+Subaccount vault pair for a new token launch
 // and immediately triggers background refill so the buffer returns to VaultPoolTarget (default 5).
 func (m *VaultPoolManager) AcquireReadyVault(launchID string) (*TokenVault, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.releaseExpiredReservedVaults()
 
 	tx, err := m.db.Begin()
 	if err != nil {
@@ -308,6 +404,7 @@ func (m *VaultPoolManager) tick(ctx context.Context) {
 	if m.db == nil || m.cfg.AllowPaperTrading {
 		return
 	}
+	m.releaseExpiredReservedVaults()
 	m.finalizePendingVaults(ctx)
 
 	if m.cfg.RefillPrivateKey == "" || m.cfg.RefillRPCURL == "" {

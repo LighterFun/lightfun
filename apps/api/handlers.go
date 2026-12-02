@@ -334,6 +334,53 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		writeJSON(w, http.StatusOK, map[string]any{"marketId": mid, "resolution": res, "candles": candles})
 	})
 
+	// --- Non-Custodial Web Wallet Trading Sessions (Lighter Core API Key #5 + HMAC Session) ---
+
+	mux.HandleFunc("GET /api/web/session/status", func(w http.ResponseWriter, r *http.Request) {
+		addr := strings.TrimSpace(r.URL.Query().Get("address"))
+		verified := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		st, err := eng.GetWebSessionStatus(r.Context(), addr, verified)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+
+	mux.HandleFunc("POST /api/web/session/prepare", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Address string `json:"address"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		prep, err := eng.PrepareWebSessionAuth(r.Context(), body.Address)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, prep)
+	})
+
+	mux.HandleFunc("POST /api/web/session/verify", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			IntentID string `json:"intentId"`
+			Address  string `json:"address"`
+			L1Sig    string `json:"l1Sig"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		res, err := eng.VerifyWebSessionAuth(r.Context(), body.IntentID, body.Address, body.L1Sig)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
 	// --- Lighter Core Direct Trading (Perps & Spot) & Portfolio ---
 
 	mux.HandleFunc("POST /api/core/order", func(w http.ResponseWriter, r *http.Request) {
@@ -343,6 +390,7 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			return
 		}
 		in.CallerTelegramID = extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		in.VerifiedWebAddress = extractVerifiedWebAddress(r, cfg.WalletEncKey)
 		rec, err := eng.PlaceCoreOrder(r.Context(), in)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -364,7 +412,8 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			return
 		}
 		callerTgID := extractVerifiedTelegramID(r, cfg.TelegramBotToken)
-		rec, err := eng.CloseCorePositionForUser(r.Context(), callerTgID, body.Address, body.MarketID, body.MarketKind, body.Pct)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		rec, err := eng.CloseCorePositionForCaller(r.Context(), callerTgID, verifiedWebAddr, body.Address, body.MarketID, body.MarketKind, body.Pct)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -432,6 +481,44 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		writeJSON(w, http.StatusOK, res)
 	})
 
+	mux.HandleFunc("POST /api/bridge/core-route/prepare", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Address    string  `json:"address"`
+			FromRoute  string  `json:"fromRoute"`
+			ToRoute    string  `json:"toRoute"`
+			AmountUsdc float64 `json:"amountUsdc"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		prep, err := eng.PrepareWebCoreRoute(r.Context(), verifiedWebAddr, body.Address, body.FromRoute, body.ToRoute, body.AmountUsdc)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, prep)
+	})
+
+	mux.HandleFunc("POST /api/bridge/core-route/submit", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			IntentID string `json:"intentId"`
+			L1Sig    string `json:"l1Sig"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		res, err := eng.SubmitSignedWebCoreRoute(r.Context(), verifiedWebAddr, body.IntentID, body.L1Sig)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+
 	mux.HandleFunc("POST /api/bridge/withdraw-l1", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Address    string  `json:"address"`
@@ -443,7 +530,8 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			return
 		}
 		callerTgID := extractVerifiedTelegramID(r, cfg.TelegramBotToken)
-		txHash, mode, err := eng.WithdrawCoreToL1ForUser(r.Context(), callerTgID, body.Address, body.Route, body.AmountUsdc)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		txHash, mode, err := eng.WithdrawCoreToL1ForCaller(r.Context(), callerTgID, verifiedWebAddr, body.Address, body.Route, body.AmountUsdc)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -468,7 +556,42 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			return
 		}
 		in.CallerTelegramID = extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		in.VerifiedWebAddress = extractVerifiedWebAddress(r, cfg.WalletEncKey)
 		detail, err := eng.CreateLaunch(in)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, detail)
+	})
+
+	mux.HandleFunc("POST /api/launches/prepare", func(w http.ResponseWriter, r *http.Request) {
+		var in CreateLaunchInput
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		in.CallerTelegramID = extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		in.VerifiedWebAddress = extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		prep, err := eng.PrepareWebLaunch(r.Context(), in)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, prep)
+	})
+
+	mux.HandleFunc("POST /api/launches/submit", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			IntentID string `json:"intentId"`
+			L1Sig    string `json:"l1Sig"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		detail, err := eng.SubmitSignedWebLaunch(r.Context(), verifiedWebAddr, body.IntentID, body.L1Sig)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -600,6 +723,7 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			return
 		}
 		in.CallerTelegramID = extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		in.VerifiedWebAddress = extractVerifiedWebAddress(r, cfg.WalletEncKey)
 		trade, launch, err := eng.ExecuteTrade(r.PathValue("id"), in)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -617,7 +741,8 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
-		prep, err := eng.PrepareWebBuy(r.Context(), r.PathValue("id"), body.TraderAddress, body.AmountUsdc)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		prep, err := eng.PrepareWebBuy(r.Context(), verifiedWebAddr, r.PathValue("id"), body.TraderAddress, body.AmountUsdc)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -635,7 +760,8 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
-		trade, launch, err := eng.SubmitSignedWebBuy(r.Context(), r.PathValue("id"), body.IntentID, body.L1Sig, body.SignedTxInfo)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		trade, launch, err := eng.SubmitSignedWebBuy(r.Context(), verifiedWebAddr, r.PathValue("id"), body.IntentID, body.L1Sig, body.SignedTxInfo)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -660,7 +786,9 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			writeErr(w, http.StatusBadRequest, "invalid JSON")
 			return
 		}
-		res, err := eng.ClaimRewards(r.PathValue("id"), body.HolderAddress)
+		callerTgID := extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		res, err := eng.ClaimRewardsForCaller(r.PathValue("id"), body.HolderAddress, callerTgID, verifiedWebAddr)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -903,7 +1031,7 @@ func withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Telegram-Init-Data")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Telegram-Init-Data, X-LightFun-Session")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return

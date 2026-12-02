@@ -115,6 +115,9 @@ type Engine struct {
 	vaults     *VaultPoolManager
 	settlement SettlementAdapter
 	webIntents *webIntentStore
+	webAuth    *webAuthIntentStore
+	webLaunch  *webLaunchIntentStore
+	webRoute   *webRouteIntentStore
 
 	mu          sync.Mutex
 	launchLocks sync.Map // map[string]*sync.Mutex for non-blocking per-token trade serialization
@@ -129,6 +132,9 @@ func NewEngine(cfg Config, db *sql.DB, lighter *LighterClient, hub *EventHub) *E
 		keyring:    NewUserVaultKeyring(),
 		vaults:     NewVaultPoolManager(cfg, db, lighter),
 		webIntents: newWebIntentStore(),
+		webAuth:    newWebAuthIntentStore(),
+		webLaunch:  newWebLaunchIntentStore(),
+		webRoute:   newWebRouteIntentStore(),
 	}
 	if cfg.AllowPaperTrading || strings.EqualFold(cfg.SettlementMode, "PAPER_SIM") {
 		e.settlement = PaperSettlementAdapter{}
@@ -361,6 +367,10 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 	if !validModes[in.Mode] {
 		return nil, errors.New("invalid launch mode")
 	}
+	settlementMode := e.settlement.Mode()
+	if settlementMode == "CORE_DIRECT" && in.Mode == "CORE_TICKER_LAUNCH" {
+		return nil, errors.New("Core Ticker launches are disabled in live mode — choose Perp-Backed or Spot Rewards")
+	}
 	in.Name = strings.TrimSpace(in.Name)
 	in.Symbol = cleanTicker(in.Symbol, 12)
 	if len(in.Name) < 2 || len(in.Symbol) < 2 {
@@ -369,6 +379,34 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 	if !evmAddrRe.MatchString(in.CreatorAddress) {
 		return nil, errors.New("valid 0x creatorAddress required")
 	}
+
+	id := uid("lnch")
+	var assignedVault *TokenVault
+	var createTxHash string
+
+	// In live CORE_DIRECT mode: atomically claim a pre-warmed Master+Subaccount vault pair from the pool
+	// and execute ONE single L2Transfer of (CreationFee + InitialBuyUsdc) from creator -> Token Master vault.
+	if settlementMode == "CORE_DIRECT" {
+		v, vErr := e.vaults.AcquireReadyVault(id)
+		if vErr != nil {
+			return nil, vErr
+		}
+		assignedVault = v
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		txh, sErr := e.settlement.SettleLaunchFunding(ctx, in.CallerTelegramID, in.CreatorAddress, id, v, e.cfg.LaunchCreationFeeUSDC, in.InitialBuyUsdc)
+		cancel()
+		if sErr != nil {
+			e.vaults.ReleaseVault(v.ID)
+			return nil, sErr
+		}
+		createTxHash = txh
+	}
+
+	return e.finalizeLaunchRecord(id, in, settlementMode, assignedVault, createTxHash)
+}
+
+func (e *Engine) finalizeLaunchRecord(id string, in CreateLaunchInput, settlementMode string, assignedVault *TokenVault, createTxHash string) (*LaunchDetail, error) {
 	if in.GraduationTargetUsdc < 5000 {
 		in.GraduationTargetUsdc = 50000
 	}
@@ -380,7 +418,6 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 	}
 
 	now := time.Now().UnixMilli()
-	id := uid("lnch")
 	fees := FixedFeeSplit(in.Mode)
 
 	var perpCfg *PerpBackingConfig
@@ -403,12 +440,16 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 			perp = &p0
 		}
 		lev := math.Max(1, math.Min(float64(perp.MaxLeverage), in.PerpLeverage))
+		stratAddr := DeriveAddr(e.cfg.EvmChainID, id+":perp:"+perp.Symbol)
+		if assignedVault != nil && assignedVault.MasterAddress != "" {
+			stratAddr = assignedVault.MasterAddress
+		}
 		perpCfg = &PerpBackingConfig{
 			MarketID:              perp.MarketID,
 			Symbol:                perp.Symbol,
 			Direction:             in.PerpDirection,
 			Leverage:              lev,
-			StrategyWalletAddress: DeriveAddr(e.cfg.EvmChainID, id+":perp:"+perp.Symbol),
+			StrategyWalletAddress: stratAddr,
 			SystemWalletAddress:   e.cfg.SystemWallet,
 			Phase:                 "PREPARING",
 		}
@@ -417,7 +458,11 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 		sym := strings.ToUpper(strings.TrimSpace(in.RewardSymbol))
 		venue := in.RewardVenue
 		if venue != "LIGHTER_CORE" && venue != "LIGHTER_EVM" {
-			venue = "LIGHTER_EVM"
+			if settlementMode == "CORE_DIRECT" {
+				venue = "LIGHTER_CORE"
+			} else {
+				venue = "LIGHTER_EVM"
+			}
 		}
 		if sym == "NONE" {
 			rewCfg = &SpotRewardsConfig{
@@ -509,35 +554,13 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 	tokenAddr := DeriveAddr(e.cfg.EvmChainID, id+":token:"+in.Symbol)
 	curveAddr := DeriveAddr(e.cfg.EvmChainID, id+":curve:"+in.Mode)
 
-	settlementMode := e.settlement.Mode()
-	var assignedVault *TokenVault
 	var masterIdx, subIdx int64
-	var coreMasterAddr, vaultID, createTxHash string
-
-	// In live CORE_DIRECT mode: atomically claim a pre-warmed Master+Subaccount vault pair from the pool
-	// and execute ONE single L2Transfer of (CreationFee + InitialBuyUsdc) from creator -> Token Master vault.
-	if settlementMode == "CORE_DIRECT" {
-		v, vErr := e.vaults.AcquireReadyVault(id)
-		if vErr != nil {
-			return nil, vErr
-		}
-		assignedVault = v
-		masterIdx = v.MasterAccountIndex
-		subIdx = v.SubaccountIndex
-		coreMasterAddr = v.MasterAddress
-		vaultID = v.ID
-
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		txh, sErr := e.settlement.SettleLaunchFunding(ctx, in.CallerTelegramID, in.CreatorAddress, id, v, e.cfg.LaunchCreationFeeUSDC, in.InitialBuyUsdc)
-		cancel()
-		if sErr != nil {
-			e.vaults.ReleaseVault(v.ID)
-			return nil, sErr
-		}
-		createTxHash = txh
-		if perpCfg != nil {
-			perpCfg.StrategyWalletAddress = v.MasterAddress
-		}
+	var coreMasterAddr, vaultID string
+	if assignedVault != nil {
+		masterIdx = assignedVault.MasterAccountIndex
+		subIdx = assignedVault.SubaccountIndex
+		coreMasterAddr = assignedVault.MasterAddress
+		vaultID = assignedVault.ID
 	}
 
 	feeJSON, _ := json.Marshal(fees)
@@ -576,11 +599,12 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 			}
 		} else {
 			_, _, err = e.ExecuteTrade(id, TradeRequestInput{
-				TraderAddress:    in.CreatorAddress,
-				Side:             "BUY",
-				Amount:           in.InitialBuyUsdc,
-				MaxSlippageBps:   5000,
-				CallerTelegramID: in.CallerTelegramID,
+				TraderAddress:      in.CreatorAddress,
+				Side:               "BUY",
+				Amount:             in.InitialBuyUsdc,
+				MaxSlippageBps:     5000,
+				CallerTelegramID:   in.CallerTelegramID,
+				VerifiedWebAddress: in.VerifiedWebAddress,
 			})
 			if err != nil {
 				return nil, err
@@ -712,6 +736,11 @@ func (e *Engine) executeLiveCoreTrade(launchID string, l *LaunchToken, in TradeR
 		e.settlement.RouteTradeFees(ctx, launchID, vault, trade.FeeBackingOrRewardsUsdc, trade.FeeProtocolUsdc)
 		e.maybeTriggerLivePerpStrategy(launchID, vault)
 		return trade, detail, nil
+	}
+
+	// SELL: Phase 0 — verify caller owns traderAddress (Telegram wallet or verified Web Session)
+	if err := e.ensureCallerOwnsAddress(in.CallerTelegramID, in.VerifiedWebAddress, in.TraderAddress); err != nil {
+		return nil, nil, err
 	}
 
 	// SELL: Phase 1 — verify holder balance & quote BEFORE payout, lock tokens atomically against double-spend
@@ -1113,6 +1142,10 @@ func (e *Engine) commitTradeLocked(l *LaunchToken, in TradeRequestInput, liveTxH
 }
 
 func (e *Engine) ClaimRewards(launchID, holder string) (map[string]any, error) {
+	return e.ClaimRewardsForCaller(launchID, holder, 0, "")
+}
+
+func (e *Engine) ClaimRewardsForCaller(launchID, holder string, callerTgID int64, verifiedWebAddr string) (map[string]any, error) {
 	if !evmAddrRe.MatchString(holder) {
 		return nil, errors.New("valid 0x holderAddress required")
 	}
@@ -1125,6 +1158,12 @@ func (e *Engine) ClaimRewards(launchID, holder string) (map[string]any, error) {
 	}
 	if l.SpotRewards == nil || !l.SpotRewards.Enabled {
 		return nil, errors.New("spot rewards not enabled")
+	}
+	isLiveCore := l.SettlementMode == "CORE_DIRECT" && !e.cfg.AllowPaperTrading
+	if isLiveCore {
+		if err := e.ensureCallerOwnsAddress(callerTgID, verifiedWebAddr, holder); err != nil {
+			return nil, err
+		}
 	}
 
 	var bal, debt, unclaimed float64
@@ -1147,7 +1186,6 @@ func (e *Engine) ClaimRewards(launchID, holder string) (map[string]any, error) {
 	now := time.Now().UnixMilli()
 
 	var txHash string
-	isLiveCore := l.SettlementMode == "CORE_DIRECT" && !e.cfg.AllowPaperTrading
 	if isLiveCore {
 		vault, vErr := e.vaults.GetVaultForLaunch(launchID)
 		if vErr != nil || vault == nil {

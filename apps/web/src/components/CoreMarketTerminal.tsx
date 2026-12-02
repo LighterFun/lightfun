@@ -58,6 +58,7 @@ import {
   fmtUsd,
 } from "../lib/format";
 import { topicStream } from "../lib/stream";
+import { ensureWebTradingSession, hasTelegramWebAppAuth } from "../lib/webWallet";
 import { DotMatrixIcon } from "./DotMatrixIcon";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { MarketAvatar } from "./MarketAvatar";
@@ -95,6 +96,7 @@ interface CoreMarketTerminalProps {
   perps: LighterPerpMarket[];
   spots: LighterSpotMarket[];
   walletAddress: string | null;
+  isLiveCore?: boolean;
   onSelectMarket: (marketId: number, kind: "PERP" | "SPOT") => void;
   onConnectWallet: () => void;
   onOpenBridge: () => void;
@@ -159,6 +161,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   perps,
   spots,
   walletAddress,
+  isLiveCore = true,
   onSelectMarket,
   onConnectWallet,
   onOpenBridge,
@@ -1090,6 +1093,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     }
     setSubmitting(true);
     try {
+      if (isLiveCore && !hasTelegramWebAppAuth()) {
+        await ensureWebTradingSession(walletAddress);
+      }
       const payload: Parameters<typeof api.coreOrder>[0] = {
         address: walletAddress,
         marketId,
@@ -1111,7 +1117,11 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         res.order.side === "SHORT" || res.order.side === "SELL" ? "sell" : "buy",
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Order failed", "err");
+      const msg = err instanceof Error ? err.message : "Order failed";
+      onToast(msg, "err");
+      if (msg.toLowerCase().includes("deposit") || msg.toLowerCase().includes("bridge")) {
+        onOpenBridge();
+      }
     } finally {
       setSubmitting(false);
     }
@@ -1121,6 +1131,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     if (!walletAddress) return;
     setSubmitting(true);
     try {
+      if (isLiveCore && !hasTelegramWebAppAuth()) {
+        await ensureWebTradingSession(walletAddress);
+      }
       const res = await api.coreClose({
         address: walletAddress,
         marketId: targetMarketId,

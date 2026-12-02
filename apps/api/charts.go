@@ -555,7 +555,8 @@ func renderUnifiedCandlesChart(opts chartRenderOpts) ([]byte, error) {
 	if strings.TrimSpace(opts.HeaderValue) != "" {
 		pxStr = strings.TrimSpace(opts.HeaderValue)
 	}
-	padR, pillW := measureChartPlotRight(rightEdge, minP, maxP, pxStr, fmtVal)
+	yAxis := measureChartYAxisLayout(rightEdge, minP, maxP, pxStr, fmtVal)
+	padR := yAxis.padR
 
 	// Full-canvas LightFun Horizon Pixel Curtain OLED background
 	drawHorizonOledBackground(img, 0, 0, W, H, chgCol, chg == 0, 1.0)
@@ -610,7 +611,7 @@ func renderUnifiedCandlesChart(opts chartRenderOpts) ([]byte, error) {
 		y := padT + plotTopPad + int(math.Round(frac*plotH))
 		drawHLineClippedRounded(img, padL+1, padR-1, y, padL+1, padT+1, padR-1, padB-1, chartR-1, colGrid)
 		if int(math.Abs(float64(y-pillCenterY))) >= 32 {
-			drawTextRightMidY(img, rightEdge, y, fmtVal(maxP-frac*(maxP-minP)), 17, weightMedium, colMuted)
+			drawTextMidY(img, yAxis.axisTextX, y, fmtVal(maxP-frac*(maxP-minP)), chartAxisFontSize, weightMedium, colMuted)
 		}
 	}
 
@@ -701,15 +702,14 @@ func renderUnifiedCandlesChart(opts chartRenderOpts) ([]byte, error) {
 	// Crisp anti-aliased rounded border on top
 	strokeRoundedRect(img, padL, padT, padR, padB, chartR, colBorder)
 
-	// Snug current-price pill right-aligned flush with rightEdge (aligned with header price & Y-axis labels)
-	pillX1 := rightEdge
-	pillX0 := pillX1 - pillW
-	fillRoundedRect(img, pillX0, pillCenterY-16, pillX1, pillCenterY+16, 6, chgCol)
+	// Snug current-price pill aligned with header rightEdge; its text starts at yAxis.axisTextX
+	// so every leading "$" on the Y-axis sits on the exact same vertical line as the pill's "$".
+	fillRoundedRect(img, yAxis.pillX0, pillCenterY-16, yAxis.pillX1, pillCenterY+16, 6, chgCol)
 	calloutTextCol := colBg
 	if chgCol == colRed {
 		calloutTextCol = colWhite
 	}
-	drawTextCenterInBox(img, pillX0, pillCenterY-16, pillX1, pillCenterY+16, pxStr, 17, weightBold, calloutTextCol)
+	drawTextMidY(img, yAxis.axisTextX, pillCenterY, pxStr, chartAxisFontSize, weightBold, calloutTextCol)
 
 	// X-axis date labels (first date flush with left edge padL, evenly spaced across chart to padR)
 	tsList := make([]int64, len(candles))
@@ -728,25 +728,51 @@ func renderUnifiedCandlesChart(opts chartRenderOpts) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// measureChartPlotRight computes the tight right edge of the chart plot box so that all Y-axis
-// price labels and the live price pill finish cleanly flush with rightEdge (same right edge as header price/MCap).
-func measureChartPlotRight(rightEdge int, minP, maxP float64, currentPriceStr string, fmtVal func(float64) string) (padR int, pillW int) {
+const (
+	chartAxisFontSize = 17
+	chartPillPadX     = 10
+	chartAxisGap      = 14
+)
+
+type chartYAxisLayout struct {
+	padR      int
+	pillX0    int
+	pillX1    int
+	axisTextX int
+}
+
+// measureChartYAxisLayout computes the right edge of the chart plot box, the live-price pill bounds,
+// and the shared left text anchor (axisTextX) so that the current-price pill stays anchored on the
+// right while all Y-axis tick labels start at the exact same horizontal X as the pill's "$" sign.
+func measureChartYAxisLayout(rightEdge int, minP, maxP float64, currentPriceStr string, fmtVal func(float64) string) chartYAxisLayout {
 	if fmtVal == nil {
 		fmtVal = fmtChartPrice
 	}
-	pillW = measureTextPx(currentPriceStr, 17, weightBold) + 20
-	axisW := pillW
+	pillTextW := measureTextPx(currentPriceStr, chartAxisFontSize, weightBold)
+	pillW := pillTextW + 2*chartPillPadX
+
+	maxTickW := 0
 	for i := 0; i <= 5; i++ {
 		frac := float64(i) / 5.0
 		val := maxP - frac*(maxP-minP)
-		if w := measureTextPx(fmtVal(val), 17, weightMedium); w > axisW {
-			axisW = w
+		if w := measureTextPx(fmtVal(val), chartAxisFontSize, weightMedium); w > maxTickW {
+			maxTickW = w
 		}
 	}
-	const axisGap = 14
-	padR = rightEdge - axisW - axisGap
+
+	axisSpanW := maxInt(pillW, chartPillPadX+maxTickW)
+	padR := rightEdge - axisSpanW - chartAxisGap
 	padR = maxInt(940, minInt(rightEdge-80, padR))
-	return padR, pillW
+
+	pillX0 := maxInt(padR+chartAxisGap, rightEdge-axisSpanW)
+	pillX1 := pillX0 + pillW
+	axisTextX := pillX0 + chartPillPadX
+	return chartYAxisLayout{
+		padR:      padR,
+		pillX0:    pillX0,
+		pillX1:    pillX1,
+		axisTextX: axisTextX,
+	}
 }
 
 // drawChartVerticalArrow draws a crisp white directional arrow (12px tall: 6px triangle head + 6px stem).

@@ -942,7 +942,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		if len(parts) < 2 {
 			return
 		}
-		res, err := b.eng.ClaimRewards(parts[1], w.Address)
+		res, err := b.eng.ClaimRewardsForCaller(parts[1], w.Address, u.TelegramID, "")
 		if err != nil {
 			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
 			return
@@ -961,7 +961,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		claimed, cnt := 0.0, 0
 		for _, p := range posList {
 			if p.ClaimableRewardUsdc > 0.001 {
-				if res, err := b.eng.ClaimRewards(p.LaunchID, w.Address); err == nil {
+				if res, err := b.eng.ClaimRewardsForCaller(p.LaunchID, w.Address, u.TelegramID, ""); err == nil {
 					claimed += floatField(res, "claimedUsdc")
 					cnt++
 				}

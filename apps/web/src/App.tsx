@@ -23,10 +23,16 @@ import {
 import { DotMatrixIcon } from "./components/DotMatrixIcon";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ToastStack";
 import { TokenTerminal } from "./components/TokenTerminal";
-import { api, type HealthResponse, type LaunchListItem } from "./lib/api";
+import { api, type HealthResponse, type LaunchListItem, type WebSessionStatus } from "./lib/api";
 import { prefetchMarketBundle, prefetchMarketCandles } from "./lib/candleCache";
 import { fmtNum, fmtUsd, shortAddr } from "./lib/format";
 import { topicStream } from "./lib/stream";
+import {
+  clearStoredWebSessionToken,
+  ensureWebTradingSession,
+  hasTelegramWebAppAuth,
+  personalSign,
+} from "./lib/webWallet";
 
 type View = "MARKETS" | "LAUNCH" | "TOKEN" | "CORE_TERMINAL";
 
@@ -126,6 +132,8 @@ declare global {
   interface Window {
     ethereum?: {
       request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+      on?: (event: string, listener: (...args: unknown[]) => void) => void;
+      removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
     };
   }
 }
@@ -164,6 +172,8 @@ export const App: React.FC = () => {
     }
     return saved;
   });
+  const [webSession, setWebSession] = useState<WebSessionStatus | null>(null);
+  const [authorizingSession, setAuthorizingSession] = useState(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [perps, setPerps] = useState<LighterPerpMarket[]>([]);
@@ -733,9 +743,79 @@ export const App: React.FC = () => {
     return picked;
   }, [perps, spots]);
 
+  const isLiveCore = health?.settlementMode !== "PAPER_SIM";
+
+  const refreshWebSession = useCallback((addr: string | null) => {
+    if (!addr) {
+      setWebSession(null);
+      return;
+    }
+    api
+      .webSessionStatus(addr)
+      .then(setWebSession)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshWebSession(walletAddress);
+  }, [walletAddress, bridgeOpen, refreshWebSession]);
+
+  useEffect(() => {
+    const onSessionChanged = () => refreshWebSession(walletAddress);
+    window.addEventListener("lightfun:session-changed", onSessionChanged);
+    return () => window.removeEventListener("lightfun:session-changed", onSessionChanged);
+  }, [walletAddress, refreshWebSession]);
+
+  useEffect(() => {
+    const eth = window.ethereum;
+    if (!eth?.on) return;
+    const onAccountsChanged = (accounts: unknown) => {
+      const list = Array.isArray(accounts) ? (accounts as string[]) : [];
+      const next = list[0] || null;
+      setWalletAddress(next);
+      if (next) {
+        localStorage.setItem("lighterpad_wallet", next);
+      } else {
+        localStorage.removeItem("lighterpad_wallet");
+      }
+    };
+    eth.on("accountsChanged", onAccountsChanged);
+    return () => {
+      eth.removeListener?.("accountsChanged", onAccountsChanged);
+    };
+  }, []);
+
+  const handleEnableTrading = async () => {
+    if (!walletAddress) {
+      void handleConnectWallet();
+      return;
+    }
+    if (webSession && !webSession.accountFound) {
+      setBridgeOpen(true);
+      showToast("Deposit at least $5 USDC to activate your Lighter Core Mainnet account", "ok");
+      return;
+    }
+    setAuthorizingSession(true);
+    try {
+      const st = await ensureWebTradingSession(walletAddress);
+      setWebSession(st);
+      showToast(`Lighter Core trading enabled (Account #${st.accountIndex})`, "ok");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Authorization failed";
+      showToast(msg, "err");
+      if (msg.toLowerCase().includes("deposit")) {
+        setBridgeOpen(true);
+      }
+    } finally {
+      setAuthorizingSession(false);
+    }
+  };
+
   const handleConnectWallet = async () => {
     if (walletAddress) {
+      clearStoredWebSessionToken(walletAddress);
       setWalletAddress(null);
+      setWebSession(null);
       localStorage.removeItem("lighterpad_wallet");
       return;
     }
@@ -744,27 +824,6 @@ export const App: React.FC = () => {
         const accounts = (await window.ethereum.request({
           method: "eth_requestAccounts",
         })) as string[];
-        try {
-          await window.ethereum.request({
-            method: "wallet_switchEthereumChain",
-            params: [{ chainId: "0x4c49" }],
-          });
-        } catch {
-          await window.ethereum
-            .request({
-              method: "wallet_addEthereumChain",
-              params: [
-                {
-                  chainId: "0x4c49",
-                  chainName: "Lighter EVM Devnet",
-                  nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-                  rpcUrls: ["https://evm-rpc.devnet.lighterevm.axiom.xyz"],
-                  blockExplorerUrls: ["https://evm-explorer.devnet.lighterevm.axiom.xyz"],
-                },
-              ],
-            })
-            .catch(() => {});
-        }
         if (accounts?.[0]) {
           setWalletAddress(accounts[0]);
           localStorage.setItem("lighterpad_wallet", accounts[0]);
@@ -789,12 +848,32 @@ export const App: React.FC = () => {
       setBusyLaunchId(launch.id);
       try {
         recentLocalTradeAtRef.current = Date.now();
-        const res = await api.trade(launch.id, {
-          side: "BUY",
-          amount: amountUsdc,
-          traderAddress: trader,
-          maxSlippageBps: 500,
-        });
+        const useSignedWebFlow =
+          isLiveCore &&
+          launch.settlementMode === "CORE_DIRECT" &&
+          !hasTelegramWebAppAuth();
+
+        let res: { trade: LaunchDetail["recentTrades"][number]; launch: LaunchDetail };
+        if (useSignedWebFlow) {
+          const st = await ensureWebTradingSession(trader);
+          setWebSession(st);
+          const prep = await api.prepareTrade(launch.id, {
+            traderAddress: trader,
+            amountUsdc,
+          });
+          const l1Sig = await personalSign(trader, prep.l1SignatureBody);
+          res = await api.submitSignedTrade(launch.id, {
+            intentId: prep.intentId,
+            l1Sig,
+          });
+        } else {
+          res = await api.trade(launch.id, {
+            side: "BUY",
+            amount: amountUsdc,
+            traderAddress: trader,
+            maxSlippageBps: 500,
+          });
+        }
 
         firePulse("cyan");
         triggerRowFlash(launch.id, "BUY");
@@ -853,7 +932,7 @@ export const App: React.FC = () => {
         setBusyLaunchId(null);
       }
     },
-    [firePulse, showToast, triggerRowFlash, walletAddress],
+    [firePulse, isLiveCore, showToast, triggerRowFlash, walletAddress],
   );
 
   const goHome = useCallback(() => {
@@ -1020,11 +1099,30 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={() => setBridgeOpen(true)}
+              className="px-3 h-[34px] bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.09] text-[#d5d8e2] hover:text-white text-[12.5px] font-medium rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer shrink-0"
+            >
+              Deposit
+            </button>
+
+            <button
+              type="button"
               onClick={() => openLaunchStudio()}
               className="px-3 h-[34px] bg-[#45f3ff] hover:bg-[#6ef5ff] text-[#05060b] text-[12.5px] font-semibold rounded-[3px] transition-[background-color,transform] duration-150 active:scale-[0.96] cursor-pointer shrink-0"
             >
               + Launch Token
             </button>
+
+            {walletAddress && isLiveCore && !hasTelegramWebAppAuth() && !webSession?.readyToTrade && (
+              <button
+                type="button"
+                disabled={authorizingSession}
+                onClick={handleEnableTrading}
+                className="px-3 h-[34px] bg-[#3cffb2]/12 hover:bg-[#3cffb2]/20 border border-[#3cffb2]/45 text-[#3cffb2] text-[12px] font-semibold rounded-[3px] transition-[background-color,transform] duration-150 active:scale-[0.96] disabled:opacity-50 cursor-pointer shrink-0"
+              >
+                {authorizingSession ? "Signing..." : "Enable Trading"}
+              </button>
+            )}
 
             <button
               type="button"
@@ -1035,7 +1133,13 @@ export const App: React.FC = () => {
                   : "bg-[#f5f5f5] hover:bg-white text-[#06060c] font-semibold"
               }`}
             >
-              {walletAddress && <span className="w-1.5 h-1.5 rounded-[1px] bg-[#3cffb2]" />}
+              {walletAddress && (
+                <span
+                  className={`w-1.5 h-1.5 rounded-[1px] ${
+                    !isLiveCore || webSession?.readyToTrade ? "bg-[#3cffb2]" : "bg-[#f5c95c]"
+                  }`}
+                />
+              )}
               {walletAddress ? shortAddr(walletAddress) : "Connect Wallet"}
             </button>
           </div>
@@ -1055,6 +1159,7 @@ export const App: React.FC = () => {
               perps={perps}
               spots={spots}
               walletAddress={walletAddress}
+              isLiveCore={isLiveCore}
               onSelectMarket={openCoreMarket}
               onConnectWallet={handleConnectWallet}
               onOpenBridge={() => setBridgeOpen(true)}
@@ -1064,7 +1169,9 @@ export const App: React.FC = () => {
             <TokenTerminal
               launchId={selectedLaunchId}
               walletAddress={walletAddress}
+              isLiveCore={isLiveCore}
               onConnectWallet={handleConnectWallet}
+              onOpenBridge={() => setBridgeOpen(true)}
               onBack={() => goHome()}
               onToast={showToast}
             />
@@ -1126,8 +1233,11 @@ export const App: React.FC = () => {
                 perps={perps}
                 spots={spots}
                 walletAddress={walletAddress}
+                isLiveCore={isLiveCore}
+                vaultPool={health?.vaultPool ?? null}
                 initialMode={launchInitialMode}
                 onConnectWallet={handleConnectWallet}
+                onOpenBridge={() => setBridgeOpen(true)}
                 onLaunched={handleLaunched}
               />
             </div>
@@ -1151,20 +1261,12 @@ export const App: React.FC = () => {
             </span>
             <span className="hidden sm:inline text-white/15">|</span>
             <a
-              href={health?.evm.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz"}
+              href="https://app.lighter.xyz/explorer"
               target="_blank"
               rel="noreferrer"
               className="hidden sm:inline hover:text-white transition-colors"
             >
-              FAUCET
-            </a>
-            <a
-              href={health?.evm.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz"}
-              target="_blank"
-              rel="noreferrer"
-              className="hidden sm:inline hover:text-white transition-colors"
-            >
-              EXPLORER
+              LIGHTER EXPLORER
             </a>
             <span className="text-white/15">|</span>
             <a
@@ -1215,6 +1317,7 @@ export const App: React.FC = () => {
       <BridgeModal
         open={bridgeOpen}
         walletAddress={walletAddress}
+        isLiveCore={isLiveCore}
         onClose={() => setBridgeOpen(false)}
         onConnectWallet={handleConnectWallet}
         onToast={showToast}

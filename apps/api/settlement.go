@@ -625,10 +625,13 @@ func (s *webIntentStore) Take(id string) (*preparedIntentRecord, bool) {
 	return rec, true
 }
 
-// PrepareWebBuy builds a non-custodial Lighter Core L2Transfer payload for MetaMask/Rabby personal_sign.
-func (e *Engine) PrepareWebBuy(ctx context.Context, launchID, traderAddr string, amountUsdc float64) (*PreparedWebTrade, error) {
+// PrepareWebBuy builds a non-custodial L2-signed Lighter Core L2Transfer payload for MetaMask/Rabby personal_sign.
+func (e *Engine) PrepareWebBuy(ctx context.Context, verifiedWebAddr, launchID, traderAddr string, amountUsdc float64) (*PreparedWebTrade, error) {
 	if !evmAddrRe.MatchString(traderAddr) {
 		return nil, errors.New("valid 0x traderAddress required")
+	}
+	if verifiedWebAddr == "" || !strings.EqualFold(verifiedWebAddr, traderAddr) {
+		return nil, errors.New("click Enable Trading in the header to authorize Lighter Core buys")
 	}
 	if amountUsdc < 1.0 {
 		return nil, errors.New("minimum Lighter Core BUY is 1.00 USDC")
@@ -641,24 +644,34 @@ func (e *Engine) PrepareWebBuy(ctx context.Context, launchID, traderAddr string,
 		return nil, errors.New("launch does not have an active Lighter Core Master vault")
 	}
 	userSnap := e.lighter.FetchCoreAccount(ctx, traderAddr)
-	if !userSnap.Found || userSnap.AccountIndex <= 0 {
-		return nil, errors.New("Lighter Core Mainnet account not funded yet — deposit USDC first")
+	if !userSnap.Found || userSnap.Source != "MAINNET_CORE" || userSnap.AccountIndex <= 0 {
+		return nil, errors.New("Lighter Core Mainnet account not funded yet — deposit USDC via Bridge -> Deposit")
 	}
 
-	fee := e.lighter.QueryTransferFee(ctx, userSnap.AccountIndex, l.MasterAccountIndex, "")
+	txClient, _, err := e.buildWebTxClient(ctx, traderAddr, userSnap.AccountIndex)
+	if err != nil {
+		return nil, err
+	}
+	authToken, _ := txClient.GetAuthToken(time.Now().Add(5 * time.Minute))
+	fee := e.lighter.QueryTransferFee(ctx, userSnap.AccountIndex, l.MasterAccountIndex, authToken)
+	if userSnap.AvailableUsdc+0.01 < amountUsdc+fee.TransferFeeUSDC {
+		return nil, fmt.Errorf("insufficient Lighter Core USDC (available $%.2f, need $%.2f)",
+			userSnap.AvailableUsdc, amountUsdc+fee.TransferFeeUSDC)
+	}
+
 	memo := EncodeLightFunMemo(MemoOpBuy, launchID, uint64(math.Round(amountUsdc*100)))
 	exp := time.Now().Add(5 * time.Minute)
-	txInfo := &txtypes.L2TransferTxInfo{
-		FromAccountIndex: userSnap.AccountIndex,
-		ApiKeyIndex:      defaultLighterAPIKeyIndex,
-		ToAccountIndex:   l.MasterAccountIndex,
-		AssetIndex:       usdcAssetIndex,
-		FromRouteType:    txtypes.AssetRouteType_Perps,
-		ToRouteType:      txtypes.AssetRouteType_Perps,
-		Amount:           int64(math.Round(amountUsdc * 1e6)),
-		USDCFee:          fee.RawFee,
-		Memo:             memo,
-		ExpiredAt:        exp.UnixMilli(),
+	txInfo, err := txClient.GetTransferTransaction(&lightertypes.TransferTxReq{
+		ToAccountIndex: l.MasterAccountIndex,
+		AssetIndex:     usdcAssetIndex,
+		FromRouteType:  txtypes.AssetRouteType_Perps,
+		ToRouteType:    txtypes.AssetRouteType_Perps,
+		Amount:         int64(math.Round(amountUsdc * 1e6)),
+		USDCFee:        fee.RawFee,
+		Memo:           memo,
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build Lighter transfer: %w", err)
 	}
 
 	q := ComputeBuyQuote(l.VirtualUsdcReserve, l.VirtualTokenReserve, amountUsdc, FixedFeeSplit(l.Mode))
@@ -690,10 +703,13 @@ func (e *Engine) PrepareWebBuy(ctx context.Context, launchID, traderAddr string,
 
 // SubmitSignedWebBuy attaches the browser wallet's L1 personal_sign signature (or pre-submitted txHash)
 // and settles the bonding curve trade once verified on Lighter Core Mainnet.
-func (e *Engine) SubmitSignedWebBuy(ctx context.Context, launchID, intentID, l1Sig, signedTxInfoJSON string) (*LaunchTrade, *LaunchDetail, error) {
+func (e *Engine) SubmitSignedWebBuy(ctx context.Context, verifiedWebAddr, launchID, intentID, l1Sig, signedTxInfoJSON string) (*LaunchTrade, *LaunchDetail, error) {
 	rec, ok := e.webIntents.Take(intentID)
 	if !ok || rec.Prep.LaunchID != launchID {
 		return nil, nil, errors.New("prepared trade intent expired or not found")
+	}
+	if verifiedWebAddr != "" && !strings.EqualFold(verifiedWebAddr, rec.Prep.TraderAddress) {
+		return nil, nil, errors.New("wallet session mismatch")
 	}
 
 	var txHash string
@@ -725,6 +741,7 @@ func (e *Engine) SubmitSignedWebBuy(ctx context.Context, launchID, intentID, l1S
 		txHash = h
 	}
 
+	e.lighter.InvalidateCoreAccountCache(rec.Prep.TraderAddress)
 	return e.commitVerifiedBuyTrade(ctx, launchID, rec.Prep.TraderAddress, rec.AmountIn, txHash, true)
 }
 

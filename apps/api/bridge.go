@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	lighterclient "github.com/elliottech/lighter-go/client"
 	lightertypes "github.com/elliottech/lighter-go/types"
 	"github.com/elliottech/lighter-go/types/txtypes"
 	"github.com/ethereum/go-ethereum/common"
@@ -367,6 +368,10 @@ func (e *Engine) WithdrawCoreToL1(ctx context.Context, address string, route str
 }
 
 func (e *Engine) WithdrawCoreToL1ForUser(ctx context.Context, callerTgID int64, address string, route string, amountUsdc float64) (string, string, error) {
+	return e.WithdrawCoreToL1ForCaller(ctx, callerTgID, "", address, route, amountUsdc)
+}
+
+func (e *Engine) WithdrawCoreToL1ForCaller(ctx context.Context, callerTgID int64, verifiedWebAddr, address string, route string, amountUsdc float64) (string, string, error) {
 	if !evmAddrRe.MatchString(address) {
 		return "", "", errors.New("valid 0x address required")
 	}
@@ -384,28 +389,41 @@ func (e *Engine) WithdrawCoreToL1ForUser(ctx context.Context, callerTgID int64, 
 		return "", "", ErrVaultLocked
 	}
 	hasManaged := keyErr == nil && l1Priv != ""
-	if hasManaged && snap.Found && snap.Source == "MAINNET_CORE" && snap.AccountIndex > 0 && snap.TotalAssetValue >= amountUsdc {
-		txClient, _, err := e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
-		if err != nil {
-			return "", "", err
-		}
-		wTx, err := txClient.GetWithdrawTransaction(&lightertypes.WithdrawTxReq{
-			AssetIndex: usdcAssetIndex,
-			RouteType:  routeCode,
-			Amount:     uint64(math.Round(amountUsdc * 1e6)),
-		}, nil)
-		if err != nil {
-			return "", "", fmt.Errorf("sign L1 withdraw: %w", err)
-		}
-		txHash, err := e.lighter.SendSignedTx(ctx, wTx)
-		if err != nil {
-			return "", "", err
-		}
-		e.lighter.InvalidateCoreAccountCache(address)
-		return txHash, "LIVE_LIGHTER_CORE", nil
+	hasWeb := !hasManaged && verifiedWebAddr != "" && strings.EqualFold(verifiedWebAddr, address) && e.hasRegisteredWebSessionKey(address)
+	if !hasManaged && !hasWeb {
+		return "", "", errors.New("click Enable Trading in the header to authorize Lighter Core L1 withdrawals")
+	}
+	if !snap.Found || snap.Source != "MAINNET_CORE" || snap.AccountIndex <= 0 {
+		return "", "", errors.New("Lighter Core Mainnet account not found yet — deposit USDC first")
+	}
+	if snap.TotalAssetValue+0.01 < amountUsdc {
+		return "", "", fmt.Errorf("insufficient Lighter Core USDC to withdraw (available $%.2f, requested $%.2f)", snap.TotalAssetValue, amountUsdc)
 	}
 
-	return "", "", errors.New("no live on-chain Lighter Mainnet balance to withdraw to Ethereum L1 (deposit USDC first or use Wallet Withdraw for internal transfers)")
+	var txClient *lighterclient.TxClient
+	var err error
+	if hasManaged {
+		txClient, _, err = e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
+	} else {
+		txClient, _, err = e.buildWebTxClient(ctx, address, snap.AccountIndex)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	wTx, err := txClient.GetWithdrawTransaction(&lightertypes.WithdrawTxReq{
+		AssetIndex: usdcAssetIndex,
+		RouteType:  routeCode,
+		Amount:     uint64(math.Round(amountUsdc * 1e6)),
+	}, nil)
+	if err != nil {
+		return "", "", fmt.Errorf("sign L1 withdraw: %w", err)
+	}
+	txHash, err := e.lighter.SendSignedTx(ctx, wTx)
+	if err != nil {
+		return "", "", err
+	}
+	e.lighter.InvalidateCoreAccountCache(address)
+	return txHash, "LIVE_LIGHTER_CORE", nil
 }
 
 // SendCoreUSDCForUser sends USDC on Lighter Core L2 from a managed wallet to any destination 0x address.

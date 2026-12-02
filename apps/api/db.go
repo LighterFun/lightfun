@@ -235,6 +235,18 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		updated_at INTEGER NOT NULL
 	);
 
+	CREATE TABLE IF NOT EXISTS web_lighter_sessions (
+		address TEXT PRIMARY KEY,
+		account_index INTEGER NOT NULL DEFAULT 0,
+		api_key_index INTEGER NOT NULL DEFAULT 5,
+		enc_api_privkey TEXT NOT NULL,
+		api_pubkey TEXT NOT NULL,
+		registered INTEGER NOT NULL DEFAULT 0,
+		referral_applied INTEGER NOT NULL DEFAULT 0,
+		referral_code TEXT NOT NULL DEFAULT '',
+		updated_at INTEGER NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS core_orders (
 		id TEXT PRIMARY KEY,
 		address TEXT NOT NULL,

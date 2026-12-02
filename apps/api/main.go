@@ -22,6 +22,9 @@ func main() {
 	defer db.Close()
 	if !cfg.AllowPaperTrading {
 		ResetSimulatedBalances(db)
+		if !cfg.SeedDemoLaunches {
+			PurgeDemoLaunches(db)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

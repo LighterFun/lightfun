@@ -11,6 +11,7 @@ import {
 import { ArrowLeft } from "lucide-react";
 import { api, type WalletOverviewResponse } from "../lib/api";
 import { topicStream } from "../lib/stream";
+import { ensureWebTradingSession, hasTelegramWebAppAuth, personalSign } from "../lib/webWallet";
 import {
   fmtAgo,
   fmtChange24h,
@@ -33,7 +34,9 @@ import { TradingViewChart, type ChartSource } from "./TradingViewChart";
 interface TokenTerminalProps {
   launchId: string;
   walletAddress: string | null;
+  isLiveCore?: boolean;
   onConnectWallet: () => void;
+  onOpenBridge?: () => void;
   onBack: () => void;
   onToast: (text: string, kind?: ToastKind) => void;
 }
@@ -130,7 +133,9 @@ function pnlColorClass(n: number): string {
 export const TokenTerminal: React.FC<TokenTerminalProps> = ({
   launchId,
   walletAddress,
+  isLiveCore = true,
   onConnectWallet,
+  onOpenBridge,
   onBack,
   onToast,
 }) => {
@@ -143,6 +148,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
   const [bottomTab, setBottomTab] = useState<BottomTab>("TRADES");
   const [chartSource, setChartSource] = useState<ChartSource>("token");
   const [busy, setBusy] = useState(false);
+  const [claimingRewards, setClaimingRewards] = useState(false);
   const [freshTradeIds, setFreshTradeIds] = useState<Set<string>>(new Set());
   const [bottomHeight, setBottomHeight] = useState<number>(() => {
     const saved = Number(localStorage.getItem("lighterpad_bottom_height"));
@@ -377,12 +383,38 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
 
     setBusy(true);
     try {
-      const res = await api.trade(detail.id, {
-        traderAddress: walletAddress,
-        side,
-        amount: val,
-        maxSlippageBps: 500,
-      });
+      const useSignedWebFlow =
+        isLiveCore && detail.settlementMode === "CORE_DIRECT" && !hasTelegramWebAppAuth();
+
+      let res: { trade: LaunchDetail["recentTrades"][number]; launch: LaunchDetail };
+      if (useSignedWebFlow) {
+        await ensureWebTradingSession(walletAddress);
+        if (side === "BUY") {
+          const prep = await api.prepareTrade(detail.id, {
+            traderAddress: walletAddress,
+            amountUsdc: val,
+          });
+          const l1Sig = await personalSign(walletAddress, prep.l1SignatureBody);
+          res = await api.submitSignedTrade(detail.id, {
+            intentId: prep.intentId,
+            l1Sig,
+          });
+        } else {
+          res = await api.trade(detail.id, {
+            traderAddress: walletAddress,
+            side,
+            amount: val,
+            maxSlippageBps: 500,
+          });
+        }
+      } else {
+        res = await api.trade(detail.id, {
+          traderAddress: walletAddress,
+          side,
+          amount: val,
+          maxSlippageBps: 500,
+        });
+      }
       applyDetail(res.launch);
       loadWalletOverview();
       onToast(
@@ -390,9 +422,38 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
         side === "BUY" ? "buy" : "sell",
       );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : "Trade failed", "err");
+      const msg = err instanceof Error ? err.message : "Trade failed";
+      onToast(msg, "err");
+      if (onOpenBridge && msg.toLowerCase().includes("deposit")) {
+        onOpenBridge();
+      }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleClaimRewards = async () => {
+    if (!detail) return;
+    if (!walletAddress) {
+      onConnectWallet();
+      return;
+    }
+    setClaimingRewards(true);
+    try {
+      if (isLiveCore && detail.settlementMode === "CORE_DIRECT" && !hasTelegramWebAppAuth()) {
+        await ensureWebTradingSession(walletAddress);
+      }
+      const res = await api.claimRewards(detail.id, walletAddress);
+      void loadDetail();
+      loadWalletOverview();
+      onToast(
+        `Claimed ${fmtUsd(res.claimedUsdc)} (${res.rewardSymbol})`,
+        "ok",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Claim failed", "err");
+    } finally {
+      setClaimingRewards(false);
     }
   };
 
@@ -931,19 +992,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                   </tr>
                   <tr>
                     <td className="py-2 pl-4 pr-3 text-white font-semibold whitespace-nowrap">
-                      USDC (EVM)
-                    </td>
-                    <td className="py-2 px-3 text-[#b4b7c5] whitespace-nowrap">
-                      {Math.trunc(walletOv?.lighterEvm.tradingUsdc ?? 0).toLocaleString("en-US")}
-                    </td>
-                    <td className="py-2 px-3 text-[#b4b7c5] whitespace-nowrap">
-                      {fmtUsdcInt(walletOv?.lighterEvm.tradingUsdc ?? 0)}
-                    </td>
-                    <td className="py-2 pl-3 pr-4 text-[#7e8192] whitespace-nowrap">—</td>
-                  </tr>
-                  <tr>
-                    <td className="py-2 pl-4 pr-3 text-white font-semibold whitespace-nowrap">
-                      USDC (Core)
+                      USDC (Lighter Core)
                     </td>
                     <td className="py-2 px-3 text-[#b4b7c5] whitespace-nowrap">
                       {Math.trunc(walletOv?.lighterCore.tradingUsdc ?? 0).toLocaleString("en-US")}
@@ -953,6 +1002,20 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                     </td>
                     <td className="py-2 pl-3 pr-4 text-[#7e8192] whitespace-nowrap">—</td>
                   </tr>
+                  {!isCoreSettled && (
+                    <tr>
+                      <td className="py-2 pl-4 pr-3 text-white font-semibold whitespace-nowrap">
+                        USDC (EVM)
+                      </td>
+                      <td className="py-2 px-3 text-[#b4b7c5] whitespace-nowrap">
+                        {Math.trunc(walletOv?.lighterEvm.tradingUsdc ?? 0).toLocaleString("en-US")}
+                      </td>
+                      <td className="py-2 px-3 text-[#b4b7c5] whitespace-nowrap">
+                        {fmtUsdcInt(walletOv?.lighterEvm.tradingUsdc ?? 0)}
+                      </td>
+                      <td className="py-2 pl-3 pr-4 text-[#7e8192] whitespace-nowrap">—</td>
+                    </tr>
+                  )}
                 </tbody>
               </table>
             )}
@@ -1334,6 +1397,19 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                     <span className="text-white font-semibold">{totalDistributedUsdLabel}</span>
                   </span>
                 </div>
+
+                {walletAddress && myHolder && myHolder.claimableRewardUsdc > 0.001 && (
+                  <button
+                    type="button"
+                    disabled={claimingRewards}
+                    onClick={handleClaimRewards}
+                    className="w-full h-8 rounded-[3px] bg-[#45f3ff]/15 hover:bg-[#45f3ff]/25 border border-[#45f3ff]/40 text-[#45f3ff] font-mono text-[11.5px] font-semibold cursor-pointer disabled:opacity-50 transition-colors"
+                  >
+                    {claimingRewards
+                      ? "Claiming..."
+                      : `Claim ${fmtUsd(myHolder.claimableRewardUsdc)} (${r.rewardSymbol})`}
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -1413,6 +1489,15 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                   {isCoreSettled ? "Core USDC" : "EVM USDC"}
                 </span>
                 <span className="text-white font-medium">{fmtUsdcInt(activeRealmUsdc)}</span>
+                {walletAddress && activeRealmUsdc <= 0 && onOpenBridge && (
+                  <button
+                    type="button"
+                    onClick={onOpenBridge}
+                    className="text-[11px] text-[#45f3ff] hover:underline cursor-pointer"
+                  >
+                    Deposit
+                  </button>
+                )}
               </div>
             </div>
 

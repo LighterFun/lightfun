@@ -23,6 +23,8 @@ import type {
   VaultPoolStatus,
 } from "@lighter-pad/shared";
 
+import { getStoredWebSessionToken } from "./webWallet";
+
 export const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/+$/, "");
 
 function getTelegramInitData(): string {
@@ -36,11 +38,13 @@ function getTelegramInitData(): string {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const tgInitData = getTelegramInitData();
+  const webSession = getStoredWebSessionToken();
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       "content-type": "application/json",
       ...(tgInitData ? { "X-Telegram-Init-Data": tgInitData } : {}),
+      ...(webSession ? { "X-LightFun-Session": webSession } : {}),
       ...(init?.headers || {}),
     },
   });
@@ -51,10 +55,75 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export interface WebSessionStatus {
+  address: string;
+  accountFound: boolean;
+  accountIndex: number;
+  availableUsdc: number;
+  spotUsdc: number;
+  totalAssetValue: number;
+  apiKeyIndex: number;
+  keyRegistered: boolean;
+  sessionValid: boolean;
+  readyToTrade: boolean;
+  explorerUrl?: string;
+}
+
+export interface PreparedWebSessionAuth {
+  intentId: string;
+  mode: "CHANGE_PUB_KEY" | "LOGIN_CHALLENGE";
+  address: string;
+  accountIndex: number;
+  apiKeyIndex: number;
+  l1SignatureBody: string;
+  expiresAt: number;
+}
+
+export interface VerifiedWebSession {
+  sessionToken: string;
+  expiresAt: number;
+  address: string;
+  accountIndex: number;
+  apiKeyIndex: number;
+  registered: boolean;
+  txHash?: string;
+}
+
+export interface PreparedWebLaunch {
+  intentId: string;
+  launchId: string;
+  creatorAddress: string;
+  vaultMasterIndex: number;
+  vaultSubaccountIndex: number;
+  creationFeeUsdc: number;
+  initialBuyUsdc: number;
+  totalUsdc: number;
+  transferFeeUsdc: number;
+  chainId: number;
+  l1SignatureBody: string;
+  expiresAt: number;
+}
+
+export interface PreparedWebCoreRoute {
+  intentId: string;
+  address: string;
+  fromRoute: "PERPS" | "SPOT";
+  toRoute: "PERPS" | "SPOT";
+  accountIndex: number;
+  amountUsdc: number;
+  transferFeeUsdc: number;
+  chainId: number;
+  l1SignatureBody: string;
+  expiresAt: number;
+}
+
 export interface HealthResponse {
   ok: boolean;
   service: string;
   ts: number;
+  settlementMode?: string;
+  creationFee?: number;
+  vaultPool?: VaultPoolStatus;
   lighterSync: {
     source: string;
     perpsCount: number;
@@ -72,7 +141,6 @@ export interface HealthResponse {
     latestBlock: number | null;
     rpcUrl?: string;
     explorerUrl?: string;
-    faucetUrl?: string;
     mode: "DEVNET_RPC_LIVE" | "BACKEND_FIRST_LOCAL";
   };
 }
@@ -225,6 +293,21 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  webSessionStatus: (address: string) =>
+    request<WebSessionStatus>(`/api/web/session/status?address=${encodeURIComponent(address)}`),
+
+  prepareWebSession: (address: string) =>
+    request<PreparedWebSessionAuth>("/api/web/session/prepare", {
+      method: "POST",
+      body: JSON.stringify({ address }),
+    }),
+
+  verifyWebSession: (body: { intentId: string; address: string; l1Sig: string }) =>
+    request<VerifiedWebSession>("/api/web/session/verify", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
   bridgeCoreRoute: (body: {
     address: string;
     fromRoute: "PERPS" | "SPOT";
@@ -239,17 +322,31 @@ export const api = {
       },
     ),
 
+  prepareCoreRoute: (body: {
+    address: string;
+    fromRoute: "PERPS" | "SPOT";
+    toRoute: "PERPS" | "SPOT";
+    amountUsdc: number;
+  }) =>
+    request<PreparedWebCoreRoute>("/api/bridge/core-route/prepare", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  submitSignedCoreRoute: (body: { intentId: string; l1Sig: string }) =>
+    request<{ txHash: string; executionMode: string; amountUsdc: number; feeUsdc: number }>(
+      "/api/bridge/core-route/submit",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+
   bridgeWithdrawL1: (body: { address: string; route: "PERPS" | "SPOT"; amountUsdc: number }) =>
     request<{ txHash: string; executionMode: string }>("/api/bridge/withdraw-l1", {
       method: "POST",
       body: JSON.stringify(body),
     }),
-
-  faucetTopUp: (address: string) =>
-    request<{ addedEvmUsdc: number; addedCoreUsdc: number; wallet: WalletOverviewResponse }>(
-      `/api/wallets/${encodeURIComponent(address)}/faucet`,
-      { method: "POST" },
-    ),
 
   listLaunches: (params?: { mode?: LaunchMode | "ALL"; search?: string; sort?: string }) => {
     const sp = new URLSearchParams();
@@ -264,6 +361,18 @@ export const api = {
 
   createLaunch: (body: CreateLaunchInput) =>
     request<LaunchDetail>("/api/launches", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  prepareLaunch: (body: CreateLaunchInput) =>
+    request<PreparedWebLaunch>("/api/launches/prepare", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  submitSignedLaunch: (body: { intentId: string; l1Sig: string }) =>
+    request<LaunchDetail>("/api/launches/submit", {
       method: "POST",
       body: JSON.stringify(body),
     }),
