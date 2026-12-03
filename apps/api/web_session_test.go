@@ -161,7 +161,7 @@ func TestNonCustodialWebFlowEndToEnd(t *testing.T) {
 		AllowPaperTrading:     false,
 		SeedDemoLaunches:      false,
 		SettlementMode:        "CORE_DIRECT",
-		LaunchCreationFeeUSDC: 5.0,
+		LaunchCreationFeeUSDC: 6.0,
 		VaultPoolTarget:       5,
 		SystemWallet:          vaultAddr,
 	}
@@ -302,7 +302,7 @@ func TestNonCustodialWebFlowEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareWebLaunch: %v", err)
 	}
-	if prepLaunch.VaultMasterIndex != vaultMasterIdx || prepLaunch.TotalUsdc != 30 {
+	if prepLaunch.VaultMasterIndex != vaultMasterIdx || prepLaunch.TotalUsdc != 31 {
 		t.Fatalf("unexpected PreparedWebLaunch: %+v", prepLaunch)
 	}
 	launchSig, _ := SignL1PersonalMessage(l1PrivHex, prepLaunch.L1SignatureBody)

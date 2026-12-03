@@ -699,7 +699,7 @@ func TestRichMessageFormattingAndBotViews(t *testing.T) {
 		t.Fatalf("parseTickerAndName without $ failed: sym=%q name=%q", sym, name)
 	}
 	panelTxt, panelKb := bot.renderLaunchPanel(draft, "")
-	for _, want := range []string{"Create a token on LightFun", "Symbol: <b>required</b>", "Name: <b>required</b>", "Picture: <b>required</b>", "$10 (+ $5 fee)"} {
+	for _, want := range []string{"Create a token on LightFun", "Symbol: <b>required</b>", "Name: <b>required</b>", "Picture: <b>required</b>", "$10 (+ $6 fee)"} {
 		if !strings.Contains(panelTxt, want) {
 			t.Fatalf("launch panel missing %q:\n%s", want, panelTxt)
 		}

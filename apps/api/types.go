@@ -20,7 +20,7 @@ const (
 	TokenTreasuryBps = 80
 	AdminTreasuryBps = 20
 
-	LaunchCreationFeeUSDC  = 5.0
+	LaunchCreationFeeUSDC  = 6.0
 	DefaultVaultPoolTarget = 5
 
 	PerpOpenMinUSDC    = 12.0

@@ -6,7 +6,7 @@ export const LAUNCH_MODES = [
   "CORE_TICKER_LAUNCH",
 ] as const;
 
-export const LAUNCH_CREATION_FEE_USDC = 5;
+export const LAUNCH_CREATION_FEE_USDC = 6;
 
 export type LaunchMode = (typeof LAUNCH_MODES)[number];
 
