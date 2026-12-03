@@ -446,6 +446,9 @@ func (m *VaultPoolManager) finalizePendingVaults(ctx context.Context) {
 
 	for _, p := range list {
 		if err := m.finalizeSingleVault(ctx, p.id, p.addr); err != nil {
+			if !strings.Contains(err.Error(), "waiting for initial 5 USDC") {
+				log.Printf("vault pool: finalize %s (%s): %v", p.id, shortAddress(p.addr), err)
+			}
 			_, _ = m.db.Exec(`UPDATE token_vault_pool SET error_msg=?, updated_at=? WHERE id=?`,
 				err.Error(), time.Now().UnixMilli(), p.id)
 		}
@@ -475,13 +478,15 @@ func (m *VaultPoolManager) finalizeSingleVault(ctx context.Context, vaultID, mas
 	if masterIdx <= 0 {
 		return errors.New("master account index not yet assigned")
 	}
+	_, _ = m.db.Exec(`UPDATE token_vault_pool SET master_account_index=?, updated_at=? WHERE id=? AND master_account_index=0`,
+		masterIdx, time.Now().UnixMilli(), vaultID)
 
 	masterPriv, err := m.decryptVaultMasterKey(vaultID)
 	if err != nil {
 		return err
 	}
 
-	// 1. Register Master API key
+	// 1. Register Master API key (automatically signs ChangePubKey L1 ownership proof & waits for sequencer confirmation)
 	masterTxClient, masterAPIKey, err := m.ensureVaultAPIKey(ctx, vaultID, "master_api", masterIdx, masterPriv)
 	if err != nil {
 		return fmt.Errorf("register master API key: %w", err)
@@ -497,12 +502,12 @@ func (m *VaultPoolManager) finalizeSingleVault(ctx context.Context, vaultID, mas
 		if _, err := m.lighter.SendSignedTx(ctx, subTx); err != nil {
 			return fmt.Errorf("send CreateSubAccount tx: %w", err)
 		}
-		// Poll briefly for newly allocated subaccount index
-		for i := 0; i < 6; i++ {
+		// Poll for newly allocated subaccount index
+		for i := 0; i < 10; i++ {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(750 * time.Millisecond):
+			case <-time.After(1000 * time.Millisecond):
 			}
 			refreshed := m.lighter.FetchCoreAccountsByL1(ctx, masterAddr)
 			for _, a := range refreshed {
@@ -519,6 +524,8 @@ func (m *VaultPoolManager) finalizeSingleVault(ctx context.Context, vaultID, mas
 			return errors.New("subaccount creation pending confirmation on Lighter Core")
 		}
 	}
+	_, _ = m.db.Exec(`UPDATE token_vault_pool SET subaccount_index=?, updated_at=? WHERE id=? AND subaccount_index=0`,
+		subIdx, time.Now().UnixMilli(), vaultID)
 
 	// 3. Register Subaccount API key
 	_, subAPIKey, err := m.ensureVaultAPIKey(ctx, vaultID, "sub_api", subIdx, masterPriv)
@@ -526,11 +533,13 @@ func (m *VaultPoolManager) finalizeSingleVault(ctx context.Context, vaultID, mas
 		return fmt.Errorf("register subaccount API key: %w", err)
 	}
 
-	// 4. Sweep initial activation 5 USDC back to Treasury so empty Master starts at cleanly 0.00 USDC
+	// 4. Sweep initial activation 5 USDC back to Treasury so empty Master starts at ~0.00 USDC (no funds trapped)
 	treasuryIdx := m.ResolveTreasuryAccountIndex(ctx)
 	if treasuryIdx > 0 && treasuryIdx != masterIdx && masterAvail >= 1.05 {
 		authTok, _ := masterTxClient.GetAuthToken(time.Now().Add(5 * time.Minute))
-		_ = m.lighter.ExecuteCoreTransferWithRetry(ctx, masterIdx, treasuryIdx, authTok, func(fee TransferFeeInfo) error {
+		var sweptAmt float64
+		var sweepTxHash string
+		sweepErr := m.lighter.ExecuteCoreTransferWithRetry(ctx, masterIdx, treasuryIdx, authTok, func(fee TransferFeeInfo) error {
 			sweepAmt := math.Floor((masterAvail-fee.TransferFeeUSDC-0.01)*1e6) / 1e6
 			if sweepAmt < 1.0 {
 				return nil
@@ -552,9 +561,19 @@ func (m *VaultPoolManager) finalizeSingleVault(ctx context.Context, vaultID, mas
 				return sErr
 			}
 			txInfo.L1Sig = sig
-			_, sendErr := m.lighter.SendSignedTx(ctx, txInfo)
+			h, sendErr := m.lighter.SendSignedTx(ctx, txInfo)
+			if sendErr == nil {
+				sweptAmt = sweepAmt
+				sweepTxHash = h
+			}
 			return sendErr
 		})
+		if sweepErr != nil {
+			log.Printf("vault pool: initial sweep master=#%d -> treasury=#%d skipped/err: %v", masterIdx, treasuryIdx, sweepErr)
+		} else if sweptAmt > 0 {
+			log.Printf("vault pool: swept $%.2f activation USDC from master=#%d -> treasury=#%d (tx=%s)",
+				sweptAmt, masterIdx, treasuryIdx, shortAddress(sweepTxHash))
+		}
 	}
 
 	now := time.Now().UnixMilli()
@@ -618,6 +637,11 @@ func (m *VaultPoolManager) ensureVaultAPIKey(
 			return nil, nil, err
 		}
 		apiPrivHex, pubHex, encPriv = priv, pub, enc
+		// Persist immediately so any retry reuses the exact same keypair instead of regenerating.
+		_, _ = m.db.Exec(
+			fmt.Sprintf(`UPDATE token_vault_pool SET %s=?, %s=?, %s=?, updated_at=? WHERE id=?`, colIdx, colPriv, colPub),
+			keyIdx, encPriv, pubHex, time.Now().UnixMilli(), vaultID,
+		)
 	}
 
 	httpClient := lighterhttp.NewClient(m.cfg.LighterAPIBase)
@@ -643,6 +667,17 @@ func (m *VaultPoolManager) ensureVaultAPIKey(
 		cTx.L1Sig = l1Sig
 		if _, sendErr := m.lighter.SendSignedTx(ctx, cTx); sendErr != nil {
 			return nil, nil, sendErr
+		}
+		// Wait briefly for Lighter sequencer to index the newly registered API key before follow-up txs.
+		for i := 0; i < 10; i++ {
+			select {
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			case <-time.After(600 * time.Millisecond):
+			}
+			if txClient.Check() == nil {
+				break
+			}
 		}
 	}
 	return txClient, &vaultAPIKeyBundle{
@@ -894,6 +929,16 @@ func sendERC20TransferEVM(ctx context.Context, rpcURL, chainIDStr, privHex, toke
 		return out.Result, nil
 	}
 
+	// Pre-check ERC-20 balance on refill wallet so we never broadcast a reverting transfer.
+	balCall := "0x70a08231" + fmt.Sprintf("%064x", common.HexToAddress(fromAddr).Big())
+	if balHex, bErr := rpcCall(fmt.Sprintf(`{"jsonrpc":"2.0","method":"eth_call","params":[{"to":"%s","data":"%s"},"latest"],"id":0}`, tokenAddr, balCall)); bErr == nil {
+		if bal, ok := new(big.Int).SetString(strings.TrimPrefix(balHex, "0x"), 16); ok && bal.Cmp(amount) < 0 {
+			haveUsdc := float64(bal.Int64()) / 1e6
+			needUsdc := float64(amount.Int64()) / 1e6
+			return "", fmt.Errorf("refill wallet USDC balance too low on chain %s (have $%.2f, need $%.2f)", chainIDStr, haveUsdc, needUsdc)
+		}
+	}
+
 	nonceHex, err := rpcCall(fmt.Sprintf(`{"jsonrpc":"2.0","method":"eth_getTransactionCount","params":["%s","pending"],"id":1}`, fromAddr))
 	if err != nil {
 		return "", fmt.Errorf("get nonce: %w", err)
@@ -906,8 +951,12 @@ func sendERC20TransferEVM(ctx context.Context, rpcURL, chainIDStr, privHex, toke
 	gasPrice := big.NewInt(100_000_000) // 0.1 gwei default for Arbitrum/Base
 	if err == nil {
 		if parsed, ok := new(big.Int).SetString(strings.TrimPrefix(gasPriceHex, "0x"), 16); ok && parsed.Sign() > 0 {
-			// Add 20% headroom for fast L2 inclusion
-			gasPrice = new(big.Int).Div(new(big.Int).Mul(parsed, big.NewInt(12)), big.NewInt(10))
+			// Add 50% headroom with a 0.01 gwei floor for fast Base/Arbitrum next-block inclusion
+			gasPrice = new(big.Int).Div(new(big.Int).Mul(parsed, big.NewInt(15)), big.NewInt(10))
+			minFloor := big.NewInt(10_000_000) // 0.01 gwei
+			if gasPrice.Cmp(minFloor) < 0 {
+				gasPrice = minFloor
+			}
 		}
 	}
 

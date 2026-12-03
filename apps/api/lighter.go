@@ -1280,7 +1280,7 @@ func (c *LighterClient) FetchCoreAccountsByL1(ctx context.Context, address strin
 	}
 	tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	url := fmt.Sprintf("%s/api/v1/account?by=l1_address&value=%s", c.cfg.LighterAPIBase, address)
+	url := fmt.Sprintf("%s/api/v1/account?by=l1_address&value=%s", c.cfg.LighterAPIBase, toEIP55Address(address))
 	return c.fetchAllCoreAccountsURL(tctx, url, "MAINNET_CORE")
 }
 
