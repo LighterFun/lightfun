@@ -132,7 +132,7 @@ func (a *CoreDirectSettlementAdapter) SettleSell(
 	}
 
 	rawAmt := int64(math.Round(netUsdc * 1e6))
-	txHash, _, err := a.eng.vaults.TransferFromVault(
+	txHash, _, err := a.eng.vaults.TransferFromVaultNet(
 		ctx,
 		vault.ID,
 		false, // from Master vault
@@ -177,10 +177,10 @@ func (a *CoreDirectSettlementAdapter) sweepProtocolFee(vaultID, launchID string,
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	treasuryIdx := a.eng.vaults.ResolveTreasuryAccountIndex(ctx)
-	if treasuryIdx <= 0 || amountUsdc < 1.0 {
+	if treasuryIdx <= 0 || amountUsdc < 2.0 {
 		return
 	}
-	_, _, err := a.eng.vaults.TransferFromVault(
+	_, _, err := a.eng.vaults.TransferFromVaultNet(
 		ctx,
 		vaultID,
 		false,
@@ -239,11 +239,11 @@ func (a *CoreDirectSettlementAdapter) SettleRewardClaim(
 		}
 	}
 
-	// Fallback / USDC reward payout
+	// Fallback / USDC reward payout (net of Lighter cross-account transfer fee so subaccount never drifts)
 	if amountUsdc < 1.0 {
 		return "", fmt.Errorf("minimum on-chain USDC claim is $1.00 (currently $%.2f accrued — keep holding)", amountUsdc)
 	}
-	txHash, _, err := a.eng.vaults.TransferFromVault(
+	txHash, _, err := a.eng.vaults.TransferFromVaultNet(
 		ctx,
 		vault.ID,
 		true,

@@ -1076,15 +1076,46 @@ func (c *LighterClient) QueryTransferFee(ctx context.Context, fromAcc, toAcc int
 		return TransferFeeInfo{}
 	}
 	var raw struct {
-		TransferFeeInt int64 `json:"transfer_fee_int"`
+		TransferFeeUSDC int64 `json:"transfer_fee_usdc"`
+		TransferFeeInt  int64 `json:"transfer_fee_int"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return TransferFeeInfo{}
 	}
-	return TransferFeeInfo{
-		RawFee:          raw.TransferFeeInt,
-		TransferFeeUSDC: float64(raw.TransferFeeInt) / 1e6,
+	rawFee := raw.TransferFeeUSDC
+	if rawFee <= 0 {
+		rawFee = raw.TransferFeeInt
 	}
+	return TransferFeeInfo{
+		RawFee:          rawFee,
+		TransferFeeUSDC: float64(rawFee) / 1e6,
+	}
+}
+
+func parseSuggestedTransferFee(err error) (int64, bool) {
+	if err == nil {
+		return 0, false
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	const marker = "suggested fee:"
+	idx := strings.Index(low, marker)
+	if idx < 0 {
+		return 0, false
+	}
+	rest := strings.TrimSpace(msg[idx+len(marker):])
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	val, pErr := strconv.ParseInt(rest[:end], 10, 64)
+	if pErr != nil || val < 0 {
+		return 0, false
+	}
+	return val, true
 }
 
 func (c *LighterClient) ExecuteCoreTransferWithRetry(
@@ -1094,13 +1125,25 @@ func (c *LighterClient) ExecuteCoreTransferWithRetry(
 	submit func(fee TransferFeeInfo) error,
 ) error {
 	var lastErr error
+	var suggestedFee *TransferFeeInfo
 	for attempt := 0; attempt < 3; attempt++ {
-		fee := c.QueryTransferFee(ctx, fromAcc, toAcc, authToken)
+		var fee TransferFeeInfo
+		if suggestedFee != nil {
+			fee = *suggestedFee
+			suggestedFee = nil
+		} else {
+			fee = c.QueryTransferFee(ctx, fromAcc, toAcc, authToken)
+		}
 		err := submit(fee)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
+		if rawFee, ok := parseSuggestedTransferFee(err); ok {
+			f := TransferFeeInfo{RawFee: rawFee, TransferFeeUSDC: float64(rawFee) / 1e6}
+			suggestedFee = &f
+			continue
+		}
 		low := strings.ToLower(err.Error())
 		if !strings.Contains(low, "fee") && !strings.Contains(low, "nonce") && !strings.Contains(low, "stale") {
 			return err

@@ -795,6 +795,35 @@ func (m *VaultPoolManager) TransferFromVault(
 	rawAmount int64,
 	memo [32]byte,
 ) (string, float64, error) {
+	return m.transferFromVaultInternal(ctx, vaultID, fromSubaccount, toAccountIndex, assetIndex, fromRoute, toRoute, rawAmount, false, memo)
+}
+
+// TransferFromVaultNet deducts Lighter's live cross-account USDC transfer fee from grossRawAmount so the vault
+// debits exactly grossRawAmount total (Amount + USDCFee == grossRawAmount) with zero bonding-curve reserve drift.
+func (m *VaultPoolManager) TransferFromVaultNet(
+	ctx context.Context,
+	vaultID string,
+	fromSubaccount bool,
+	toAccountIndex int64,
+	assetIndex int16,
+	fromRoute, toRoute uint8,
+	grossRawAmount int64,
+	memo [32]byte,
+) (string, float64, error) {
+	return m.transferFromVaultInternal(ctx, vaultID, fromSubaccount, toAccountIndex, assetIndex, fromRoute, toRoute, grossRawAmount, true, memo)
+}
+
+func (m *VaultPoolManager) transferFromVaultInternal(
+	ctx context.Context,
+	vaultID string,
+	fromSubaccount bool,
+	toAccountIndex int64,
+	assetIndex int16,
+	fromRoute, toRoute uint8,
+	rawAmount int64,
+	deductFee bool,
+	memo [32]byte,
+) (string, float64, error) {
 	if toAccountIndex <= 0 || rawAmount <= 0 {
 		return "", 0, errors.New("valid recipient account index and positive amount required")
 	}
@@ -807,12 +836,20 @@ func (m *VaultPoolManager) TransferFromVault(
 	var usedFee float64
 	err = m.lighter.ExecuteCoreTransferWithRetry(ctx, fromIdx, toAccountIndex, authTok, func(fee TransferFeeInfo) error {
 		usedFee = fee.TransferFeeUSDC
+		sendAmount := rawAmount
+		if deductFee && assetIndex == usdcAssetIndex {
+			sendAmount = rawAmount - fee.RawFee
+			if sendAmount < 1_000_000 {
+				return fmt.Errorf("payout ($%.2f) must exceed Lighter transfer fee ($%.2f) + $1.00 minimum",
+					float64(rawAmount)/1e6, fee.TransferFeeUSDC)
+			}
+		}
 		txInfo, tErr := tc.GetTransferTransaction(&lightertypes.TransferTxReq{
 			ToAccountIndex: toAccountIndex,
 			AssetIndex:     assetIndex,
 			FromRouteType:  fromRoute,
 			ToRouteType:    toRoute,
-			Amount:         rawAmount,
+			Amount:         sendAmount,
 			USDCFee:        fee.RawFee,
 			Memo:           memo,
 		}, nil)

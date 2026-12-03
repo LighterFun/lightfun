@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -343,5 +344,43 @@ func TestNonCustodialWebFlowEndToEnd(t *testing.T) {
 	})
 	if err != nil || sellTrade.InteropStatus != "SETTLED_CORE" {
 		t.Fatalf("verified web SELL failed: trade=%+v err=%v", sellTrade, err)
+	}
+}
+
+func TestQueryTransferFeeUsdcFieldAndSuggestedFeeRetry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("to_account_index") == "281474976388574" {
+			_, _ = w.Write([]byte(`{"code":200,"transfer_fee_usdc":0}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":200,"transfer_fee_usdc":1000000}`))
+	}))
+	defer srv.Close()
+
+	c := NewLighterClient(Config{LighterAPIBase: srv.URL})
+	crossFee := c.QueryTransferFee(context.Background(), 774409, 774404, "")
+	if crossFee.RawFee != 1000000 || crossFee.TransferFeeUSDC != 1.0 {
+		t.Fatalf("expected cross-account fee 1000000 ($1.00), got %+v", crossFee)
+	}
+	subFee := c.QueryTransferFee(context.Background(), 774409, 281474976388574, "")
+	if subFee.RawFee != 0 || subFee.TransferFeeUSDC != 0 {
+		t.Fatalf("expected free master->subaccount fee 0, got %+v", subFee)
+	}
+
+	// Verify suggested-fee retry parser handles Lighter's live rejection message
+	var seenFees []int64
+	err := c.ExecuteCoreTransferWithRetry(context.Background(), 774409, 281474976388574, "", func(fee TransferFeeInfo) error {
+		seenFees = append(seenFees, fee.RawFee)
+		if fee.RawFee < 1000000 {
+			return errors.New("invalid transfer fee: use the fee from the transfer fee endpoint: Suggested fee: 1000000, given fee: 0")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ExecuteCoreTransferWithRetry suggested fee failed: %v", err)
+	}
+	if len(seenFees) != 2 || seenFees[0] != 0 || seenFees[1] != 1000000 {
+		t.Fatalf("unexpected retry fee sequence: %v", seenFees)
 	}
 }
