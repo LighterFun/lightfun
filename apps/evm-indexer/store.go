@@ -146,10 +146,10 @@ func (s *Store) SetBackfilled(ctx context.Context, blockNum int64, blockHash str
 	_, err := s.pool.Exec(ctx, `
 		UPDATE evm_indexer_state
 		SET backfilled = TRUE,
-		    last_block_number = GREATEST(last_block_number, $1),
-		    last_block_hash = CASE WHEN $1 >= last_block_number AND $2 <> '' THEN $2 ELSE last_block_hash END,
-		    last_block_time = CASE WHEN $1 >= last_block_number AND $3 > 0 THEN $3 ELSE last_block_time END,
-		    updated_at = $4
+		    last_block_number = GREATEST(last_block_number, $1::bigint),
+		    last_block_hash = CASE WHEN $1::bigint >= last_block_number AND $2 <> '' THEN $2 ELSE last_block_hash END,
+		    last_block_time = CASE WHEN $1::bigint >= last_block_number AND $3::bigint > 0 THEN $3::bigint ELSE last_block_time END,
+		    updated_at = $4::bigint
 		WHERE id = 1
 	`, blockNum, blockHash, blockTimeMs, time.Now().UnixMilli())
 	return err
@@ -193,10 +193,10 @@ func (s *Store) AdvanceCursor(ctx context.Context, blockNum int64, blockHash, pa
 
 	_, err = tx.Exec(ctx, `
 		UPDATE evm_indexer_state
-		SET last_block_number = GREATEST(last_block_number, $1),
-		    last_block_hash = CASE WHEN $1 >= last_block_number AND $2 <> '' THEN $2 ELSE last_block_hash END,
-		    last_block_time = CASE WHEN $1 >= last_block_number AND $3 > 0 THEN $3 ELSE last_block_time END,
-		    updated_at = $4
+		SET last_block_number = GREATEST(last_block_number, $1::bigint),
+		    last_block_hash = CASE WHEN $1::bigint >= last_block_number AND $2 <> '' THEN $2 ELSE last_block_hash END,
+		    last_block_time = CASE WHEN $1::bigint >= last_block_number AND $3::bigint > 0 THEN $3::bigint ELSE last_block_time END,
+		    updated_at = $4::bigint
 		WHERE id = 1
 	`, blockNum, strings.ToLower(blockHash), blockTimeMs, time.Now().UnixMilli())
 	if err != nil {
