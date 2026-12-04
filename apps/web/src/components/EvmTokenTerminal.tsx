@@ -388,30 +388,30 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
               </div>
 
               <div className="relative z-10 h-full px-3 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0 shrink">
                   <MarketAvatar
                     symbol={token?.symbol || "EVM"}
                     kind="SPOT"
                     baseSymbol={token?.symbol || "EVM"}
-                    size={32}
+                    size={30}
                     priority
                   />
                   <div className="min-w-0 leading-none">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[17px] font-bold tracking-[-0.02em] text-white truncate">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[16px] 2xl:text-[17px] font-bold tracking-[-0.02em] text-white truncate">
                         {token?.symbol || shortTraderAddr(tokenAddress)}
                       </span>
-                      <span className="font-mono text-[9.5px] uppercase tracking-[0.06em] px-1.5 py-0.5 rounded-[3px] bg-[#45f3ff]/12 text-[#45f3ff] border border-[#45f3ff]/25 shrink-0">
-                        EVM Devnet
+                      <span className="font-mono text-[9.5px] uppercase tracking-[0.05em] px-1.5 py-0.5 rounded-[3px] bg-[#45f3ff]/12 text-[#45f3ff] border border-[#45f3ff]/25 shrink-0">
+                        EVM
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5 mt-1 text-[11px] text-[#8a8f9e] font-mono">
-                      <span className="truncate max-w-[140px]">{token?.name || "Loading..."}</span>
+                    <div className="flex items-center gap-1.5 mt-1 text-[10.5px] text-[#8a8f9e] font-mono">
+                      <span className="hidden 2xl:inline truncate max-w-[120px]">{token?.name || "Loading..."}</span>
                       <button
                         type="button"
                         onClick={handleCopyAddress}
                         title="Copy contract address"
-                        className="inline-flex items-center gap-1 text-[#6d7184] hover:text-white transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[#6d7184] hover:text-white transition-colors cursor-pointer shrink-0"
                       >
                         <span>{shortTraderAddr(token?.address || tokenAddress)}</span>
                         {copied ? (
@@ -425,7 +425,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                         target="_blank"
                         rel="noopener noreferrer"
                         title="View on Lighter EVM Devnet Explorer"
-                        className="text-[#6d7184] hover:text-white transition-colors"
+                        className="text-[#6d7184] hover:text-white transition-colors shrink-0"
                       >
                         <ExternalLink className="w-3 h-3" />
                       </a>
@@ -434,47 +434,47 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                 </div>
 
                 {/* Right Stats Strip */}
-                <div className="flex items-center overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                <div className="flex items-center shrink-0 whitespace-nowrap">
                   <div className="hidden md:flex items-center font-mono tabular-nums">
-                    <div className="w-[74px] 2xl:w-[82px] shrink-0">
-                      <div className="text-[10px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
+                    <div className="w-[68px] 2xl:w-[78px] shrink-0">
+                      <div className="text-[9.5px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         Market Cap
                       </div>
-                      <div className="text-[12.5px] 2xl:text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
+                      <div className="text-[12px] 2xl:text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
                         {token?.marketCapUsd && token.marketCapUsd > 0 ? fmtUsd(token.marketCapUsd, true) : "—"}
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="mx-2.5 2xl:mx-3.5 h-7 w-px bg-white/[0.08] shrink-0" />
+                    <div aria-hidden="true" className="mx-2 2xl:mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
 
-                    <div className="w-[70px] 2xl:w-[78px] shrink-0">
-                      <div className="text-[10px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
+                    <div className="w-[62px] 2xl:w-[72px] shrink-0">
+                      <div className="text-[9.5px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         Liquidity
                       </div>
-                      <div className="text-[12.5px] 2xl:text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
+                      <div className="text-[12px] 2xl:text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
                         {token && token.liquidityUsd > 0 ? fmtUsd(token.liquidityUsd, true) : "—"}
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="mx-2.5 2xl:mx-3.5 h-7 w-px bg-white/[0.08] shrink-0" />
+                    <div aria-hidden="true" className="hidden 2xl:block mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
 
-                    <div className="w-[62px] 2xl:w-[68px] shrink-0">
-                      <div className="text-[10px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
+                    <div className="hidden 2xl:block w-[56px] shrink-0">
+                      <div className="text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         Holders
                       </div>
-                      <div className="text-[12.5px] 2xl:text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
+                      <div className="text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
                         {token ? token.holdersCount.toLocaleString("en-US") : "—"}
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="mx-2.5 2xl:mx-3.5 h-7 w-px bg-white/[0.08] shrink-0" />
+                    <div aria-hidden="true" className="mx-2 2xl:mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
 
-                    <div className="w-[62px] 2xl:w-[68px] shrink-0">
-                      <div className="text-[10px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
+                    <div className="w-[58px] 2xl:w-[66px] shrink-0">
+                      <div className="text-[9.5px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         24h Change
                       </div>
                       <div
-                        className={`text-[12.5px] 2xl:text-[13px] font-semibold mt-0.5 [text-shadow:0_1px_8px_rgba(6,6,12,0.92)] ${
+                        className={`text-[12px] 2xl:text-[13px] font-semibold mt-0.5 [text-shadow:0_1px_8px_rgba(6,6,12,0.92)] ${
                           change24h >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
                         }`}
                       >
@@ -482,11 +482,11 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="ml-2 mr-1 2xl:ml-2.5 2xl:mr-1.5 h-7 w-px bg-white/[0.08] shrink-0" />
+                    <div aria-hidden="true" className="ml-1.5 mr-1 2xl:ml-2.5 2xl:mr-1.5 h-7 w-px bg-white/[0.08] shrink-0" />
                   </div>
 
                   <div className={`${priceSlotWidthClass} text-right font-mono tabular-nums shrink-0`}>
-                    <div className="text-[21px] sm:text-[22px] 2xl:text-[26px] font-bold tracking-[-0.03em] leading-none text-white [text-shadow:0_1px_10px_rgba(6,6,12,0.95)]">
+                    <div className="text-[19px] sm:text-[20px] 2xl:text-[24px] font-bold tracking-[-0.03em] leading-none text-white [text-shadow:0_1px_10px_rgba(6,6,12,0.95)]">
                       {formattedPrice}
                     </div>
                   </div>
