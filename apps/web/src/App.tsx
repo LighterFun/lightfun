@@ -1149,8 +1149,11 @@ export const App: React.FC = () => {
               tokenAddress={selectedEvmAddress}
               perps={perps}
               spots={spots}
+              walletAddress={walletAddress}
               onSelectCoreMarket={openCoreMarket}
               onSelectEvmToken={openEvmToken}
+              onConnectWallet={handleConnectWallet}
+              onToast={showToast}
             />
           ) : view === "CORE_TERMINAL" && selectedCoreMarket ? (
             <CoreMarketTerminal

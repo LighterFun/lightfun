@@ -692,7 +692,7 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
               <span className="text-[#a9aec0] truncate">
                 {devnetInfo?.latestBlock
                   ? `#${devnetInfo.latestBlock.toLocaleString("en-US")}`
-                  : `Chain ${devnetInfo?.chainId ?? 19529}`}
+                  : "Devnet"}
               </span>
               <span className="text-[#585c6e]">·</span>
               <span className="text-[#7e8192]">{evmTokens.length} tokens</span>

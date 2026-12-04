@@ -11,7 +11,7 @@ import {
   type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { Check, ChevronLeft, ChevronRight, Copy, ExternalLink, Layers, Users } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, ExternalLink } from "lucide-react";
 import {
   api,
   type EvmIndexedCandle,
@@ -26,12 +26,17 @@ import { fmtAgo, fmtChange24h, fmtMarketPrice, fmtNum, fmtUsd, shortTraderAddr }
 import { topicStream } from "../lib/stream";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { MarketAvatar } from "./MarketAvatar";
+import type { ToastKind } from "./ToastStack";
 import { TradeMarketsPanel, type TradeSelectorTab } from "./TradeMarketsPanel";
 
 type EvmTF = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+type ChartMetric = "mcap" | "price";
 type BottomTab = "trades" | "holders" | "traders" | "pools";
 
 const EVM_TFS: EvmTF[] = ["1m", "5m", "15m", "1h", "4h", "1d"];
+const BUY_PRESETS = ["10", "50", "100", "500"] as const;
+const SELL_PCTS = [25, 50, 75, 100] as const;
+
 const TF_MS: Record<EvmTF, number> = {
   "1m": 60_000,
   "5m": 300_000,
@@ -41,12 +46,24 @@ const TF_MS: Record<EvmTF, number> = {
   "1d": 86_400_000,
 };
 
+interface OhlcPoint {
+  time: UTCTimestamp;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
 interface EvmTokenTerminalProps {
   tokenAddress: string;
   perps: LighterPerpMarket[];
   spots: LighterSpotMarket[];
+  walletAddress: string | null;
   onSelectCoreMarket: (marketId: number, kind: "PERP" | "SPOT") => void;
   onSelectEvmToken: (address: string) => void;
+  onConnectWallet: () => void;
+  onToast: (text: string, kind?: ToastKind) => void;
 }
 
 function fmtSignedUsd(n: number): string {
@@ -60,12 +77,102 @@ function fmtCompactPrice(n: number | null | undefined): string {
   return fmtMarketPrice(n);
 }
 
+/**
+ * Formats Total Supply cleanly without decimal dots (e.g. 1,000,000,000,000 -> "1T",
+ * 1,000,000,000 -> "1B", 100,000,000 -> "100M", 50,000 -> "50K").
+ */
+function fmtWholeSupply(n: number | null | undefined): string {
+  if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) return "—";
+  if (n >= 999_500_000_000) return `${Math.round(n / 1e12).toLocaleString("en-US")}T`;
+  if (n >= 999_500_000) return `${Math.round(n / 1e9).toLocaleString("en-US")}B`;
+  if (n >= 999_500) return `${Math.round(n / 1e6).toLocaleString("en-US")}M`;
+  if (n >= 10_000) return `${Math.round(n / 1e3).toLocaleString("en-US")}K`;
+  if (n < 1) return "<1";
+  return Math.round(n).toLocaleString("en-US");
+}
+
+function fmtConcentrationPct(pct: number | null | undefined): string {
+  if (typeof pct !== "number" || !Number.isFinite(pct)) return "—";
+  const rounded = Math.round(pct * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`;
+}
+
+function formatMcapAxis(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return "";
+  if (val >= 1e9) return `$${(val / 1e9).toFixed(2)}B`;
+  if (val >= 1e6) return `$${(val / 1e6).toFixed(2)}M`;
+  if (val >= 1e3) return `$${(val / 1e3).toFixed(1)}K`;
+  return `$${val.toFixed(0)}`;
+}
+
+function formatPriceAxis(val: number): string {
+  if (!Number.isFinite(val) || val <= 0) return "";
+  return fmtMarketPrice(val);
+}
+
+/**
+ * Builds continuous OHLC candlesticks (open = previous close, clamped high/low)
+ * so DEX swap charts have crisp, connected bodies and wicks just like Perp/Spot charts.
+ */
+function buildContinuousEvmCandles(
+  raw: EvmIndexedCandle[],
+  scale: number,
+  livePrice?: number | null,
+): OhlcPoint[] {
+  if (raw.length === 0) return [];
+  const sorted = [...raw]
+    .filter((c) => Number.isFinite(c.t) && c.t > 0 && Number.isFinite(c.c) && c.c > 0)
+    .sort((a, b) => a.t - b.t);
+  if (sorted.length === 0) return [];
+
+  const mult = scale > 0 ? scale : 1;
+  const out: OhlcPoint[] = [];
+  let prevClose = 0;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const c = sorted[i];
+    const rawOpen = (c.o > 0 ? c.o : c.c) * mult;
+    const rawClose = c.c * mult;
+    const rawHigh = (c.h > 0 ? c.h : Math.max(c.o, c.c)) * mult;
+    const rawLow = (c.l > 0 ? c.l : Math.min(c.o, c.c)) * mult;
+
+    const open = prevClose > 0 ? prevClose : rawOpen;
+    const close = rawClose;
+    const high = Math.max(open, close, rawHigh);
+    const low = Math.min(open, close, rawLow);
+
+    out.push({
+      time: Math.floor(c.t / 1000) as UTCTimestamp,
+      open,
+      high,
+      low,
+      close,
+      volume: Math.max(0, c.v),
+    });
+    prevClose = close;
+  }
+
+  // Anchor the latest candle close to live spot price when close enough in time
+  if (typeof livePrice === "number" && livePrice > 0 && out.length > 0) {
+    const scaledLive = livePrice * mult;
+    const last = out[out.length - 1];
+    last.close = scaledLive;
+    last.high = Math.max(last.high, scaledLive);
+    last.low = Math.min(last.low, scaledLive);
+  }
+
+  return out;
+}
+
 export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   tokenAddress,
   perps,
   spots,
+  walletAddress,
   onSelectCoreMarket,
   onSelectEvmToken,
+  onConnectWallet,
+  onToast,
 }) => {
   const [marketsDockOpen, setMarketsDockOpen] = useState(true);
   const [dockTab, setDockTab] = useState<TradeSelectorTab>("EVM");
@@ -87,15 +194,22 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   const [devnetInfo, setDevnetInfo] = useState<HealthResponse["evm"] | null>(null);
 
   const [tf, setTf] = useState<EvmTF>("15m");
+  const [chartMetric, setChartMetric] = useState<ChartMetric>("mcap");
+  const [hoverCandle, setHoverCandle] = useState<OhlcPoint | null>(null);
   const [bottomTab, setBottomTab] = useState<BottomTab>("trades");
   const [traderSort, setTraderSort] = useState<"pnl" | "volume">("pnl");
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
 
+  // Right trading panel state
+  const [tradeSide, setTradeSide] = useState<"BUY" | "SELL">("BUY");
+  const [amountInput, setAmountInput] = useState("100");
+
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const candleBySecRef = useRef<Map<number, OhlcPoint>>(new Map());
 
   const handleToggleFavorite = useCallback((key: string) => {
     setFavorites((prev) => {
@@ -153,7 +267,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
     };
   }, [tokenAddress, tf]);
 
-  // Pure push SSE subscription for live blocks, token price updates, and incoming DEX swaps!
+  // Pure push SSE subscription for live blocks, token price updates, and incoming DEX swaps
   useEffect(() => {
     const low = tokenAddress.toLowerCase();
     return topicStream.subscribe(["evm", `evm:${low}`], (ev) => {
@@ -176,7 +290,6 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
             if (prev.some((x) => x.id === tr.id)) return prev;
             return [tr, ...prev].slice(0, 150);
           });
-          // Update active candle bucket in-place
           const step = TF_MS[tf];
           const bucket = Math.floor(tr.timestamp / step) * step;
           setCandles((prev) => {
@@ -200,7 +313,6 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
             }
             return prev;
           });
-          // Refresh holders & traders projections cleanly on real swap
           void Promise.all([
             api.evmTokenHolders(tokenAddress, 60).then((r) => setHolders(r.items ?? [])).catch(() => {}),
             api.evmTokenTraders(tokenAddress, traderSort, 60).then((r) => setTraders(r.items ?? [])).catch(() => {}),
@@ -210,7 +322,17 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
     });
   }, [tokenAddress, tf, traderSort]);
 
-  // Initialize Lightweight Chart
+  const supplyForMcap = token && token.totalSupply > 0 ? token.totalSupply : 0;
+  const activeMetric: ChartMetric = chartMetric === "mcap" && supplyForMcap > 0 ? "mcap" : "price";
+
+  const chartPoints = useMemo<OhlcPoint[]>(() => {
+    const scale = activeMetric === "mcap" ? supplyForMcap : 1;
+    return buildContinuousEvmCandles(candles, scale, token?.priceUsd);
+  }, [candles, activeMetric, supplyForMcap, token?.priceUsd]);
+
+  const displayOhlc = hoverCandle ?? (chartPoints.length > 0 ? chartPoints[chartPoints.length - 1] : null);
+
+  // Initialize TradingView Lightweight Chart once per token
   useEffect(() => {
     const el = chartBoxRef.current;
     if (!el) return;
@@ -238,6 +360,10 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
         borderColor: "rgba(255,255,255,0.07)",
         timeVisible: true,
         secondsVisible: false,
+        barSpacing: 14,
+        minBarSpacing: 4,
+        rightOffset: 10,
+        rightBarStaysOnScroll: true,
       },
       width: el.clientWidth,
       height: el.clientHeight,
@@ -249,7 +375,6 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
       wickUpColor: "#3cffb2",
       wickDownColor: "#f55066",
       borderVisible: false,
-      priceFormat: { type: "price", precision: 6, minMove: 0.000001 },
     });
     const vSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: "volume" },
@@ -258,6 +383,15 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
       priceLineVisible: false,
     });
     vSeries.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+
+    chart.subscribeCrosshairMove((param) => {
+      if (!param.time) {
+        setHoverCandle(null);
+        return;
+      }
+      const hit = candleBySecRef.current.get(Number(param.time)) ?? null;
+      setHoverCandle(hit);
+    });
 
     chartRef.current = chart;
     candleSeriesRef.current = cSeries;
@@ -282,38 +416,64 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
     };
   }, [tokenAddress]);
 
-  // Push candles into chart whenever candles change
+  // Push continuous candles & formatter into Lightweight Chart
   useEffect(() => {
     const cs = candleSeriesRef.current;
     const vs = volSeriesRef.current;
     if (!cs || !vs) return;
-    if (candles.length === 0) {
+
+    candleBySecRef.current = new Map(chartPoints.map((p) => [Number(p.time), p]));
+
+    if (chartPoints.length === 0) {
       cs.setData([]);
       vs.setData([]);
       return;
     }
-    const samplePx = candles[candles.length - 1]?.c ?? 1;
-    const prec = samplePx < 0.01 ? 6 : samplePx < 1 ? 5 : samplePx < 100 ? 4 : 2;
-    cs.applyOptions({
-      priceFormat: { type: "price", precision: prec, minMove: Math.pow(10, -prec) },
-    });
 
-    const cData: CandlestickData<UTCTimestamp>[] = candles.map((c) => ({
-      time: Math.floor(c.t / 1000) as UTCTimestamp,
-      open: c.o,
-      high: c.h,
-      low: c.l,
-      close: c.c,
+    if (activeMetric === "mcap") {
+      cs.applyOptions({
+        priceFormat: {
+          type: "custom",
+          minMove: 1,
+          formatter: (val: number) => formatMcapAxis(val),
+        },
+      });
+    } else {
+      const samplePx = chartPoints[chartPoints.length - 1]?.close ?? 1;
+      const minMove = samplePx < 0.001 ? 0.0000001 : samplePx < 0.1 ? 0.00001 : samplePx < 10 ? 0.0001 : 0.01;
+      cs.applyOptions({
+        priceFormat: {
+          type: "custom",
+          minMove,
+          formatter: (val: number) => formatPriceAxis(val),
+        },
+      });
+    }
+
+    const cData: CandlestickData<UTCTimestamp>[] = chartPoints.map((c) => ({
+      time: c.time,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
     }));
-    const vData = candles.map((c) => ({
-      time: Math.floor(c.t / 1000) as UTCTimestamp,
-      value: c.v,
-      color: c.c >= c.o ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 102, 120, 0.28)",
+    const vData = chartPoints.map((c) => ({
+      time: c.time,
+      value: c.volume,
+      color: c.close >= c.open ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 102, 120, 0.28)",
     }));
+
     cs.setData(cData);
     vs.setData(vData);
-    chartRef.current?.timeScale().fitContent();
-  }, [candles]);
+
+    // Keep candles well-proportioned (avoid stretching 7 bars across the entire canvas!)
+    const visibleRight = chartPoints.length - 1 + 8;
+    const visibleLeft = Math.min(0, chartPoints.length - 48);
+    chartRef.current?.timeScale().setVisibleLogicalRange({
+      from: visibleLeft,
+      to: visibleRight,
+    });
+  }, [chartPoints, activeMetric]);
 
   const handleCopyAddress = () => {
     const addr = token?.address || tokenAddress;
@@ -322,14 +482,42 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
     window.setTimeout(() => setCopied(false), 1400);
   };
 
+  const handleTradeSubmit = () => {
+    if (!walletAddress) {
+      onConnectWallet();
+      return;
+    }
+    const amt = Number(amountInput) || 0;
+    if (amt <= 0) {
+      onToast("Enter a positive amount", "err");
+      return;
+    }
+    if (pools.length === 0) {
+      onToast(`No active liquidity pool found for ${token?.symbol || "this token"} yet`, "err");
+      return;
+    }
+    onToast(
+      `EVM Devnet ${tradeSide === "BUY" ? "Buy" : "Sell"} router execution is coming online soon`,
+      "ok",
+    );
+  };
+
   const change24h = token?.change24hPct ?? 0;
-  const formattedPrice = fmtCompactPrice(token?.priceUsd);
-  const buys24 = token?.buys24h ?? 0;
-  const sells24 = token?.sells24h ?? 0;
-  const totalTx24 = buys24 + sells24;
-  const buyPct = totalTx24 > 0 ? Math.round((buys24 / totalTx24) * 100) : 50;
+  const livePriceUsd = token?.priceUsd ?? null;
+  const formattedPrice = fmtCompactPrice(livePriceUsd);
   const explorerBase = devnetInfo?.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz";
   const faucetUrl = devnetInfo?.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz";
+  const sym = token?.symbol || shortTraderAddr(tokenAddress);
+  const parsedAmount = Math.max(0, Number(amountInput) || 0);
+  const estOutput =
+    livePriceUsd && livePriceUsd > 0 && parsedAmount > 0
+      ? tradeSide === "BUY"
+        ? parsedAmount / livePriceUsd
+        : parsedAmount * livePriceUsd
+      : 0;
+
+  const fmtOhlcVal = (v: number) =>
+    (activeMetric === "mcap" ? formatMcapAxis(v) : formatPriceAxis(v)) || "—";
 
   const priceSlotWidthClass = useMemo(() => {
     const len = formattedPrice === "—" ? 7 : formattedPrice.length;
@@ -397,16 +585,11 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                     priority
                   />
                   <div className="min-w-0 leading-none">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-[16px] 2xl:text-[17px] font-bold tracking-[-0.02em] text-white truncate">
-                        {token?.symbol || shortTraderAddr(tokenAddress)}
-                      </span>
-                      <span className="font-mono text-[9.5px] uppercase tracking-[0.05em] px-1.5 py-0.5 rounded-[3px] bg-[#45f3ff]/12 text-[#45f3ff] border border-[#45f3ff]/25 shrink-0">
-                        EVM
-                      </span>
+                    <div className="font-mono text-[17px] font-bold tracking-[-0.02em] text-white truncate">
+                      {sym}
                     </div>
                     <div className="flex items-center gap-1.5 mt-1 text-[10.5px] text-[#8a8f9e] font-mono">
-                      <span className="hidden 2xl:inline truncate max-w-[120px]">{token?.name || "Loading..."}</span>
+                      <span className="hidden 2xl:inline truncate max-w-[120px]">{token?.name || ""}</span>
                       <button
                         type="button"
                         onClick={handleCopyAddress}
@@ -424,7 +607,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                         href={token?.explorerUrl || `${explorerBase}/token/${tokenAddress}`}
                         target="_blank"
                         rel="noopener noreferrer"
-                        title="View on Lighter EVM Devnet Explorer"
+                        title="View on Explorer"
                         className="text-[#6d7184] hover:text-white transition-colors shrink-0"
                       >
                         <ExternalLink className="w-3 h-3" />
@@ -433,10 +616,10 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                   </div>
                 </div>
 
-                {/* Right Stats Strip */}
+                {/* Right Stats Strip: Market Cap | Liquidity | 24h Volume | 24h Change | Price */}
                 <div className="flex items-center shrink-0 whitespace-nowrap">
                   <div className="hidden md:flex items-center font-mono tabular-nums">
-                    <div className="w-[68px] 2xl:w-[78px] shrink-0">
+                    <div className="w-[64px] 2xl:w-[76px] shrink-0">
                       <div className="text-[9.5px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         Market Cap
                       </div>
@@ -445,9 +628,9 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="mx-2 2xl:mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
+                    <div aria-hidden="true" className="mx-1.5 2xl:mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
 
-                    <div className="w-[62px] 2xl:w-[72px] shrink-0">
+                    <div className="w-[56px] 2xl:w-[70px] shrink-0">
                       <div className="text-[9.5px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         Liquidity
                       </div>
@@ -456,20 +639,20 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="hidden 2xl:block mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
+                    <div aria-hidden="true" className="mx-1.5 2xl:mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
 
-                    <div className="hidden 2xl:block w-[56px] shrink-0">
-                      <div className="text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
-                        Holders
+                    <div className="w-[64px] 2xl:w-[74px] shrink-0">
+                      <div className="text-[9.5px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
+                        24h Volume
                       </div>
-                      <div className="text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
-                        {token ? token.holdersCount.toLocaleString("en-US") : "—"}
+                      <div className="text-[12px] 2xl:text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
+                        {token ? fmtUsd(token.volume24hUsd, true) : "—"}
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="mx-2 2xl:mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
+                    <div aria-hidden="true" className="mx-1.5 2xl:mx-3 h-7 w-px bg-white/[0.08] shrink-0" />
 
-                    <div className="w-[58px] 2xl:w-[66px] shrink-0">
+                    <div className="w-[54px] 2xl:w-[66px] shrink-0">
                       <div className="text-[9.5px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         24h Change
                       </div>
@@ -494,47 +677,90 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
               </div>
             </div>
 
-            {/* TIMEFRAME BAR */}
+            {/* TIMEFRAME + SINGLE PRICE/MARKET CAP TOGGLE + OHLC LEGEND BAR */}
             <div className="shrink-0 h-9 px-3 border-b border-white/[0.06] bg-[#080910] flex items-center justify-between gap-2">
-              <div className="flex items-center gap-0.5 font-mono text-[11.5px]">
-                {EVM_TFS.map((item) => (
-                  <button
-                    key={item}
-                    type="button"
-                    onClick={() => setTf(item)}
-                    className={`px-2 h-6 rounded-[3px] cursor-pointer transition-colors ${
-                      tf === item
-                        ? "bg-white/[0.12] text-white font-semibold"
-                        : "text-[#7e8192] hover:text-white hover:bg-white/[0.04]"
-                    }`}
-                  >
-                    {item}
-                  </button>
-                ))}
-              </div>
-
-              {pools[0] && (
-                <div className="flex items-center gap-3 font-mono text-[11px] text-[#7e8192] tabular-nums">
-                  <span>
-                    Pool: <strong className="text-[#c7cbd6]">{pools[0].dexType}</strong>{" "}
-                    {pools[0].token0Symbol}/{pools[0].token1Symbol}
-                  </span>
+              <div className="min-w-0 flex-1 flex items-center gap-2 overflow-hidden">
+                <div className="flex items-center gap-0.5 font-mono text-[11.5px] shrink-0">
+                  {EVM_TFS.map((item) => (
+                    <button
+                      key={item}
+                      type="button"
+                      onClick={() => setTf(item)}
+                      className={`px-2 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                        tf === item
+                          ? "bg-white/[0.12] text-white font-semibold"
+                          : "text-[#7e8192] hover:text-white hover:bg-white/[0.04]"
+                      }`}
+                    >
+                      {item}
+                    </button>
+                  ))}
                 </div>
-              )}
+
+                <span aria-hidden="true" className="h-4 w-px bg-white/[0.12] shrink-0" />
+
+                {/* Single toggle button switching Price / Market Cap (defaults to Market Cap on EVM) */}
+                <button
+                  type="button"
+                  onClick={() => setChartMetric((m) => (m === "mcap" ? "price" : "mcap"))}
+                  title="Switch between Market Cap and Price"
+                  className="px-2 h-6 rounded-[3px] bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+                >
+                  <span className={activeMetric === "price" ? "text-[#45f3ff] font-semibold" : "text-[#6d7184]"}>
+                    Price
+                  </span>
+                  <span className="text-[#4c5064]">/</span>
+                  <span className={activeMetric === "mcap" ? "text-[#45f3ff] font-semibold" : "text-[#6d7184]"}>
+                    Market Cap
+                  </span>
+                </button>
+
+                {displayOhlc && (
+                  <div className="hidden lg:flex items-center gap-2 font-mono text-[11px] tabular-nums text-[#7e8192] truncate ml-1">
+                    <span>
+                      O{" "}
+                      <strong className="font-medium text-[#d5d8e2]">
+                        {fmtOhlcVal(displayOhlc.open)}
+                      </strong>
+                    </span>
+                    <span>
+                      H{" "}
+                      <strong className="font-medium text-[#3cffb2]">
+                        {fmtOhlcVal(displayOhlc.high)}
+                      </strong>
+                    </span>
+                    <span>
+                      L{" "}
+                      <strong className="font-medium text-[#ff6678]">
+                        {fmtOhlcVal(displayOhlc.low)}
+                      </strong>
+                    </span>
+                    <span>
+                      C{" "}
+                      <strong
+                        className={`font-medium ${
+                          displayOhlc.close >= displayOhlc.open
+                            ? "text-[#3cffb2]"
+                            : "text-[#ff6678]"
+                        }`}
+                      >
+                        {fmtOhlcVal(displayOhlc.close)}
+                      </strong>
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* CHART CANVAS */}
             <div className="flex-1 min-h-[210px] relative bg-[#06060c]">
               <div ref={chartBoxRef} className="absolute inset-0" />
-              {!loading && candles.length === 0 && (
+              {!loading && chartPoints.length === 0 && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 pointer-events-none text-center px-6">
                   <span className="font-mono text-[12px] font-medium text-[#a9aec0]">
                     {pools.length > 0
-                      ? "No swap candles recorded in this timeframe yet"
-                      : "No active DEX liquidity pool indexed for this token yet"}
-                  </span>
-                  <span className="font-mono text-[11px] text-[#666a7c]">
-                    Live WSS indexer is subscribed — new swaps appear automatically
+                      ? "No swap candles in this timeframe yet"
+                      : "No active liquidity pool yet"}
                   </span>
                 </div>
               )}
@@ -542,7 +768,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
           </div>
         </div>
 
-        {/* BOTTOM ANALYTICS DOCK: Trades | Holders | Top Traders | Pools */}
+        {/* BOTTOM ANALYTICS DOCK: Trades | Holders (N) | Top Traders | Pools (N) */}
         <div className="shrink-0 h-[280px] border-t border-white/[0.07] bg-[#08090e] flex flex-col">
           <div className="shrink-0 h-9 px-3 border-b border-white/[0.06] flex items-center justify-between font-mono text-[12px]">
             <div className="flex items-center gap-1">
@@ -659,7 +885,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                           href={tr.explorerUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          aria-label="View transaction on Lighter EVM Explorer"
+                          aria-label="View transaction"
                           className="inline-flex items-center justify-center align-middle text-[#7e8192] hover:text-white transition-colors"
                         >
                           <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.85} />
@@ -670,7 +896,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                   {trades.length === 0 && (
                     <tr>
                       <td colSpan={7} className="py-8 text-center text-[#666a7c]">
-                        No indexed DEX swaps for this token yet
+                        No trades yet
                       </td>
                     </tr>
                   )}
@@ -718,7 +944,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                   {holders.length === 0 && (
                     <tr>
                       <td colSpan={5} className="py-8 text-center text-[#666a7c]">
-                        No indexed holders yet
+                        No holders yet
                       </td>
                     </tr>
                   )}
@@ -787,7 +1013,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                   {traders.length === 0 && (
                     <tr>
                       <td colSpan={8} className="py-8 text-center text-[#666a7c]">
-                        No trader history indexed yet
+                        No traders yet
                       </td>
                     </tr>
                   )}
@@ -836,7 +1062,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                   {pools.length === 0 && (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-[#666a7c]">
-                        No DEX pools indexed for this token yet
+                        No liquidity pools yet
                       </td>
                     </tr>
                   )}
@@ -847,103 +1073,166 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
         </div>
       </div>
 
-      {/* RIGHT TOKEN INTELLIGENCE RAIL */}
+      {/* RIGHT EXECUTION RAIL: Buy/Sell on top, clean Total Supply + Top 10 Concentration + Explorer/Faucet pinned to bottom */}
       <aside className="w-full lg:w-[320px] xl:w-[340px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/[0.07] bg-[#090a10] flex flex-col min-h-0 overflow-hidden">
-        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex flex-col gap-3.5 font-mono">
-          <div className="flex items-center justify-between border-b border-white/[0.07] pb-2.5">
-            <div className="flex items-center gap-2">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  devnetInfo?.wsConnected ? "bg-[#3cffb2]" : "bg-[#45f3ff]"
-                }`}
-              />
-              <span className="text-[12px] font-semibold text-white">EVM Devnet Indexer</span>
-            </div>
-            <span className="text-[10.5px] text-[#45f3ff] tabular-nums">
-              {devnetInfo?.latestBlock ? `#${devnetInfo.latestBlock.toLocaleString("en-US")}` : "WSS Live"}
-            </span>
+        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex flex-col gap-3">
+          {/* Buy / Sell Segmented Toggle */}
+          <div className="grid grid-cols-2 gap-1.5 bg-[#06060c] p-1 rounded-[4px] border border-white/[0.07]">
+            <button
+              type="button"
+              onClick={() => setTradeSide("BUY")}
+              className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
+                tradeSide === "BUY"
+                  ? "bg-[#3cffb2] text-[#05060b]"
+                  : "text-[#8a8f9e] hover:text-white"
+              }`}
+            >
+              Buy
+            </button>
+            <button
+              type="button"
+              onClick={() => setTradeSide("SELL")}
+              className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
+                tradeSide === "SELL"
+                  ? "bg-[#f04760] text-white"
+                  : "text-[#8a8f9e] hover:text-white"
+              }`}
+            >
+              Sell
+            </button>
           </div>
 
-          {/* 24h Buy / Sell Flow */}
-          <div className="rounded-[4px] border border-white/[0.07] bg-[#0b0d15] p-3 space-y-2 tabular-nums">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-[#6d7184] uppercase">24h Volume</span>
-              <span className="text-white font-semibold">
-                {fmtUsd(token?.volume24hUsd ?? 0, true)}
+          {/* Amount Input */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between font-mono text-[11px] text-[#7e8192]">
+              <span>{tradeSide === "BUY" ? "Amount (USDC)" : `Amount (${sym})`}</span>
+              {livePriceUsd && livePriceUsd > 0 && (
+                <span className="tabular-nums text-[#a9aec0]">{formattedPrice}</span>
+              )}
+            </div>
+
+            <div className="relative">
+              <input
+                type="number"
+                value={amountInput}
+                onChange={(e) => setAmountInput(e.target.value)}
+                placeholder="0.00"
+                className="w-full h-10 pl-3 pr-16 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus:border-[#45f3ff]/50 outline-none font-mono text-[14px] font-semibold text-white tabular-nums"
+              />
+              <span className="absolute right-3 top-1/2 -translate-y-1/2 font-mono text-[11px] text-[#7e8192] pointer-events-none">
+                {tradeSide === "BUY" ? "USDC" : sym}
               </span>
             </div>
-            <div className="h-1.5 rounded-full overflow-hidden bg-white/[0.08] flex">
-              <div className="bg-[#3cffb2] h-full" style={{ width: `${buyPct}%` }} />
-              <div className="bg-[#ff6678] h-full" style={{ width: `${100 - buyPct}%` }} />
-            </div>
-            <div className="flex items-center justify-between text-[10.5px]">
-              <span className="text-[#3cffb2]">{buys24} Buys</span>
-              <span className="text-[#ff6678]">{sells24} Sells</span>
+
+            {/* Quick Presets */}
+            <div className="grid grid-cols-4 gap-1.5 font-mono text-[11px]">
+              {tradeSide === "BUY"
+                ? BUY_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setAmountInput(preset)}
+                      className={`h-7 rounded-[3px] border cursor-pointer transition-colors ${
+                        amountInput === preset
+                          ? "bg-[#45f3ff]/12 border-[#45f3ff]/45 text-[#45f3ff] font-semibold"
+                          : "bg-[#06060c] border-white/[0.08] text-[#8a8f9e] hover:text-white"
+                      }`}
+                    >
+                      ${preset}
+                    </button>
+                  ))
+                : SELL_PCTS.map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => setAmountInput(String(pct))}
+                      className="h-7 rounded-[3px] border bg-[#06060c] border-white/[0.08] text-[#8a8f9e] hover:text-white hover:border-[#45f3ff]/40 cursor-pointer transition-colors"
+                    >
+                      {pct === 100 ? "Max" : `${pct}%`}
+                    </button>
+                  ))}
             </div>
           </div>
 
-          {/* On-Chain Tokenomics */}
-          <div className="rounded-[4px] border border-white/[0.07] bg-[#0b0d15] p-3 space-y-2 text-[11.5px] tabular-nums">
-            <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.06em] text-[#6d7184] pb-1 border-b border-white/[0.06]">
-              <Layers className="w-3.5 h-3.5 text-[#45f3ff]" />
-              <span>On-Chain Metrics</span>
+          {/* Compact Trade Estimate */}
+          {livePriceUsd && livePriceUsd > 0 && (
+            <div className="space-y-1.5 pt-1 font-mono text-[11.5px] tabular-nums">
+              <div className="flex items-center justify-between text-[#7e8192]">
+                <span>Est. Price</span>
+                <span className="text-[#e2e5ef]">{formattedPrice}</span>
+              </div>
+              {estOutput > 0 && (
+                <div className="flex items-center justify-between text-[#7e8192]">
+                  <span>{tradeSide === "BUY" ? "Est. Receive" : "Est. Value"}</span>
+                  <span className="text-white font-semibold">
+                    {tradeSide === "BUY"
+                      ? `${fmtNum(estOutput, 2)} ${sym}`
+                      : fmtUsd(estOutput, estOutput >= 1000)}
+                  </span>
+                </div>
+              )}
             </div>
+          )}
+
+          {/* Primary Trade CTA */}
+          <button
+            type="button"
+            onClick={handleTradeSubmit}
+            className={`w-full h-11 rounded-[4px] font-mono text-[13px] font-bold tracking-[0.02em] cursor-pointer trade-cta-btn ${
+              !walletAddress
+                ? "trade-cta-connect"
+                : tradeSide === "BUY"
+                  ? "trade-cta-buy"
+                  : "trade-cta-sell"
+            }`}
+          >
+            <span className="relative z-10">
+              {!walletAddress
+                ? "Connect Wallet"
+                : tradeSide === "BUY"
+                  ? `Buy ${sym}`
+                  : `Sell ${sym}`}
+            </span>
+          </button>
+        </div>
+
+        {/* Pinned Bottom: Clean borderless Total Supply + Top 10 Concentration directly above Explorer / Faucet */}
+        <div className="shrink-0 px-3.5 pb-3.5 pt-2 space-y-2.5 font-mono tabular-nums">
+          <div className="space-y-1.5 text-[11.5px]">
             <div className="flex items-center justify-between">
               <span className="text-[#7e8192]">Total Supply</span>
-              <span className="text-[#d5d8e2]">
-                {token && token.totalSupply > 0 ? fmtNum(token.totalSupply, 2) : "—"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[#7e8192]">Decimals</span>
-              <span className="text-[#d5d8e2]">{token?.decimals ?? 18}</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[#7e8192] inline-flex items-center gap-1">
-                <Users className="w-3 h-3" /> Holders
-              </span>
-              <span className="text-white font-medium">
-                {token ? token.holdersCount.toLocaleString("en-US") : "—"}
+              <span className="text-[#e2e5ef] font-medium">
+                {fmtWholeSupply(token?.totalSupply)}
               </span>
             </div>
             <div className="flex items-center justify-between">
               <span className="text-[#7e8192]">Top 10 Concentration</span>
-              <span className="text-[#d5d8e2]">
-                {token ? `${token.top10Pct.toFixed(1)}%` : "—"}
+              <span className="text-[#e2e5ef] font-medium">
+                {fmtConcentrationPct(token?.top10Pct)}
               </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-[#7e8192]">Indexed Swaps</span>
-              <span className="text-white">{token?.tradesTotal ?? 0}</span>
             </div>
           </div>
 
-          {/* Quick Actions */}
           <div className="grid grid-cols-2 gap-2">
             <a
               href={token?.explorerUrl || `${explorerBase}/token/${tokenAddress}`}
               target="_blank"
               rel="noopener noreferrer"
-              className="h-9 rounded-[4px] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-[12px] font-medium text-white inline-flex items-center justify-center gap-1.5 transition-colors"
+              className="h-8 rounded-[4px] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-[12px] font-medium text-white inline-flex items-center justify-center gap-1.5 transition-colors"
             >
               <span>Explorer</span>
-              <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+              <ExternalLink className="w-3 h-3 opacity-80" />
             </a>
             <a
               href={faucetUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="h-9 rounded-[4px] bg-[#45f3ff]/12 hover:bg-[#45f3ff]/20 border border-[#45f3ff]/35 text-[12px] font-medium text-[#45f3ff] inline-flex items-center justify-center gap-1.5 transition-colors"
+              className="h-8 rounded-[4px] bg-[#45f3ff]/12 hover:bg-[#45f3ff]/20 border border-[#45f3ff]/35 text-[12px] font-medium text-[#45f3ff] inline-flex items-center justify-center gap-1.5 transition-colors"
             >
               <span>Faucet</span>
-              <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+              <ExternalLink className="w-3 h-3 opacity-80" />
             </a>
           </div>
-        </div>
-
-        <div className="shrink-0 border-t border-white/[0.07] bg-[#07080e] px-3.5 py-3 font-mono text-[11px] text-[#7e8192] flex items-center justify-between">
-          <span>Chain ID {devnetInfo?.chainId ?? 19529}</span>
-          <span className="text-[#3cffb2]">PostgreSQL · WSS</span>
         </div>
       </aside>
     </div>
