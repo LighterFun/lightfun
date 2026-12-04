@@ -513,17 +513,14 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                 ))}
               </div>
 
-              <div className="flex items-center gap-3 font-mono text-[11px] text-[#7e8192] tabular-nums">
-                {pools[0] && (
+              {pools[0] && (
+                <div className="flex items-center gap-3 font-mono text-[11px] text-[#7e8192] tabular-nums">
                   <span>
                     Pool: <strong className="text-[#c7cbd6]">{pools[0].dexType}</strong>{" "}
                     {pools[0].token0Symbol}/{pools[0].token1Symbol}
                   </span>
-                )}
-                <span>
-                  Trades: <strong className="text-white">{token?.tradesTotal ?? 0}</strong>
-                </span>
-              </div>
+                </div>
+              )}
             </div>
 
             {/* CHART CANVAS */}
@@ -558,7 +555,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                     : "text-[#7e8192] hover:text-white"
                 }`}
               >
-                Trades ({trades.length})
+                Trades
               </button>
               <button
                 type="button"
@@ -580,7 +577,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                     : "text-[#7e8192] hover:text-white"
                 }`}
               >
-                Top Traders ({traders.length})
+                Top Traders
               </button>
               <button
                 type="button"

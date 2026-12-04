@@ -793,15 +793,8 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
                         size={26}
                       />
                       <div className="min-w-0 leading-tight">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate font-semibold text-[12.5px] text-white">
-                            {tok.symbol}
-                          </span>
-                          {tok.tradesTotal > 0 && (
-                            <span className="font-mono text-[9.5px] px-1 py-[1px] rounded-[2px] bg-[#3cffb2]/12 text-[#3cffb2] leading-none shrink-0">
-                              DEX
-                            </span>
-                          )}
+                        <div className="truncate font-semibold text-[12.5px] text-white">
+                          {tok.symbol}
                         </div>
                         <div className="truncate text-[10.5px] text-[#6d7184] mt-0.5">
                           {tok.name}
@@ -822,23 +815,15 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
                       <div className="text-[12.5px] font-semibold text-white">
                         {hasPrice ? fmtMarketPrice(tok.priceUsd!) : "—"}
                       </div>
-                      <div
-                        className={`text-[10.5px] mt-0.5 ${
-                          !hasPrice
-                            ? "text-[#585c6e]"
-                            : tok.tradesTotal > 0
-                              ? up
-                                ? "text-[#3cffb2]"
-                                : "text-[#ff6678]"
-                              : "text-[#6d7184]"
-                        }`}
-                      >
-                        {!hasPrice
-                          ? "No pool"
-                          : tok.tradesTotal > 0
-                            ? `${tok.tradesTotal} swaps`
-                            : "Ref"}
-                      </div>
+                      {hasPrice && tok.change24hPct !== 0 && (
+                        <div
+                          className={`text-[10.5px] mt-0.5 ${
+                            up ? "text-[#3cffb2]" : "text-[#ff6678]"
+                          }`}
+                        >
+                          {fmtChange24h(tok.change24hPct)}
+                        </div>
+                      )}
                     </div>
                   </button>
                 );
