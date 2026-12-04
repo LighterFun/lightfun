@@ -38,7 +38,6 @@ var (
 	validModes = map[string]bool{
 		"EVM_PERP_BACKED":     true,
 		"EVM_CLASSIC_REWARDS": true,
-		"CORE_TICKER_LAUNCH":  true,
 	}
 )
 
@@ -202,16 +201,6 @@ type SpotRewardsConfig struct {
 	EligibleHoldersLastDrop int     `json:"eligibleHoldersLastDrop"`
 }
 
-type CoreTickerConfig struct {
-	AuctionID         *string `json:"auctionId"`
-	TickerSlot        string  `json:"tickerSlot"`
-	QuoteSymbol       string  `json:"quoteSymbol"`
-	TargetSpotPair    string  `json:"targetSpotPair"`
-	AuctionPaidUsdc   float64 `json:"auctionPaidUsdc"`
-	CoreListingStatus string  `json:"coreListingStatus"`
-	L1InteropLinked   bool    `json:"l1InteropLinked"`
-}
-
 type LaunchToken struct {
 	ID                   string             `json:"id"`
 	Mode                 string             `json:"mode"`
@@ -247,7 +236,6 @@ type LaunchToken struct {
 	FeeSplit             FeeSplit           `json:"feeSplit"`
 	PerpBacking          *PerpBackingConfig `json:"perpBacking"`
 	SpotRewards          *SpotRewardsConfig `json:"spotRewards"`
-	CoreTicker           *CoreTickerConfig  `json:"coreTicker"`
 	CreatedAt            int64              `json:"createdAt"`
 	UpdatedAt            int64              `json:"updatedAt"`
 }
@@ -290,6 +278,7 @@ type LaunchTrade struct {
 	FeeCreatorUsdc          float64 `json:"feeCreatorUsdc"`
 	FeeProtocolUsdc         float64 `json:"feeProtocolUsdc"`
 	TxHash                  string  `json:"txHash"`
+	ExplorerURL             string  `json:"explorerUrl,omitempty"`
 	InteropStatus           string  `json:"interopStatus"`
 	CreatedAt               int64   `json:"createdAt"`
 }
@@ -320,21 +309,6 @@ type PricePoint struct {
 	Ts         int64   `json:"ts"`
 	PriceUsdc  float64 `json:"priceUsdc"`
 	VolumeUsdc float64 `json:"volumeUsdc"`
-}
-
-type TickerAuction struct {
-	ID               string   `json:"id"`
-	Ticker           string   `json:"ticker"`
-	StartPriceUsdc   float64  `json:"startPriceUsdc"`
-	FloorPriceUsdc   float64  `json:"floorPriceUsdc"`
-	CurrentPriceUsdc float64  `json:"currentPriceUsdc"`
-	StartedAt        int64    `json:"startedAt"`
-	EndsAt           int64    `json:"endsAt"`
-	Status           string   `json:"status"`
-	WinnerAddress    *string  `json:"winnerAddress"`
-	PaidPriceUsdc    *float64 `json:"paidPriceUsdc"`
-	LaunchID         *string  `json:"launchId"`
-	RouteToMarginPct int      `json:"routeToMarginPct"`
 }
 
 type QuoteResult struct {
@@ -369,8 +343,6 @@ type CreateLaunchInput struct {
 	RewardSpotMarketID   *int    `json:"rewardSpotMarketId"`
 	RewardSymbol         string  `json:"rewardSymbol"`
 	RewardVenue          string  `json:"rewardVenue"`
-	AuctionID            string  `json:"auctionId"`
-	AuctionBidUsdc       float64 `json:"auctionBidUsdc"`
 	CallerTelegramID     int64   `json:"-"` // Set strictly by Telegram bot or HMAC-verified Mini App initData
 	VerifiedWebAddress   string  `json:"-"` // Set strictly by HMAC-verified X-LightFun-Session
 }
@@ -385,18 +357,7 @@ type TradeRequestInput struct {
 	VerifiedWebAddress string  `json:"-"` // Set strictly by HMAC-verified X-LightFun-Session
 }
 
-type CreateAuctionInput struct {
-	Ticker           string  `json:"ticker"`
-	StartPriceUsdc   float64 `json:"startPriceUsdc"`
-	FloorPriceUsdc   float64 `json:"floorPriceUsdc"`
-	DurationMinutes  int     `json:"durationMinutes"`
-	RouteToMarginPct int     `json:"routeToMarginPct"`
-}
-
-func FixedFeeSplit(mode string) FeeSplit {
-	if mode == "CORE_TICKER_LAUNCH" {
-		return FeeSplit{TotalFeeBps: ProtocolFeeBps, ProtocolBps: ProtocolFeeBps}
-	}
+func FixedFeeSplit(_ string) FeeSplit {
 	return FeeSplit{
 		TotalFeeBps:         ProtocolFeeBps,
 		BackingOrRewardsBps: TokenTreasuryBps,
@@ -527,18 +488,6 @@ func ComputeLivePerp(p *PerpBackingConfig, liveMark float64) *LivePerpTelemetry 
 		LiquidationPriceUsdc: liqPrice,
 		HealthFactor:         hf,
 	}
-}
-
-func DutchPrice(startPrice, floorPrice float64, startedAt, endsAt, nowMs int64) float64 {
-	if nowMs <= startedAt {
-		return startPrice
-	}
-	if nowMs >= endsAt {
-		return floorPrice
-	}
-	progress := float64(nowMs-startedAt) / math.Max(1, float64(endsAt-startedAt))
-	v := floorPrice + (startPrice-floorPrice)*math.Pow(1-progress, 1.65)
-	return math.Round(v*100) / 100
 }
 
 func uid(prefix string) string {

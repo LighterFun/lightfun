@@ -984,8 +984,6 @@ func modeLabelShort(mode string) string {
 	switch mode {
 	case "EVM_PERP_BACKED":
 		return "Perp-Backed"
-	case "CORE_TICKER_LAUNCH":
-		return "Core"
 	default:
 		return "Spot Rewards"
 	}
@@ -1187,8 +1185,6 @@ func modeAccentColor(mode string) color.RGBA {
 	switch mode {
 	case "EVM_PERP_BACKED":
 		return colGreen
-	case "CORE_TICKER_LAUNCH":
-		return colGold
 	default:
 		return colCyan
 	}

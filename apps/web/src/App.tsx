@@ -6,7 +6,9 @@ import type {
   LighterSpotMarket,
 } from "@lighter-pad/shared";
 import { BridgeModal } from "./components/BridgeModal";
+import { ConnectWalletModal } from "./components/ConnectWalletModal";
 import { CoreMarketTerminal } from "./components/CoreMarketTerminal";
+import { EvmTokenTerminal } from "./components/EvmTokenTerminal";
 import { IgnitionBanner } from "./components/IgnitionBanner";
 import { LaunchStudio } from "./components/LaunchStudio";
 import type { MatrixPulseSignal } from "./components/LighterMatrixCanvas";
@@ -28,13 +30,15 @@ import { prefetchMarketBundle, prefetchMarketCandles } from "./lib/candleCache";
 import { fmtNum, fmtUsd, shortAddr } from "./lib/format";
 import { topicStream } from "./lib/stream";
 import {
-  clearStoredWebSessionToken,
+  disconnectActiveWallet,
   ensureWebTradingSession,
   hasTelegramWebAppAuth,
+  initWalletDiscovery,
   personalSign,
+  subscribeAccountsChanged,
 } from "./lib/webWallet";
 
-type View = "MARKETS" | "LAUNCH" | "TOKEN" | "CORE_TERMINAL";
+type View = "MARKETS" | "TOKEN" | "CORE_TERMINAL" | "EVM_TERMINAL";
 
 const LEGACY_DEMO_WALLET = "0x71c7656ec7ab88b098defb751b7401b5f6d8976f";
 const BAR_CONTAINER = "w-full px-3";
@@ -63,6 +67,17 @@ function buildCanonicalTradePath(kind: "PERP" | "SPOT", symbol: string, quote = 
     return `/trade/${cleanSym}/${cleanQuote}`;
   }
   return `/trade/${cleanSym}`;
+}
+
+function parseEvmTradeRoute(pathname: string): string | null {
+  const parts = pathname
+    .replace(/^\/+|\/+$/g, "")
+    .split("/")
+    .filter(Boolean);
+  if (parts.length === 3 && parts[0].toLowerCase() === "trade" && parts[1].toLowerCase() === "evm" && parts[2]) {
+    return decodeURIComponent(parts[2]);
+  }
+  return null;
 }
 
 function parseCoreMarketRoute(pathname: string, search = ""): ParsedCoreRoute | null {
@@ -128,27 +143,26 @@ function isTokenGraduated(item: LaunchListItem): boolean {
   return item.graduated || (item.realUsdcReserve / Math.max(1, item.graduationTargetUsdc)) * 100 >= 100;
 }
 
-declare global {
-  interface Window {
-    ethereum?: {
-      request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-      on?: (event: string, listener: (...args: unknown[]) => void) => void;
-      removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
-    };
-  }
-}
-
 export const App: React.FC = () => {
   const initialRouteParam =
     typeof window !== "undefined" ? parseTokenRouteFromPathname(window.location.pathname) : null;
+  const initialEvmRoute =
+    typeof window !== "undefined" ? parseEvmTradeRoute(window.location.pathname) : null;
   const initialCoreRoute =
-    typeof window !== "undefined"
+    typeof window !== "undefined" && !initialEvmRoute
       ? parseCoreMarketRoute(window.location.pathname, window.location.search)
       : null;
 
   const [view, setView] = useState<View>(
-    initialRouteParam ? "TOKEN" : initialCoreRoute ? "CORE_TERMINAL" : "MARKETS",
+    initialRouteParam
+      ? "TOKEN"
+      : initialEvmRoute
+        ? "EVM_TERMINAL"
+        : initialCoreRoute
+          ? "CORE_TERMINAL"
+          : "MARKETS",
   );
+  const [selectedEvmAddress, setSelectedEvmAddress] = useState<string | null>(initialEvmRoute);
   const [routeTokenParam, setRouteTokenParam] = useState<string | null>(initialRouteParam);
   const [routeCoreParam, setRouteCoreParam] = useState<ParsedCoreRoute | null>(
     initialCoreRoute,
@@ -162,6 +176,8 @@ export const App: React.FC = () => {
       : null,
   );
   const [bridgeOpen, setBridgeOpen] = useState(false);
+  const [launchOpen, setLaunchOpen] = useState(false);
+  const [walletModalOpen, setWalletModalOpen] = useState(false);
   const [selectedLaunchId, setSelectedLaunchId] = useState<string | null>(null);
   const [launchInitialMode, setLaunchInitialMode] = useState<LaunchMode>("EVM_PERP_BACKED");
   const [walletAddress, setWalletAddress] = useState<string | null>(() => {
@@ -551,11 +567,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onPopState = () => {
       const param = parseTokenRouteFromPathname(window.location.pathname);
-      const coreRoute = parseCoreMarketRoute(window.location.pathname, window.location.search);
+      const evmAddr = parseEvmTradeRoute(window.location.pathname);
+      const coreRoute = evmAddr ? null : parseCoreMarketRoute(window.location.pathname, window.location.search);
       setRouteTokenParam(param);
       setRouteCoreParam(coreRoute);
+      setSelectedEvmAddress(evmAddr);
       if (param) {
         setView("TOKEN");
+      } else if (evmAddr) {
+        setView("EVM_TERMINAL");
       } else if (coreRoute) {
         if (coreRoute.marketId !== undefined) {
           setSelectedCoreMarket({ marketId: coreRoute.marketId, kind: coreRoute.kind });
@@ -677,21 +697,6 @@ export const App: React.FC = () => {
     return sorted;
   }, [allLaunches, categoryFilter, gradFilter, search, sortBy]);
 
-  const kingLaunch = useMemo(() => {
-    if (allLaunches.length === 0) return null;
-    return [...allLaunches].sort((a, b) => {
-      const ga = a.realUsdcReserve / Math.max(1, a.graduationTargetUsdc);
-      const gb = b.realUsdcReserve / Math.max(1, b.graduationTargetUsdc);
-      if (Math.abs(gb - ga) > 0.001) return gb - ga;
-      return b.marketCapUsdc - a.marketCapUsdc;
-    })[0];
-  }, [allLaunches]);
-
-  const launchesVolume24h = useMemo(
-    () => allLaunches.reduce((sum, item) => sum + item.volume24hUsdc, 0),
-    [allLaunches],
-  );
-
   const bottomTickerMarks = useMemo(() => {
     const picked: Array<{
       key: string;
@@ -758,7 +763,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     refreshWebSession(walletAddress);
-  }, [walletAddress, bridgeOpen, refreshWebSession]);
+  }, [walletAddress, bridgeOpen, launchOpen, refreshWebSession]);
 
   useEffect(() => {
     const onSessionChanged = () => refreshWebSession(walletAddress);
@@ -767,27 +772,21 @@ export const App: React.FC = () => {
   }, [walletAddress, refreshWebSession]);
 
   useEffect(() => {
-    const eth = window.ethereum;
-    if (!eth?.on) return;
-    const onAccountsChanged = (accounts: unknown) => {
-      const list = Array.isArray(accounts) ? (accounts as string[]) : [];
-      const next = list[0] || null;
+    initWalletDiscovery();
+    return subscribeAccountsChanged((next) => {
       setWalletAddress(next);
       if (next) {
         localStorage.setItem("lighterpad_wallet", next);
       } else {
         localStorage.removeItem("lighterpad_wallet");
+        setWebSession(null);
       }
-    };
-    eth.on("accountsChanged", onAccountsChanged);
-    return () => {
-      eth.removeListener?.("accountsChanged", onAccountsChanged);
-    };
+    });
   }, []);
 
   const handleEnableTrading = async () => {
     if (!walletAddress) {
-      void handleConnectWallet();
+      setWalletModalOpen(true);
       return;
     }
     if (webSession && !webSession.accountFound) {
@@ -811,31 +810,24 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleConnectWallet = async () => {
-    if (walletAddress) {
-      clearStoredWebSessionToken(walletAddress);
-      setWalletAddress(null);
-      setWebSession(null);
-      localStorage.removeItem("lighterpad_wallet");
-      return;
-    }
-    if (window.ethereum) {
-      try {
-        const accounts = (await window.ethereum.request({
-          method: "eth_requestAccounts",
-        })) as string[];
-        if (accounts?.[0]) {
-          setWalletAddress(accounts[0]);
-          localStorage.setItem("lighterpad_wallet", accounts[0]);
-          return;
-        }
-      } catch {
-        showToast("Wallet connection cancelled", "err");
-        return;
-      }
-    }
-    showToast("Install MetaMask / Rabby or trade via @LightFun_Bot", "err");
-  };
+  const handleConnectWallet = useCallback(() => {
+    setWalletModalOpen(true);
+  }, []);
+
+  const handleWalletConnected = useCallback(
+    (address: string, walletName: string) => {
+      setWalletAddress(address);
+      localStorage.setItem("lighterpad_wallet", address);
+      showToast(`Connected ${walletName} (${shortAddr(address)})`, "ok");
+    },
+    [showToast],
+  );
+
+  const handleDisconnectWallet = useCallback(() => {
+    disconnectActiveWallet(walletAddress);
+    setWalletAddress(null);
+    setWebSession(null);
+  }, [walletAddress]);
 
   const handleQuickBuy = useCallback(
     async (launch: LaunchListItem, amountUsdc: number) => {
@@ -950,6 +942,7 @@ export const App: React.FC = () => {
     setRouteTokenParam(null);
     setRouteCoreParam(null);
     setSelectedLaunchId(null);
+    setSelectedEvmAddress(null);
     setSelectedCoreMarket({ marketId, kind });
     setView("CORE_TERMINAL");
     const spotItem =
@@ -964,6 +957,19 @@ export const App: React.FC = () => {
             spotItem?.quoteSymbol || "USDC",
           )
         : buildCanonicalTradePath("PERP", perpItem?.symbol || String(marketId));
+    if (window.location.pathname !== nextUrl) {
+      window.history.pushState(null, "", nextUrl);
+    }
+  }, []);
+
+  const openEvmToken = useCallback((address: string) => {
+    setRouteTokenParam(null);
+    setRouteCoreParam(null);
+    setSelectedLaunchId(null);
+    setSelectedCoreMarket(null);
+    setSelectedEvmAddress(address);
+    setView("EVM_TERMINAL");
+    const nextUrl = `/trade/evm/${encodeURIComponent(address)}`;
     if (window.location.pathname !== nextUrl) {
       window.history.pushState(null, "", nextUrl);
     }
@@ -1013,22 +1019,19 @@ export const App: React.FC = () => {
     [launches],
   );
 
-  const openLaunchStudio = (mode?: LaunchMode) => {
-    setRouteTokenParam(null);
+  const openLaunchStudio = useCallback((mode?: LaunchMode) => {
     setLaunchInitialMode(mode ?? "EVM_PERP_BACKED");
-    setView("LAUNCH");
-    if (window.location.pathname !== "/") {
-      window.history.pushState(null, "", "/");
-    }
-  };
+    setLaunchOpen(true);
+  }, []);
 
   const handleLaunched = (detail: LaunchDetail) => {
+    setLaunchOpen(false);
     firePulse("cyan");
     void loadAll();
     openToken(detail.id, detail.evmTokenAddress);
   };
 
-  const isTokenView = view === "TOKEN" || view === "CORE_TERMINAL";
+  const isTokenView = view === "TOKEN" || view === "CORE_TERMINAL" || view === "EVM_TERMINAL";
   const activeCorePerp = useMemo(
     () =>
       selectedCoreMarket && selectedCoreMarket.kind === "PERP"
@@ -1062,7 +1065,7 @@ export const App: React.FC = () => {
               <img
                 src="/lightfun_logo.webp?v=2"
                 alt="LightFun"
-                className="w-10 h-10 object-contain shrink-0 -ml-1 transition-transform duration-150 group-hover:scale-105"
+                className="w-10 h-10 object-contain shrink-0 -ml-[5.75px] transition-transform duration-150 group-hover:scale-105"
               />
               <span className="font-sans text-[20px] font-bold tracking-[-0.03em] leading-none text-white">
                 LightFun
@@ -1074,7 +1077,7 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={openTradeDefault}
                 className={`px-3 py-1.5 rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer ${
-                  view === "CORE_TERMINAL"
+                  view === "CORE_TERMINAL" || view === "EVM_TERMINAL"
                     ? "bg-white/[0.09] text-white font-medium"
                     : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
                 }`}
@@ -1099,16 +1102,8 @@ export const App: React.FC = () => {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setBridgeOpen(true)}
-              className="px-3 h-[34px] bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.09] text-[#d5d8e2] hover:text-white text-[12.5px] font-medium rounded-[3px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] cursor-pointer shrink-0"
-            >
-              Deposit
-            </button>
-
-            <button
-              type="button"
               onClick={() => openLaunchStudio()}
-              className="px-3 h-[34px] bg-[#45f3ff] hover:bg-[#6ef5ff] text-[#05060b] text-[12.5px] font-semibold rounded-[3px] transition-[background-color,transform] duration-150 active:scale-[0.96] cursor-pointer shrink-0"
+              className="px-3 h-[34px] bg-[#090a10] hover:bg-[#141622] border border-white/[0.16] hover:border-white/[0.28] text-white text-[12.5px] font-semibold rounded-[3px] transition-[background-color,border-color,transform] duration-150 active:scale-[0.96] cursor-pointer shrink-0"
             >
               + Launch Token
             </button>
@@ -1149,7 +1144,15 @@ export const App: React.FC = () => {
       {/* MAIN VIEWPORT */}
       {isTokenView ? (
         <main className="flex-1 min-h-0 w-full overflow-hidden">
-          {view === "CORE_TERMINAL" && selectedCoreMarket ? (
+          {view === "EVM_TERMINAL" && selectedEvmAddress ? (
+            <EvmTokenTerminal
+              tokenAddress={selectedEvmAddress}
+              perps={perps}
+              spots={spots}
+              onSelectCoreMarket={openCoreMarket}
+              onSelectEvmToken={openEvmToken}
+            />
+          ) : view === "CORE_TERMINAL" && selectedCoreMarket ? (
             <CoreMarketTerminal
               marketId={selectedCoreMarket.marketId}
               kind={selectedCoreMarket.kind}
@@ -1161,6 +1164,7 @@ export const App: React.FC = () => {
               walletAddress={walletAddress}
               isLiveCore={isLiveCore}
               onSelectMarket={openCoreMarket}
+              onSelectEvmToken={openEvmToken}
               onConnectWallet={handleConnectWallet}
               onOpenBridge={() => setBridgeOpen(true)}
               onToast={showToast}
@@ -1189,13 +1193,9 @@ export const App: React.FC = () => {
           {view === "MARKETS" && (
             <div className="w-full">
               <IgnitionBanner
-                king={kingLaunch}
-                totalVolume24h={launchesVolume24h}
-                marketsCount={allLaunches.length}
-                health={health}
+                allLaunches={allLaunches}
+                priceChanges={priceChanges}
                 pulse={matrixPulse}
-                busyLaunchId={busyLaunchId}
-                onQuickBuy={handleQuickBuy}
                 onOpenToken={openToken}
                 onOpenLaunch={() => openLaunchStudio()}
               />
@@ -1223,22 +1223,6 @@ export const App: React.FC = () => {
                 onSelectToken={openToken}
                 onQuickBuy={handleQuickBuy}
                 onOpenLaunch={openLaunchStudio}
-              />
-            </div>
-          )}
-
-          {view === "LAUNCH" && (
-            <div className="w-full px-3 py-3">
-              <LaunchStudio
-                perps={perps}
-                spots={spots}
-                walletAddress={walletAddress}
-                isLiveCore={isLiveCore}
-                vaultPool={health?.vaultPool ?? null}
-                initialMode={launchInitialMode}
-                onConnectWallet={handleConnectWallet}
-                onOpenBridge={() => setBridgeOpen(true)}
-                onLaunched={handleLaunched}
               />
             </div>
           )}
@@ -1302,7 +1286,7 @@ export const App: React.FC = () => {
                     <strong className="text-[#d5d8e2] font-medium">
                       {fmtUsd(item.price)}
                     </strong>
-                    <span className={up ? "text-[#3cffb2]" : "text-[#ff335c]"}>
+                    <span className={up ? "text-[#3cffb2]" : "text-[#ff6678]"}>
                       {up ? "+" : ""}
                       {item.dailyPriceChange.toFixed(2)}%
                     </span>
@@ -1321,6 +1305,30 @@ export const App: React.FC = () => {
         onClose={() => setBridgeOpen(false)}
         onConnectWallet={handleConnectWallet}
         onToast={showToast}
+      />
+
+      <LaunchStudio
+        open={launchOpen}
+        onClose={() => setLaunchOpen(false)}
+        perps={perps}
+        spots={spots}
+        walletAddress={walletAddress}
+        webSession={webSession}
+        isLiveCore={isLiveCore}
+        vaultPool={health?.vaultPool ?? null}
+        initialMode={launchInitialMode}
+        onConnectWallet={handleConnectWallet}
+        onOpenBridge={() => setBridgeOpen(true)}
+        onLaunched={handleLaunched}
+      />
+
+      <ConnectWalletModal
+        open={walletModalOpen}
+        walletAddress={walletAddress}
+        webSession={webSession}
+        onClose={() => setWalletModalOpen(false)}
+        onConnected={handleWalletConnected}
+        onDisconnect={handleDisconnectWallet}
       />
 
       <ToastStack items={toasts} onDismiss={dismissToast} />

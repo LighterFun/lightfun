@@ -1,4 +1,4 @@
-import type { FeeSplit, LaunchMode, LaunchToken, LivePerpTelemetry, TickerAuction } from "./types.js";
+import type { FeeSplit, LaunchMode, LaunchToken, LivePerpTelemetry } from "./types.js";
 
 export const DEFAULT_TOTAL_SUPPLY = 1_000_000_000; // 1B tokens
 export const DEFAULT_VIRTUAL_USDC = 12_000; // Clean initial mcap ~ $12k
@@ -8,7 +8,6 @@ export const DEFAULT_VIRTUAL_TOKENS = 1_000_000_000;
 export const PROTOCOL_FEE_BPS = 100; // 1.00%
 export const TOKEN_TREASURY_BPS = 80; // 80% of 1% (0.80%) -> token perp/rewards treasury
 export const ADMIN_TREASURY_BPS = 20; // 20% of 1% (0.20%) -> LightFun project treasury
-export const CORE_PROTOCOL_FEE_BPS = 100; // 100% of 1% (1.00%) -> LightFun project treasury
 
 export const ZERO_FEE_SPLIT: FeeSplit = {
   totalFeeBps: 0,
@@ -31,15 +30,7 @@ export const SETTLEMENT_SLIPPAGE_TOLERANCE_PCT = 0.03;
 
 export const BURN_ADDRESS = "0x000000000000000000000000000000000000dEaD";
 
-export function getFixedFeeSplit(mode: LaunchMode): FeeSplit {
-  if (mode === "CORE_TICKER_LAUNCH") {
-    return {
-      totalFeeBps: PROTOCOL_FEE_BPS,
-      backingOrRewardsBps: 0,
-      creatorBps: 0,
-      protocolBps: CORE_PROTOCOL_FEE_BPS,
-    };
-  }
+export function getFixedFeeSplit(_mode?: LaunchMode): FeeSplit {
   return {
     totalFeeBps: PROTOCOL_FEE_BPS,
     backingOrRewardsBps: TOKEN_TREASURY_BPS,
@@ -190,15 +181,4 @@ export function computeLivePerpTelemetry(
     healthFactor,
     shieldTriggered,
   };
-}
-
-export function computeDutchAuctionPrice(auction: Pick<TickerAuction, "startPriceUsdc" | "floorPriceUsdc" | "startedAt" | "endsAt">, nowMs: number): number {
-  if (nowMs <= auction.startedAt) return auction.startPriceUsdc;
-  if (nowMs >= auction.endsAt) return auction.floorPriceUsdc;
-  const progress = (nowMs - auction.startedAt) / Math.max(1, auction.endsAt - auction.startedAt);
-  // Smooth exponential-feel decay (quadratic easing) similar to HIP-1 Dutch auction
-  const decayed =
-    auction.floorPriceUsdc +
-    (auction.startPriceUsdc - auction.floorPriceUsdc) * Math.pow(1 - progress, 1.65);
-  return Math.round(decayed * 100) / 100;
 }

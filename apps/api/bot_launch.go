@@ -824,8 +824,6 @@ func (b *Bot) renderLaunchPanel(dr *launchDraft, note string) (string, [][]tgBut
 	case "EVM_CLASSIC_REWARDS":
 		lines = append(lines, fmt.Sprintf("Reward: <b>%s%s</b> (LighterEVM)",
 			launchIconPrefixHTML(b.launchSpotIconID(dr.RewardSymbol)), htmlEsc(dr.RewardSymbol)))
-	case "CORE_TICKER_LAUNCH":
-		lines = append(lines, "Mode: <b>Lighter Core Ticker</b>")
 	}
 
 	symDisp := ""

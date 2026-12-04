@@ -112,7 +112,7 @@ export const ToastStack: React.FC<ToastStackProps> = ({ items, onDismiss }) => {
   return (
     <div
       aria-live="polite"
-      className="fixed bottom-9 right-3.5 z-50 flex flex-col items-end pointer-events-none"
+      className="fixed bottom-9 right-3.5 z-[10010] flex flex-col items-end pointer-events-none"
     >
       {items.map((item, idx) => (
         <ToastRow key={item.id} item={item} isFirst={idx === 0} onDismiss={onDismiss} />

@@ -431,9 +431,9 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
 
     const candleSeries = chart.addSeries(CandlestickSeries, {
       upColor: "#3cffb2",
-      downColor: "#ff335c",
+      downColor: "#f55066",
       wickUpColor: "#3cffb2",
-      wickDownColor: "#ff335c",
+      wickDownColor: "#f55066",
       borderVisible: false,
       priceFormat: {
         type: "custom",
@@ -588,11 +588,11 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
         created.push(
           candleSeries.createPriceLine({
             price: perpLiqPrice,
-            color: "#ff335c",
+            color: "#ff6678",
             lineWidth: 1,
             lineStyle: LineStyle.Solid,
             axisLabelVisible: true,
-            axisLabelColor: "#ff335c",
+            axisLabelColor: "#f04760",
             axisLabelTextColor: "#ffffff",
             title: "EST. LIQ",
           }),
@@ -654,7 +654,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
         volumeSeries.update({
           time: c.time,
           value: c.volume,
-          color: c.close >= c.open ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 51, 92, 0.24)",
+          color: c.close >= c.open ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 102, 120, 0.28)",
         });
       }
       seriesStateRef.current = {
@@ -685,7 +685,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
     const volData: HistogramData[] = candles.map((c) => ({
       time: c.time,
       value: c.volume,
-      color: c.close >= c.open ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 51, 92, 0.24)",
+      color: c.close >= c.open ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 102, 120, 0.28)",
     }));
 
     candleSeries.setData(candleData);
@@ -933,25 +933,25 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="text-[#7e8192]">
                   O{" "}
-                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff335c]"}>
+                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff6678]"}>
                     {fmtVal(activeCandle.open)}
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   H{" "}
-                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff335c]"}>
+                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff6678]"}>
                     {fmtVal(activeCandle.high)}
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   L{" "}
-                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff335c]"}>
+                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff6678]"}>
                     {fmtVal(activeCandle.low)}
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   C{" "}
-                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff335c]"}>
+                  <span className={isUp ? "text-[#3cffb2]" : "text-[#ff6678]"}>
                     {fmtVal(activeCandle.close)}
                   </span>
                 </span>
@@ -971,7 +971,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
                 </span>
                 <span
                   className={`font-bold ${
-                    perpBacking.direction === "LONG" ? "text-[#3cffb2]" : "text-[#ff335c]"
+                    perpBacking.direction === "LONG" ? "text-[#3cffb2]" : "text-[#ff6678]"
                   }`}
                 >
                   {perpBacking.direction}
@@ -1001,9 +1001,9 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5">
-                    <span className="w-3 border-t border-[#ff335c]" aria-hidden="true" />
+                    <span className="w-3 border-t border-[#ff6678]" aria-hidden="true" />
                     <span className="text-[#7e8192]">Est. Liq</span>
-                    <span className="text-[#ff335c] font-medium">
+                    <span className="text-[#ff6678] font-medium">
                       {perpLiqPrice > 0 ? formatPriceTick(perpLiqPrice) : "—"}
                     </span>
                     {liqDistancePct !== null && (

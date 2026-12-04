@@ -91,7 +91,23 @@ func (m *VaultPoolManager) ExplorerAccountURL(accountIndex int64) string {
 	if base == "" {
 		base = "https://app.lighter.xyz/explorer"
 	}
-	return fmt.Sprintf("%s/account/%d", base, accountIndex)
+	return fmt.Sprintf("%s/accounts/%d", base, accountIndex)
+}
+
+func (m *VaultPoolManager) ExplorerTxURL(txHash string) string {
+	clean := strings.TrimSpace(txHash)
+	if clean == "" {
+		return ""
+	}
+	clean = strings.TrimPrefix(strings.TrimPrefix(clean, "0x"), "0X")
+	if clean == "" {
+		return ""
+	}
+	base := strings.TrimRight(m.cfg.LighterExplorerBase, "/")
+	if base == "" {
+		base = "https://app.lighter.xyz/explorer"
+	}
+	return fmt.Sprintf("%s/logs/%s", base, clean)
 }
 
 func (m *VaultPoolManager) ResolveTreasuryAccountIndex(ctx context.Context) int64 {

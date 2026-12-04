@@ -1,16 +1,65 @@
 services:
+  evm-postgres:
+    image: postgres:17-alpine
+    container_name: lightfun-evm-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${EVM_PG_USER:-lightfun}
+      - POSTGRES_PASSWORD=${EVM_PG_PASSWORD:-lightfun_evm_local_pass}
+      - POSTGRES_DB=${EVM_PG_DB:-lightfun_evm}
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - ./data/evm-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${EVM_PG_USER:-lightfun} -d ${EVM_PG_DB:-lightfun_evm}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    mem_limit: 512m
+
+  evm-indexer:
+    build:
+      context: .
+      dockerfile: apps/evm-indexer/Dockerfile
+    container_name: lightfun-evm-indexer
+    restart: unless-stopped
+    depends_on:
+      evm-postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:4020:4020"
+    environment:
+      - PORT=4020
+      - HOST=0.0.0.0
+      - DATABASE_URL=postgres://${EVM_PG_USER:-lightfun}:${EVM_PG_PASSWORD:-lightfun_evm_local_pass}@evm-postgres:5432/${EVM_PG_DB:-lightfun_evm}?sslmode=disable
+      - LIGHTER_EVM_CHAIN_ID=${LIGHTER_EVM_CHAIN_ID:-19529}
+      - LIGHTER_EVM_RPC_URL=${LIGHTER_EVM_RPC_URL:-https://evm-rpc.devnet.lighterevm.axiom.xyz}
+      - LIGHTER_EVM_WS_URL=${LIGHTER_EVM_WS_URL:-wss://evm-rpc.devnet.lighterevm.axiom.xyz}
+      - LIGHTER_EVM_EXPLORER_URL=${LIGHTER_EVM_EXPLORER_URL:-https://evm-explorer.devnet.lighterevm.axiom.xyz}
+      - LIGHTER_DEVNET_FAUCET_URL=${LIGHTER_DEVNET_FAUCET_URL:-https://faucet.devnet.lighterevm.axiom.xyz}
+      - LIGHTER_DEVNET_WUSDC=${LIGHTER_DEVNET_WUSDC:-0x10846f5B52bf7962FaBAC54EbBf981A03acdBE1a}
+      - LIGHTER_DEVNET_WETH=${LIGHTER_DEVNET_WETH:-0x660000000000000000000000000000000000000c}
+      - LIGHTER_DEVNET_LIT=${LIGHTER_DEVNET_LIT:-0x1B615D3771D508B4CC05b269621C0Ce92F7059d8}
+      - LIGHTER_API_BASE=${LIGHTER_API_BASE:-https://mainnet.zklighter.elliot.ai}
+      - LIGHTER_WS_URL=${LIGHTER_WS_URL:-wss://mainnet.zklighter.elliot.ai/stream}
+    mem_limit: 512m
+
   lightfun:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: lightfun
     restart: unless-stopped
+    depends_on:
+      - evm-indexer
     ports:
       - "${BIND_PORT:-4010}:4010"
     environment:
       - PORT=4010
       - HOST=0.0.0.0
       - DATABASE_URL=file:/app/data/lighterpad.db
+      - EVM_INDEXER_URL=${EVM_INDEXER_URL:-http://evm-indexer:4020}
 
       # Settlement engine: CORE_DIRECT (live Lighter Core USDC) or PAPER (dev/test)
       - SETTLEMENT_MODE=${SETTLEMENT_MODE:-CORE_DIRECT}

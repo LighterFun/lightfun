@@ -80,7 +80,6 @@ async function main() {
 
   const perpPad = await deployContract("PerpBackedLaunchpad", [DEVNET_WUSDC, treasury]);
   const rewardsPad = await deployContract("ClassicSpotRewardsLaunchpad", [DEVNET_WUSDC, treasury]);
-  const tickerReg = await deployContract("TickerAuctionRegistry", [DEVNET_WUSDC, treasury]);
 
   fs.mkdirSync(deploymentsDir, { recursive: true });
   const out = {
@@ -100,7 +99,6 @@ async function main() {
     contracts: {
       PerpBackedLaunchpad: perpPad,
       ClassicSpotRewardsLaunchpad: rewardsPad,
-      TickerAuctionRegistry: tickerReg,
     },
   };
 

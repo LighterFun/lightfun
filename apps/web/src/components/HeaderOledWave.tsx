@@ -6,7 +6,7 @@ interface HeaderOledWaveProps {
   trend: OledWaveTrend;
 }
 
-const WIDTH = 480;
+const WIDTH = 340;
 const HEIGHT = 64;
 const PITCH = 8;
 const BASE_DOT = 2.2;
@@ -106,12 +106,12 @@ const TREND_PALETTE: Record<
     baseOpacity: 1,
   },
   down: {
-    // High-visibility vivid crimson red compensated for lower perceptual luminance on dark obsidian
-    rgb: "255, 52, 74",
-    dotPeak: 0.64,
-    glowPeak: 0.145,
-    glowMid: 0.055,
-    baseOpacity: 1,
+    // Clean luminous coral-red tuned to frame the white live price without washing over red stats
+    rgb: "255, 102, 120",
+    dotPeak: 0.46,
+    glowPeak: 0.095,
+    glowMid: 0.026,
+    baseOpacity: 0.92,
   },
   flat: {
     // Deliberately quiet & subdued on 0% change so it never outshines green or red
@@ -140,7 +140,7 @@ export const HeaderOledWave: React.FC<HeaderOledWaveProps> = React.memo(({ trend
       <div
         className="absolute inset-0"
         style={{
-          background: `radial-gradient(ellipse 85% 130% at 96% 50%, rgba(${pal.rgb}, ${pal.glowPeak}) 0%, rgba(${pal.rgb}, ${pal.glowMid}) 46%, transparent 82%)`,
+          background: `radial-gradient(ellipse 70% 118% at 96% 50%, rgba(${pal.rgb}, ${pal.glowPeak}) 0%, rgba(${pal.rgb}, ${pal.glowMid}) 44%, transparent 78%)`,
         }}
       />
 

@@ -24,6 +24,7 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Star,
 } from "lucide-react";
 import { api } from "../lib/api";
@@ -56,6 +57,7 @@ import {
   fmtPctInt,
   fmtTradeValue,
   fmtUsd,
+  lighterExplorerTxUrl,
 } from "../lib/format";
 import { topicStream } from "../lib/stream";
 import { ensureWebTradingSession, hasTelegramWebAppAuth } from "../lib/webWallet";
@@ -98,6 +100,7 @@ interface CoreMarketTerminalProps {
   walletAddress: string | null;
   isLiveCore?: boolean;
   onSelectMarket: (marketId: number, kind: "PERP" | "SPOT") => void;
+  onSelectEvmToken?: (address: string) => void;
   onConnectWallet: () => void;
   onOpenBridge: () => void;
   onToast: (text: string, kind?: ToastKind) => void;
@@ -148,7 +151,7 @@ function toVolumeBars(sorted: LighterCandle[]) {
   return sorted.map((c) => ({
     time: Math.floor(c.t / 1000) as UTCTimestamp,
     value: c.V > 0 ? c.V : c.v * c.c,
-    color: c.c >= c.o ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 51, 92, 0.24)",
+    color: c.c >= c.o ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 102, 120, 0.28)",
   }));
 }
 
@@ -163,6 +166,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   walletAddress,
   isLiveCore = true,
   onSelectMarket,
+  onSelectEvmToken,
   onConnectWallet,
   onOpenBridge,
   onToast,
@@ -676,7 +680,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 color:
                   bar.c >= bar.o
                     ? "rgba(60, 255, 178, 0.24)"
-                    : "rgba(255, 51, 92, 0.24)",
+                    : "rgba(255, 102, 120, 0.28)",
               });
             } catch {
               // ignore out-of-order tick race
@@ -731,9 +735,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
 
     const cSeries = chart.addSeries(CandlestickSeries, {
       upColor: "#3cffb2",
-      downColor: "#ff335c",
+      downColor: "#f55066",
       wickUpColor: "#3cffb2",
-      wickDownColor: "#ff335c",
+      wickDownColor: "#f55066",
       borderVisible: false,
       priceFormat: {
         type: "price",
@@ -906,7 +910,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           color:
             updated.c >= updated.o
               ? "rgba(60, 255, 178, 0.24)"
-              : "rgba(255, 51, 92, 0.24)",
+              : "rgba(255, 102, 120, 0.28)",
         });
       }
     } catch {
@@ -984,7 +988,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         posLinesRef.current.push(
           cs.createPriceLine({
             price: activePosition.entryPrice,
-            color: isShort ? "#ff335c" : "#3cffb2",
+            color: isShort ? "#ff6678" : "#3cffb2",
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
@@ -1182,6 +1186,28 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     return Array.from(new Set(raw)).sort((a, b) => a - b);
   }, [maxLev]);
 
+  const formattedLivePrice = fmtMarketPrice(livePrice, priceDecimals);
+
+  // Monotonic per-market character-count tier: keeps the invisible price slot snug to the
+  // market's price scale (so 24h Change sits right next to $2.4024) while never shrinking on ticks.
+  const priceSlotCharsRef = useRef<{ key: string; chars: number }>({ key: "", chars: 7 });
+  const priceSlotKey = `${kind}:${marketId}`;
+  const currentPriceChars = formattedLivePrice === "—" ? 7 : formattedLivePrice.length;
+  if (priceSlotCharsRef.current.key !== priceSlotKey) {
+    priceSlotCharsRef.current = { key: priceSlotKey, chars: Math.max(7, currentPriceChars) };
+  } else if (currentPriceChars > priceSlotCharsRef.current.chars) {
+    priceSlotCharsRef.current.chars = currentPriceChars;
+  }
+  const priceSlotChars = priceSlotCharsRef.current.chars;
+  const priceSlotWidthClass =
+    priceSlotChars <= 7
+      ? "w-[88px] sm:w-[92px] 2xl:w-[108px]"
+      : priceSlotChars === 8
+        ? "w-[100px] sm:w-[106px] 2xl:w-[122px]"
+        : priceSlotChars === 9
+          ? "w-[114px] sm:w-[120px] 2xl:w-[138px]"
+          : "w-[128px] sm:w-[136px] 2xl:w-[156px]";
+
   return (
     <div className="h-full w-full flex flex-col lg:flex-row bg-[#06060c] text-[#f4f5f8] overflow-hidden">
       {/* LEFT + CENTER AREA */}
@@ -1197,7 +1223,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 : "w-0 border-transparent"
             }`}
           >
-            <div className="absolute inset-y-0 right-0 w-[376px] 2xl:w-[396px]">
+            <div className="absolute inset-y-0 right-0 w-[375px] 2xl:w-[395px]">
               <TradeMarketsPanel
                 presentation="panel"
                 perps={perps}
@@ -1209,6 +1235,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 favorites={favorites}
                 onToggleFavorite={handleToggleFavorite}
                 onSelectMarket={onSelectMarket}
+                onSelectEvmToken={onSelectEvmToken}
                 onHoverMarket={handleHoverMarket}
               />
             </div>
@@ -1240,10 +1267,10 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 />
               </div>
 
-              <div className="relative z-10 h-full px-3.5 flex items-center justify-between gap-4">
+              <div className="relative z-10 h-full px-3 flex items-center justify-between gap-2">
                 {/* Left: Static Market Identity + Favorite Star */}
-                <div className="relative flex items-center gap-1.5 shrink-0">
-                  <div className="h-10 pl-1.5 pr-1 inline-flex items-center gap-2.5 select-none">
+                <div className="relative flex items-center gap-1 shrink-0">
+                  <div className="h-10 pl-1 pr-1 inline-flex items-center gap-2 select-none">
                     <MarketAvatar
                       symbol={symbol}
                       kind={isSpot ? "SPOT" : "PERP"}
@@ -1269,7 +1296,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                     onClick={() => handleToggleFavorite(favKey)}
                     aria-pressed={isCurrentFav}
                     aria-label={isCurrentFav ? "Remove from favorites" : "Add to favorites"}
-                    className={`w-8 h-8 rounded-[4px] inline-flex items-center justify-center transition-[color,background-color,transform] active:scale-[0.96] cursor-pointer ${
+                    className={`w-7 h-7 rounded-[4px] inline-flex items-center justify-center transition-[color,background-color,transform] active:scale-[0.96] cursor-pointer ${
                       isCurrentFav
                         ? "text-[#f5c95c] hover:bg-white/[0.05]"
                         : "text-[#6d7184] hover:text-[#f5c95c] hover:bg-white/[0.05]"
@@ -1279,73 +1306,73 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   </button>
                 </div>
 
-                {/* Right: Live Market Stats (Chainzy TradeMarketStats layout, single $, NO Last Price) */}
-                <div className="flex items-center gap-4 lg:gap-5 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {/* Right: Live Market Stats (Fixed-width invisible slots prevent any horizontal jitter on live ticks) */}
+                <div className="flex items-center overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   <div className="hidden md:flex items-center font-mono tabular-nums">
                     {!isSpot && perp && (
                       <>
-                        <div>
-                          <div className="text-[10.5px] text-[#6d7184] tracking-[0.06em] uppercase">
+                        <div className="w-[66px] 2xl:w-[74px] shrink-0">
+                          <div className="text-[10px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                             Funding
                           </div>
                           <div
-                            className={`text-[13px] font-semibold mt-0.5 ${
-                              (perp.fundingRate ?? 0) >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                            className={`text-[12.5px] 2xl:text-[13px] font-semibold mt-0.5 ${
+                              (perp.fundingRate ?? 0) >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
                             }`}
                           >
                             {fmtFundingPct(perp.fundingRate)}
                           </div>
                         </div>
 
-                        <div aria-hidden="true" className="mx-4 h-7 w-px bg-white/[0.08]" />
+                        <div aria-hidden="true" className="mx-2.5 2xl:mx-3.5 h-7 w-px bg-white/[0.08] shrink-0" />
 
-                        <div>
-                          <div className="text-[10.5px] text-[#6d7184] tracking-[0.06em] uppercase">
+                        <div className="w-[82px] 2xl:w-[90px] shrink-0">
+                          <div className="text-[10px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                             Open Interest
                           </div>
-                          <div className="text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
+                          <div className="text-[12.5px] 2xl:text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
                             {fmtUsd(perp.openInterestUsd, true)}
                           </div>
                         </div>
 
-                        <div aria-hidden="true" className="mx-4 h-7 w-px bg-white/[0.08]" />
+                        <div aria-hidden="true" className="mx-2.5 2xl:mx-3.5 h-7 w-px bg-white/[0.08] shrink-0" />
                       </>
                     )}
 
-                    <div>
-                      <div className="text-[10.5px] text-[#6d7184] tracking-[0.06em] uppercase">
+                    <div className="w-[68px] 2xl:w-[76px] shrink-0">
+                      <div className="text-[10px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         24h Volume
                       </div>
-                      <div className="text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
+                      <div className="text-[12.5px] 2xl:text-[13px] font-semibold text-[#e2e5ef] mt-0.5">
                         {fmtUsd(vol24h, true)}
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="mx-4 h-7 w-px bg-white/[0.08]" />
+                    <div aria-hidden="true" className="mx-2.5 2xl:mx-3.5 h-7 w-px bg-white/[0.08] shrink-0" />
 
-                    <div>
-                      <div className="text-[10.5px] text-[#6d7184] tracking-[0.06em] uppercase">
+                    <div className="w-[62px] 2xl:w-[68px] shrink-0">
+                      <div className="text-[10px] 2xl:text-[10.5px] text-[#6d7184] tracking-[0.04em] uppercase">
                         24h Change
                       </div>
                       <div
-                        className={`text-[13px] font-semibold mt-0.5 ${
-                          change24h >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                        className={`text-[12.5px] 2xl:text-[13px] font-semibold mt-0.5 [text-shadow:0_1px_8px_rgba(6,6,12,0.92)] ${
+                          change24h >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
                         }`}
                       >
                         {fmtChange24h(change24h)}
                       </div>
                     </div>
 
-                    <div aria-hidden="true" className="mx-4 h-7 w-px bg-white/[0.08]" />
+                    <div aria-hidden="true" className="ml-2 mr-1 2xl:ml-2.5 2xl:mr-1.5 h-7 w-px bg-white/[0.08] shrink-0" />
                   </div>
 
-                  {/* Far-Right Live Price Readout */}
-                  <div className="text-right font-mono tabular-nums shrink-0">
+                  {/* Far-Right Live Price Readout inside a per-market monotonic invisible container */}
+                  <div className={`${priceSlotWidthClass} text-right font-mono tabular-nums shrink-0`}>
                     <div className="text-[10px] text-[#7e8192] tracking-[0.08em] uppercase md:hidden">
                       {fmtChange24h(change24h)}
                     </div>
-                    <div className="text-[24px] sm:text-[26px] font-bold tracking-[-0.03em] leading-none text-white [text-shadow:0_1px_10px_rgba(6,6,12,0.95)]">
-                      {fmtMarketPrice(livePrice, priceDecimals)}
+                    <div className="text-[21px] sm:text-[22px] 2xl:text-[26px] font-bold tracking-[-0.03em] leading-none text-white [text-shadow:0_1px_10px_rgba(6,6,12,0.95)]">
+                      {formattedLivePrice}
                     </div>
                   </div>
                 </div>
@@ -1394,7 +1421,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                         </span>
                         <span>
                           L{" "}
-                          <strong className="font-medium text-[#ff335c]">
+                          <strong className="font-medium text-[#ff6678]">
                             {fmtBookPrice(displayOhlc.low, priceDecimals)}
                           </strong>
                         </span>
@@ -1404,7 +1431,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                             className={`font-medium ${
                               displayOhlc.close >= displayOhlc.open
                                 ? "text-[#3cffb2]"
-                                : "text-[#ff335c]"
+                                : "text-[#ff6678]"
                             }`}
                           >
                             {fmtBookPrice(displayOhlc.close, priceDecimals)}
@@ -1499,12 +1526,12 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                             className="relative w-full grid grid-cols-2 px-2.5 py-[2.5px] hover:bg-white/[0.05] text-left cursor-pointer"
                           >
                             <div
-                              className="absolute right-0 top-0 bottom-0 bg-[#ff335c]/14 pointer-events-none"
+                              className="absolute right-0 top-0 bottom-0 bg-[#ff6678]/16 pointer-events-none"
                               style={{
                                 width: `${Math.min(100, (lvl.total / maxBookTotal) * 100)}%`,
                               }}
                             />
-                            <span className="relative text-[#ff335c]">
+                            <span className="relative text-[#ff6678]">
                               {fmtBookPrice(lvl.price, priceDecimals)}
                             </span>
                             <span className="relative text-right text-[#c7cbd6]">
@@ -1572,7 +1599,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                           >
                             <span
                               className={
-                                tr.side === "BUY" ? "text-[#3cffb2]" : "text-[#ff335c]"
+                                tr.side === "BUY" ? "text-[#3cffb2]" : "text-[#ff6678]"
                               }
                             >
                               {fmtBookPrice(tr.price, priceDecimals)}
@@ -1665,7 +1692,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                     uPnL:{" "}
                     <strong
                       className={
-                        totalLiveUnrealizedPnl >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                        totalLiveUnrealizedPnl >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
                       }
                     >
                       {totalLiveUnrealizedPnl > 0 ? "+" : ""}
@@ -1696,7 +1723,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               <table className="w-full min-w-[640px] text-left border-collapse">
                 <thead>
                   <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
-                    <th className="py-2 pl-3.5 pr-2 font-normal">Market</th>
+                    <th className="py-2 pl-3 pr-2 font-normal">Market</th>
                     <th className="py-2 px-2 font-normal">Size</th>
                     <th className="py-2 px-2 font-normal">Entry</th>
                     <th className="py-2 px-2 font-normal">Price / Liq</th>
@@ -1711,7 +1738,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                       onClick={() => onSelectMarket(pos.marketId, pos.marketKind)}
                       className="hover:bg-white/[0.03] cursor-pointer transition-colors"
                     >
-                      <td className="py-2 pl-3.5 pr-2">
+                      <td className="py-2 pl-3 pr-2">
                         <div className="flex items-center gap-2">
                           <MarketAvatar
                             symbol={pos.symbol}
@@ -1722,7 +1749,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                           <span
                             className={`font-semibold ${
                               pos.side === "SHORT"
-                                ? "text-[#ff335c]"
+                                ? "text-[#ff6678]"
                                 : pos.side === "SPOT"
                                   ? "text-[#f5c95c]"
                                   : "text-[#3cffb2]"
@@ -1748,7 +1775,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                       </td>
                       <td
                         className={`py-2 px-2 font-semibold ${
-                          pos.unrealizedPnlUsd >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                          pos.unrealizedPnlUsd >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
                         }`}
                       >
                         {pos.unrealizedPnlUsd > 0 ? "+" : ""}
@@ -1771,7 +1798,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                             type="button"
                             disabled={submitting}
                             onClick={() => handleClose(pos.marketId, pos.marketKind, 100)}
-                            className="px-2 py-0.5 rounded-[2px] bg-[#ff335c]/15 hover:bg-[#ff335c]/25 text-[#ff335c] border border-[#ff335c]/30 cursor-pointer text-[11px]"
+                            className="px-2 py-0.5 rounded-[2px] bg-[#ff6678]/16 hover:bg-[#ff6678]/26 text-[#ff6678] border border-[#ff6678]/35 cursor-pointer text-[11px]"
                           >
                             {pos.marketKind === "SPOT" ? "Sell 100%" : "Close"}
                           </button>
@@ -1792,7 +1819,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               <table className="w-full min-w-[520px] text-left border-collapse">
                 <thead>
                   <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
-                    <th className="py-2 pl-3.5 pr-2 font-normal">Account</th>
+                    <th className="py-2 pl-3 pr-2 font-normal">Account</th>
                     <th className="py-2 px-2 font-normal">Available</th>
                     <th className="py-2 px-2 font-normal">Margin / Holdings</th>
                     <th className="py-2 pl-2 pr-3.5 font-normal text-right">Action</th>
@@ -1800,7 +1827,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 </thead>
                 <tbody className="divide-y divide-white/[0.04]">
                   <tr>
-                    <td className="py-2.5 pl-3.5 pr-2 text-white font-semibold">
+                    <td className="py-2.5 pl-3 pr-2 text-white font-semibold">
                       Lighter Core USDC
                     </td>
                     <td className="py-2.5 px-2 text-white">
@@ -1821,7 +1848,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                     </td>
                   </tr>
                   <tr>
-                    <td className="py-2.5 pl-3.5 pr-2 text-white font-semibold">
+                    <td className="py-2.5 pl-3 pr-2 text-white font-semibold">
                       Lighter EVM USDC
                     </td>
                     <td className="py-2.5 px-2 text-[#c7cbd6]">
@@ -1844,44 +1871,64 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               <table className="w-full min-w-[580px] text-left border-collapse">
                 <thead>
                   <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
-                    <th className="py-2 pl-3.5 pr-2 font-normal">Time</th>
+                    <th className="py-2 pl-3 pr-2 font-normal">Time</th>
                     <th className="py-2 px-2 font-normal">Market</th>
                     <th className="py-2 px-2 font-normal">Side</th>
                     <th className="py-2 px-2 font-normal">Price</th>
                     <th className="py-2 px-2 font-normal">Notional</th>
-                    <th className="py-2 pl-2 pr-3.5 font-normal text-right">Mode</th>
+                    <th className="py-2 px-2 font-normal">Mode</th>
+                    <th className="py-2 pl-2 pr-3.5 font-normal text-right">Tx</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.04]">
-                  {(portfolio?.recentOrders ?? []).map((ord) => (
-                    <tr key={ord.id} className="hover:bg-white/[0.025]">
-                      <td className="py-1.5 pl-3.5 pr-2 text-[#7e8192]">
-                        {fmtAgo(ord.createdAt)}
-                      </td>
-                      <td className="py-1.5 px-2 text-white font-medium">{ord.symbol}</td>
-                      <td
-                        className={`py-1.5 px-2 font-semibold ${
-                          ord.side === "SHORT" || ord.side === "SELL"
-                            ? "text-[#ff335c]"
-                            : "text-[#3cffb2]"
-                        }`}
-                      >
-                        {ord.side} {ord.orderType}
-                      </td>
-                      <td className="py-1.5 px-2 text-[#d5d8e2]">
-                        {fmtMarketPrice(ord.price)}
-                      </td>
-                      <td className="py-1.5 px-2 text-[#d5d8e2]">
-                        {fmtUsd(ord.notionalUsd, true)}
-                      </td>
-                      <td className="py-1.5 pl-2 pr-3.5 text-right text-[10.5px] text-[#8a8f9e]">
-                        {ord.executionMode === "LIVE_LIGHTER_CORE" ? "LIVE L2" : "UNIFIED"}
-                      </td>
-                    </tr>
-                  ))}
+                  {(portfolio?.recentOrders ?? []).map((ord) => {
+                    const txUrl = lighterExplorerTxUrl(ord.txHash);
+                    return (
+                      <tr key={ord.id} className="hover:bg-white/[0.025]">
+                        <td className="py-1.5 pl-3 pr-2 text-[#7e8192]">
+                          {fmtAgo(ord.createdAt)}
+                        </td>
+                        <td className="py-1.5 px-2 text-white font-medium">{ord.symbol}</td>
+                        <td
+                          className={`py-1.5 px-2 font-semibold ${
+                            ord.side === "SHORT" || ord.side === "SELL"
+                              ? "text-[#ff6678]"
+                              : "text-[#3cffb2]"
+                          }`}
+                        >
+                          {ord.side} {ord.orderType}
+                        </td>
+                        <td className="py-1.5 px-2 text-[#d5d8e2]">
+                          {fmtMarketPrice(ord.price)}
+                        </td>
+                        <td className="py-1.5 px-2 text-[#d5d8e2]">
+                          {fmtUsd(ord.notionalUsd, true)}
+                        </td>
+                        <td className="py-1.5 px-2 text-[10.5px] text-[#8a8f9e]">
+                          {ord.executionMode === "LIVE_LIGHTER_CORE" ? "LIVE L2" : "UNIFIED"}
+                        </td>
+                        <td className="py-1.5 pl-2 pr-3.5 text-right whitespace-nowrap">
+                          {txUrl ? (
+                            <a
+                              href={txUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label="View transaction on Lighter Explorer"
+                              title={`View on Lighter Explorer: ${ord.txHash}`}
+                              className="inline-flex items-center justify-center align-middle text-[#7e8192] hover:text-white transition-colors"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 shrink-0" strokeWidth={1.85} />
+                            </a>
+                          ) : (
+                            <span className="text-[#4c5064]">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {(portfolio?.recentOrders.length ?? 0) === 0 && (
                     <tr>
-                      <td colSpan={6} className="py-7 text-center text-[#666a7c]">
+                      <td colSpan={7} className="py-7 text-center text-[#666a7c]">
                         No Core orders yet
                       </td>
                     </tr>
@@ -1941,7 +1988,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               onClick={() => setSide(isSpot ? "SELL" : "SHORT")}
               className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
                 side === "SHORT" || side === "SELL"
-                  ? "bg-[#ff335c] text-white"
+                  ? "bg-[#f04760] text-white"
                   : "text-[#8a8f9e] hover:text-white"
               }`}
             >
@@ -2150,7 +2197,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   totalLiveUnrealizedPnl > 0
                     ? "text-[#3cffb2] font-semibold"
                     : totalLiveUnrealizedPnl < 0
-                      ? "text-[#ff335c] font-semibold"
+                      ? "text-[#ff6678] font-semibold"
                       : "text-[#8a8f9e]"
                 }
               >

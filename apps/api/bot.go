@@ -394,11 +394,7 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case "/markets":
-		realm := "E"
-		if strings.EqualFold(arg, "core") {
-			realm = "C"
-		}
-		body, kb := b.renderMarkets(realm, "A", "m", 0)
+		body, kb := b.renderMarkets("E", "A", "m", 0)
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case "/positions", "/portfolio":

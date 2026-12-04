@@ -104,7 +104,7 @@ const launchSelectCols = `id, mode, name, symbol, description, image_url, websit
 	total_supply, circulating_supply, virtual_usdc_reserve, virtual_token_reserve,
 	real_usdc_reserve, graduation_target_usdc, graduated, price_usdc, market_cap_usdc,
 	volume_24h_usdc, trades_count, holders_count, fee_split_json,
-	perp_backing_json, spot_rewards_json, core_ticker_json, created_at, updated_at`
+	perp_backing_json, spot_rewards_json, created_at, updated_at`
 
 type Engine struct {
 	cfg        Config
@@ -198,6 +198,8 @@ func (e *Engine) ListLaunches(mode, search, sortBy string) ([]LaunchListItem, er
 	if validModes[mode] {
 		conds = append(conds, "mode = ?")
 		args = append(args, mode)
+	} else {
+		conds = append(conds, "mode IN ('EVM_PERP_BACKED', 'EVM_CLASSIC_REWARDS')")
 	}
 	if s := strings.TrimSpace(strings.ToLower(search)); s != "" {
 		q := "%" + s + "%"
@@ -263,6 +265,7 @@ func (e *Engine) GetLaunchDetail(id string) (*LaunchDetail, error) {
 			if rows.Scan(&t.ID, &t.LaunchID, &t.TraderAddress, &t.Side, &t.UsdcAmount, &t.TokenAmount,
 				&t.PriceUsdc, &t.FeeTotalUsdc, &t.FeeBackingOrRewardsUsdc, &t.FeeCreatorUsdc,
 				&t.FeeProtocolUsdc, &t.TxHash, &t.InteropStatus, &t.CreatedAt) == nil {
+				t.ExplorerURL = e.vaults.ExplorerTxURL(t.TxHash)
 				trades = append(trades, t)
 			}
 		}
@@ -368,9 +371,6 @@ func (e *Engine) CreateLaunch(in CreateLaunchInput) (*LaunchDetail, error) {
 		return nil, errors.New("invalid launch mode")
 	}
 	settlementMode := e.settlement.Mode()
-	if settlementMode == "CORE_DIRECT" && in.Mode == "CORE_TICKER_LAUNCH" {
-		return nil, errors.New("Core Ticker launches are disabled in live mode — choose Perp-Backed or Spot Rewards")
-	}
 	in.Name = strings.TrimSpace(in.Name)
 	in.Symbol = cleanTicker(in.Symbol, 12)
 	if len(in.Name) < 2 || len(in.Symbol) < 2 {
@@ -422,8 +422,6 @@ func (e *Engine) finalizeLaunchRecord(id string, in CreateLaunchInput, settlemen
 
 	var perpCfg *PerpBackingConfig
 	var rewCfg *SpotRewardsConfig
-	var coreCfg *CoreTickerConfig
-	bonusUsdc := 0.0
 
 	switch in.Mode {
 	case "EVM_PERP_BACKED":
@@ -503,51 +501,9 @@ func (e *Engine) finalizeLaunchRecord(id string, in CreateLaunchInput, settlemen
 				rewCfg.RewardSpotPair = &pair
 			}
 		}
-
-	case "CORE_TICKER_LAUNCH":
-		paid := in.AuctionBidUsdc
-		var aucID *string
-		if in.AuctionID != "" {
-			if auc, err := e.getAuction(in.AuctionID, now); err == nil && auc != nil {
-				aid := auc.ID
-				aucID = &aid
-				if auc.Status == "ACTIVE" {
-					paid = auc.CurrentPriceUsdc
-					bonusUsdc = paid * float64(auc.RouteToMarginPct) / 100
-					_, _ = e.db.Exec("UPDATE auctions SET status='CLAIMED', winner_address=?, paid_price_usdc=?, launch_id=? WHERE id=?",
-						in.CreatorAddress, paid, id, auc.ID)
-				} else if auc.Status == "CLAIMED" && auc.LaunchID == nil {
-					if auc.PaidPriceUsdc != nil {
-						paid = *auc.PaidPriceUsdc
-					}
-					bonusUsdc = paid * float64(auc.RouteToMarginPct) / 100
-					_, _ = e.db.Exec("UPDATE auctions SET launch_id=? WHERE id=?", id, auc.ID)
-				}
-			}
-		} else {
-			var existing string
-			if err := e.db.QueryRow("SELECT id FROM auctions WHERE ticker = ? LIMIT 1", in.Symbol).Scan(&existing); errors.Is(err, sql.ErrNoRows) {
-				newAid := uid("auc")
-				aucID = &newAid
-				_, _ = e.db.Exec(
-					`INSERT INTO auctions (id, ticker, start_price_usdc, floor_price_usdc, started_at, ends_at, status, winner_address, paid_price_usdc, launch_id, route_to_margin_pct)
-					 VALUES (?, ?, ?, ?, ?, ?, 'CLAIMED', ?, ?, ?, 80)`,
-					newAid, in.Symbol, math.Max(100, paid), math.Max(50, paid), now, now, in.CreatorAddress, paid, id,
-				)
-				bonusUsdc = paid * 0.8
-			}
-		}
-		coreCfg = &CoreTickerConfig{
-			AuctionID:         aucID,
-			TickerSlot:        in.Symbol,
-			QuoteSymbol:       "USDC",
-			TargetSpotPair:    in.Symbol + "/USDC",
-			AuctionPaidUsdc:   paid,
-			CoreListingStatus: "PRE_CORE_STAGING",
-		}
 	}
 
-	vUsdc := DefaultVirtualUSDC + bonusUsdc
+	vUsdc := DefaultVirtualUSDC
 	vTok := DefaultVirtualTokens
 	initPrice := vUsdc / vTok
 	initMcap := initPrice * DefaultTotalSupply
@@ -566,7 +522,6 @@ func (e *Engine) finalizeLaunchRecord(id string, in CreateLaunchInput, settlemen
 	feeJSON, _ := json.Marshal(fees)
 	perpJSON := marshalNullable(perpCfg)
 	rewJSON := marshalNullable(rewCfg)
-	coreJSON := marshalNullable(coreCfg)
 
 	_, err := e.db.Exec(`INSERT INTO launches (
 		id, mode, name, symbol, description, image_url, website, twitter,
@@ -575,13 +530,13 @@ func (e *Engine) finalizeLaunchRecord(id string, in CreateLaunchInput, settlemen
 		total_supply, circulating_supply, virtual_usdc_reserve, virtual_token_reserve,
 		real_usdc_reserve, graduation_target_usdc, graduated, price_usdc, market_cap_usdc,
 		volume_24h_usdc, trades_count, holders_count, fee_split_json,
-		perp_backing_json, spot_rewards_json, core_ticker_json, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?)`,
+		perp_backing_json, spot_rewards_json, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?)`,
 		id, in.Mode, in.Name, in.Symbol, in.Description, nullStr(in.ImageURL), nullStr(in.Website), nullStr(in.Twitter),
 		in.CreatorAddress, tokenAddr, curveAddr, e.cfg.EvmChainID,
 		masterIdx, subIdx, coreMasterAddr, settlementMode, vaultID,
-		DefaultTotalSupply, vUsdc, vTok, bonusUsdc, in.GraduationTargetUsdc, initPrice, initMcap,
-		string(feeJSON), perpJSON, rewJSON, coreJSON, now, now,
+		DefaultTotalSupply, vUsdc, vTok, 0.0, in.GraduationTargetUsdc, initPrice, initMcap,
+		string(feeJSON), perpJSON, rewJSON, now, now,
 	)
 	if err != nil {
 		if assignedVault != nil && createTxHash == "" {
@@ -1016,9 +971,6 @@ func (e *Engine) commitTradeLocked(l *LaunchToken, in TradeRequestInput, liveTxH
 	}
 
 	grad := l.Graduated || rUsdc >= l.GraduationTargetUsdc
-	if l.CoreTicker != nil && grad && l.CoreTicker.CoreListingStatus == "PRE_CORE_STAGING" {
-		l.CoreTicker.CoreListingStatus = "QUEUED_FOR_L1_INTEROP"
-	}
 
 	newPrice := vUsdc / vTok
 	newMcap := newPrice * l.TotalSupply
@@ -1106,9 +1058,9 @@ func (e *Engine) commitTradeLocked(l *LaunchToken, in TradeRequestInput, liveTxH
 		circulating_supply=?, virtual_usdc_reserve=?, virtual_token_reserve=?, real_usdc_reserve=?,
 		graduated=?, price_usdc=?, market_cap_usdc=?, volume_24h_usdc=volume_24h_usdc+?,
 		trades_count=trades_count+1, holders_count=?, perp_backing_json=?, spot_rewards_json=?,
-		core_ticker_json=?, updated_at=? WHERE id=?`,
+		updated_at=? WHERE id=?`,
 		circ, vUsdc, vTok, rUsdc, gradInt, newPrice, newMcap, quote.GrossUsdc, holdersCount,
-		marshalNullable(l.PerpBacking), marshalNullable(l.SpotRewards), marshalNullable(l.CoreTicker), now, launchID,
+		marshalNullable(l.PerpBacking), marshalNullable(l.SpotRewards), now, launchID,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1129,7 +1081,7 @@ func (e *Engine) commitTradeLocked(l *LaunchToken, in TradeRequestInput, liveTxH
 		UsdcAmount: quote.GrossUsdc, TokenAmount: quote.TokenAmount, PriceUsdc: quote.ExecutionPriceUsdc,
 		FeeTotalUsdc: quote.FeeTotalUsdc, FeeBackingOrRewardsUsdc: quote.FeeBackingOrRewardsUsdc,
 		FeeCreatorUsdc: quote.FeeCreatorUsdc, FeeProtocolUsdc: quote.FeeProtocolUsdc,
-		TxHash: txHash, InteropStatus: interop, CreatedAt: now,
+		TxHash: txHash, ExplorerURL: e.vaults.ExplorerTxURL(txHash), InteropStatus: interop, CreatedAt: now,
 	}
 	e.hub.Publish("TRADE_EXECUTED", map[string]any{
 		"launchId": launchID, "symbol": detail.Symbol, "side": trade.Side,
@@ -1552,96 +1504,6 @@ func (e *Engine) tickRewards(l *LaunchToken, now int64) {
 	}
 }
 
-func (e *Engine) ListAuctions() ([]TickerAuction, error) {
-	now := time.Now().UnixMilli()
-	rows, err := e.db.Query("SELECT * FROM auctions ORDER BY started_at DESC LIMIT 60")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]TickerAuction, 0, 16)
-	for rows.Next() {
-		a, err := scanAuction(rows, now)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, nil
-}
-
-func (e *Engine) getAuction(id string, now int64) (*TickerAuction, error) {
-	row := e.db.QueryRow("SELECT * FROM auctions WHERE id=? LIMIT 1", id)
-	a, err := scanAuction(row, now)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return &a, err
-}
-
-func (e *Engine) CreateAuction(in CreateAuctionInput) (*TickerAuction, error) {
-	ticker := cleanTicker(in.Ticker, 10)
-	if len(ticker) < 2 {
-		return nil, errors.New("valid ticker required")
-	}
-	if in.StartPriceUsdc <= 0 {
-		in.StartPriceUsdc = 2500
-	}
-	if in.FloorPriceUsdc <= 0 {
-		in.FloorPriceUsdc = 100
-	}
-	if in.DurationMinutes < 5 {
-		in.DurationMinutes = 180
-	}
-	if in.RouteToMarginPct <= 0 {
-		in.RouteToMarginPct = 80
-	}
-	floor := math.Min(in.FloorPriceUsdc, in.StartPriceUsdc)
-	now := time.Now().UnixMilli()
-	endsAt := now + int64(in.DurationMinutes)*60_000
-	id := uid("auc")
-
-	_, err := e.db.Exec(
-		"INSERT INTO auctions (id, ticker, start_price_usdc, floor_price_usdc, started_at, ends_at, status, route_to_margin_pct) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?)",
-		id, ticker, in.StartPriceUsdc, floor, now, endsAt, in.RouteToMarginPct,
-	)
-	if err != nil {
-		return nil, err
-	}
-	auc := &TickerAuction{
-		ID: id, Ticker: ticker, StartPriceUsdc: in.StartPriceUsdc, FloorPriceUsdc: floor,
-		CurrentPriceUsdc: in.StartPriceUsdc, StartedAt: now, EndsAt: endsAt, Status: "ACTIVE",
-		RouteToMarginPct: in.RouteToMarginPct,
-	}
-	e.hub.Publish("AUCTION_UPDATED", auc)
-	return auc, nil
-}
-
-func (e *Engine) ClaimAuction(id, bidder string) (*TickerAuction, error) {
-	if !evmAddrRe.MatchString(bidder) {
-		return nil, errors.New("valid 0x bidderAddress required")
-	}
-	now := time.Now().UnixMilli()
-	auc, err := e.getAuction(id, now)
-	if err != nil || auc == nil {
-		return nil, errors.New("auction not found")
-	}
-	if auc.Status != "ACTIVE" {
-		return nil, fmt.Errorf("auction already %s", auc.Status)
-	}
-	paid := auc.CurrentPriceUsdc
-	_, err = e.db.Exec("UPDATE auctions SET status='CLAIMED', winner_address=?, paid_price_usdc=? WHERE id=?", bidder, paid, id)
-	if err != nil {
-		return nil, err
-	}
-	auc.Status = "CLAIMED"
-	auc.WinnerAddress = &bidder
-	auc.PaidPriceUsdc = &paid
-	e.hub.Publish("AUCTION_UPDATED", auc)
-	return auc, nil
-}
-
 func (e *Engine) SeedInitialEcosystem() {
 	if !e.cfg.SeedDemoLaunches {
 		return
@@ -1654,15 +1516,17 @@ func (e *Engine) SeedInitialEcosystem() {
 	creator := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
 	traderA := "0x3f5CE5FBFe3E9af3971dD833D26bA9b5C936f0bE"
 	traderB := "0x8894E0a0c962CB723c1976a4421c95949bE2D4E3"
+	traderC := "0xA9D1e08C7793af67e9d92fe308d5697FB81d3E43"
+	traderD := "0x28C6c06298d514Db089934071355E5743bf21d60"
 
-	// Temporarily fund synthetic seed wallets solely to bootstrap demo launchpad tokens,
-	// then zero their ledger balances back to $0 so no fake balances persist.
-	seedAddrs := []string{creator, traderA, traderB}
+	// Temporarily fund synthetic seed wallets solely to bootstrap local preview tokens,
+	// then zero their ledger balances back to $0 when paper trading is disabled.
+	seedAddrs := []string{creator, traderA, traderB, traderC, traderD}
 	nowMs := time.Now().UnixMilli()
 	for _, addr := range seedAddrs {
 		_, _ = e.db.Exec(`INSERT INTO wallet_balances (address, core_usdc, evm_usdc, faucet_last_at, updated_at)
-			VALUES (?, 100000, 100000, 0, ?)
-			ON CONFLICT(address) DO UPDATE SET core_usdc=100000, evm_usdc=100000, updated_at=excluded.updated_at`,
+			VALUES (?, 250000, 250000, 0, ?)
+			ON CONFLICT(address) DO UPDATE SET core_usdc=250000, evm_usdc=250000, updated_at=excluded.updated_at`,
 			strings.ToLower(addr), nowMs)
 	}
 	prevSettlement := e.settlement
@@ -1677,53 +1541,238 @@ func (e *Engine) SeedInitialEcosystem() {
 		}
 	}()
 
-	_, _ = e.CreateAuction(CreateAuctionInput{Ticker: "XAU5X", StartPriceUsdc: 3500, FloorPriceUsdc: 250, DurationMinutes: 240, RouteToMarginPct: 80})
-	_, _ = e.CreateAuction(CreateAuctionInput{Ticker: "LITAI", StartPriceUsdc: 2200, FloorPriceUsdc: 150, DurationMinutes: 360, RouteToMarginPct: 85})
-	_, _ = e.CreateAuction(CreateAuctionInput{Ticker: "ORBIT", StartPriceUsdc: 1800, FloorPriceUsdc: 120, DurationMinutes: 180, RouteToMarginPct: 80})
-
-	perp := e.lighter.FindPerpBySymbol("BTC")
-	if perp == nil {
-		p := e.lighter.GetPerps()[0]
-		perp = &p
-	}
-	mid := perp.MarketID
-	if l1, err := e.CreateLaunch(CreateLaunchInput{
-		Mode: "EVM_PERP_BACKED", Name: perp.Symbol + " Turbo Perp", Symbol: perp.Symbol + "5X",
-		Description:    "Isolated 5x LONG " + perp.Symbol + " perp-backed launch. 80% of 1% USDC fees fund 24h cycles with 0%-fee Buyback & Burn.",
-		CreatorAddress: creator, InitialBuyUsdc: 2400, GraduationTargetUsdc: 50000,
-		PerpMarketID: &mid, PerpDirection: "LONG", PerpLeverage: math.Min(5, float64(perp.MaxLeverage)),
-	}); err == nil {
-		_, _, _ = e.ExecuteTrade(l1.ID, TradeRequestInput{TraderAddress: traderA, Side: "BUY", Amount: 1850, MaxSlippageBps: 5000})
-		_, _, _ = e.ExecuteTrade(l1.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 1120, MaxSlippageBps: 5000})
+	findPerpID := func(sym string) (*int, float64) {
+		p := e.lighter.FindPerpBySymbol(sym)
+		if p == nil {
+			perps := e.lighter.GetPerps()
+			if len(perps) == 0 {
+				return nil, 5
+			}
+			first := perps[0]
+			p = &first
+		}
+		id := p.MarketID
+		return &id, float64(p.MaxLeverage)
 	}
 
-	spot := e.lighter.FindSpotByBase("XAUT")
-	if spot == nil {
-		spot = e.lighter.FindSpotByBase("LIT")
-	}
-	var spotID *int
-	rewSym := "LIT"
-	if spot != nil {
-		id := spot.MarketID
-		spotID = &id
-		rewSym = spot.BaseSymbol
-	}
-	if l2, err := e.CreateLaunch(CreateLaunchInput{
-		Mode: "EVM_CLASSIC_REWARDS", Name: "Lighter Gold Yield", Symbol: "LGOLD",
-		Description:    "Hourly " + rewSym + " holder rewards funded by 80% of 1% USDC fees.",
-		CreatorAddress: creator, InitialBuyUsdc: 1600, GraduationTargetUsdc: 40000,
-		RewardSpotMarketID: spotID, RewardSymbol: rewSym, RewardVenue: "LIGHTER_EVM",
-	}); err == nil {
-		_, _, _ = e.ExecuteTrade(l2.ID, TradeRequestInput{TraderAddress: traderA, Side: "BUY", Amount: 2200, MaxSlippageBps: 5000})
-		_, _, _ = e.ExecuteTrade(l2.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 940, MaxSlippageBps: 5000})
+	findSpotID := func(base string) (*int, string) {
+		s := e.lighter.FindSpotByBase(base)
+		if s == nil {
+			s = e.lighter.FindSpotByBase("LIT")
+		}
+		if s == nil {
+			return nil, "USDC"
+		}
+		id := s.MarketID
+		return &id, s.BaseSymbol
 	}
 
-	if l3, err := e.CreateLaunch(CreateLaunchInput{
-		Mode: "CORE_TICKER_LAUNCH", Name: "Lighter Core Native", Symbol: "LCORE",
-		Description:    "Lighter Core spot ticker launch staged for L1InteropManager.",
-		CreatorAddress: creator, InitialBuyUsdc: 1500, GraduationTargetUsdc: 60000, AuctionBidUsdc: 850,
-	}); err == nil {
-		_, _, _ = e.ExecuteTrade(l3.ID, TradeRequestInput{TraderAddress: traderB, Side: "BUY", Amount: 1450, MaxSlippageBps: 5000})
+	type seedTrade struct {
+		trader  string
+		side    string
+		amount  float64 // USDC for BUY, fraction (0..1) of trader balance for SELL
+		minsAgo int64
+	}
+
+	type seedSpec struct {
+		input      CreateLaunchInput
+		ageHours   int64
+		trades     []seedTrade
+		startBump  float64 // optional price multiplier for initial point so pullbacks look realistic
+	}
+
+	btcID, btcMax := findPerpID("BTC")
+	hypeID, hypeMax := findPerpID("HYPE")
+	solID, solMax := findPerpID("SOL")
+	us100ID, us100Max := findPerpID("US100")
+	xautID, xautSym := findSpotID("XAUT")
+	litID, litSym := findSpotID("LIT")
+
+	specs := []seedSpec{
+		{
+			input: CreateLaunchInput{
+				Mode:                 "EVM_PERP_BACKED",
+				Name:                 "LightFun",
+				Symbol:               "LFUN",
+				Description:          "Native flagship token of LightFun — backed by 5x LONG BTC perps with 0% buyback cycles on Lighter Core Mainnet.",
+				ImageURL:             "/tokens/lfun.png",
+				Website:              "https://lightfun.trade",
+				Twitter:              "@LightFun_Trade",
+				CreatorAddress:       creator,
+				InitialBuyUsdc:       4200,
+				GraduationTargetUsdc: 50000,
+				PerpMarketID:         btcID,
+				PerpDirection:        "LONG",
+				PerpLeverage:         math.Min(5, btcMax),
+			},
+			ageHours: 14,
+			trades: []seedTrade{
+				{traderA, "BUY", 6400, 680},
+				{traderB, "BUY", 4850, 520},
+				{traderC, "BUY", 5900, 340},
+				{traderA, "SELL", 0.22, 230},
+				{traderD, "BUY", 7350, 125},
+				{traderB, "BUY", 4120, 42},
+			},
+		},
+		{
+			input: CreateLaunchInput{
+				Mode:                 "EVM_PERP_BACKED",
+				Name:                 "HyperWave",
+				Symbol:               "HYPE3X",
+				Description:          "3x LONG HYPE perp-backed launch funneling 80% of fees into automated 24h perp cycles.",
+				ImageURL:             "/tokens/hype3x.jpg",
+				CreatorAddress:       traderA,
+				InitialBuyUsdc:       2800,
+				GraduationTargetUsdc: 50000,
+				PerpMarketID:         hypeID,
+				PerpDirection:        "LONG",
+				PerpLeverage:         math.Min(3, hypeMax),
+			},
+			ageHours: 11,
+			trades: []seedTrade{
+				{traderB, "BUY", 5400, 540},
+				{traderC, "BUY", 4300, 390},
+				{traderD, "BUY", 6150, 210},
+				{traderB, "SELL", 0.18, 110},
+				{creator, "BUY", 4950, 35},
+			},
+		},
+		{
+			input: CreateLaunchInput{
+				Mode:                 "EVM_CLASSIC_REWARDS",
+				Name:                 "Aurelia Gold",
+				Symbol:               "GOLDX",
+				Description:          "Hourly Tether Gold (XAUT) holder airdrops powered by Lighter Core spot routing.",
+				ImageURL:             "/tokens/goldx.jpg",
+				CreatorAddress:       traderB,
+				InitialBuyUsdc:       3100,
+				GraduationTargetUsdc: 50000,
+				RewardSpotMarketID:   xautID,
+				RewardSymbol:         xautSym,
+				RewardVenue:          "LIGHTER_CORE",
+			},
+			ageHours: 9,
+			trades: []seedTrade{
+				{traderA, "BUY", 4700, 460},
+				{traderD, "BUY", 3850, 290},
+				{traderC, "BUY", 5250, 145},
+				{traderA, "BUY", 2680, 28},
+			},
+		},
+		{
+			input: CreateLaunchInput{
+				Mode:                 "EVM_PERP_BACKED",
+				Name:                 "Solana Velocity",
+				Symbol:               "SOL10X",
+				Description:          "High-beta 10x LONG SOL momentum token with zero-fee buyback and burn.",
+				ImageURL:             "/tokens/sol10x.jpg",
+				CreatorAddress:       traderC,
+				InitialBuyUsdc:       1950,
+				GraduationTargetUsdc: 50000,
+				PerpMarketID:         solID,
+				PerpDirection:        "LONG",
+				PerpLeverage:         math.Min(10, solMax),
+			},
+			ageHours: 6,
+			trades: []seedTrade{
+				{traderD, "BUY", 3600, 310},
+				{traderA, "BUY", 4150, 195},
+				{traderB, "BUY", 2890, 82},
+				{traderD, "SELL", 0.15, 22},
+			},
+		},
+		{
+			input: CreateLaunchInput{
+				Mode:                 "EVM_CLASSIC_REWARDS",
+				Name:                 "Lighter Yield",
+				Symbol:               "LITY",
+				Description:          "Automatic hourly LIT spot rewards streamed directly to Lighter Core holders.",
+				ImageURL:             "/tokens/lity.jpg",
+				CreatorAddress:       traderD,
+				InitialBuyUsdc:       1650,
+				GraduationTargetUsdc: 50000,
+				RewardSpotMarketID:   litID,
+				RewardSymbol:         litSym,
+				RewardVenue:          "LIGHTER_CORE",
+			},
+			ageHours: 4,
+			trades: []seedTrade{
+				{creator, "BUY", 2950, 200},
+				{traderB, "BUY", 2420, 115},
+				{traderC, "BUY", 1980, 48},
+			},
+		},
+		{
+			input: CreateLaunchInput{
+				Mode:                 "EVM_PERP_BACKED",
+				Name:                 "Nasdaq Bear",
+				Symbol:               "NDX5S",
+				Description:          "Tactical 5x SHORT US100 perp-backed hedge token settled in Lighter Core USDC.",
+				ImageURL:             "/tokens/ndx5s.jpg",
+				CreatorAddress:       traderA,
+				InitialBuyUsdc:       2200,
+				GraduationTargetUsdc: 50000,
+				PerpMarketID:         us100ID,
+				PerpDirection:        "SHORT",
+				PerpLeverage:         math.Min(5, us100Max),
+			},
+			ageHours:  3,
+			startBump: 1.075,
+			trades: []seedTrade{
+				{traderC, "BUY", 3150, 155},
+				{traderB, "BUY", 1840, 105},
+				{traderC, "SELL", 0.72, 44},
+				{traderB, "SELL", 0.45, 16},
+			},
+		},
+	}
+
+	for _, spec := range specs {
+		created, err := e.CreateLaunch(spec.input)
+		if err != nil {
+			continue
+		}
+		launchCreatedAt := nowMs - spec.ageHours*3600*1000
+		_, _ = e.db.Exec("UPDATE launches SET created_at=? WHERE id=?", launchCreatedAt, created.ID)
+
+		// Align initial creation price point & optional initial buy trade timestamp
+		_, _ = e.db.Exec("UPDATE price_points SET ts=? WHERE launch_id=?", launchCreatedAt, created.ID)
+		_, _ = e.db.Exec("UPDATE trades SET created_at=? WHERE launch_id=?", launchCreatedAt+60_000, created.ID)
+		if spec.startBump > 1 {
+			_, _ = e.db.Exec("UPDATE price_points SET price_usdc = price_usdc * ? WHERE launch_id=?", spec.startBump, created.ID)
+		}
+
+		for _, st := range spec.trades {
+			tradeAmt := st.amount
+			if st.side == "SELL" {
+				var bal float64
+				_ = e.db.QueryRow("SELECT balance FROM holders WHERE launch_id=? AND LOWER(address)=LOWER(?)",
+					created.ID, st.trader).Scan(&bal)
+				if bal <= 1 {
+					continue
+				}
+				tradeAmt = math.Floor(bal * st.amount)
+				if tradeAmt <= 1 {
+					continue
+				}
+			}
+			res, _, err := e.ExecuteTrade(created.ID, TradeRequestInput{
+				TraderAddress:  st.trader,
+				Side:           st.side,
+				Amount:         tradeAmt,
+				MaxSlippageBps: 5000,
+			})
+			if err == nil && res != nil {
+				ts := nowMs - st.minsAgo*60*1000
+				if ts <= launchCreatedAt {
+					ts = launchCreatedAt + 120_000
+				}
+				_, _ = e.db.Exec("UPDATE trades SET created_at=? WHERE id=?", ts, res.ID)
+				_, _ = e.db.Exec(`UPDATE price_points SET ts=? WHERE id=(SELECT MAX(id) FROM price_points WHERE launch_id=?)`,
+					ts, created.ID)
+			}
+		}
 	}
 }
 
@@ -1733,7 +1782,7 @@ type rowScanner interface {
 
 func scanLaunch(s rowScanner) (LaunchToken, error) {
 	var l LaunchToken
-	var img, web, tw, perpJ, rewJ, coreJ sql.NullString
+	var img, web, tw, perpJ, rewJ sql.NullString
 	var feeJ string
 	var grad int
 
@@ -1743,7 +1792,7 @@ func scanLaunch(s rowScanner) (LaunchToken, error) {
 		&l.MasterAccountIndex, &l.SubaccountIndex, &l.CoreMasterAddress, &l.SettlementMode, &l.VaultID,
 		&l.TotalSupply, &l.CirculatingSupply, &l.VirtualUsdcReserve, &l.VirtualTokenReserve,
 		&l.RealUsdcReserve, &l.GraduationTargetUsdc, &grad, &l.PriceUsdc, &l.MarketCapUsdc,
-		&l.Volume24hUsdc, &l.TradesCount, &l.HoldersCount, &feeJ, &perpJ, &rewJ, &coreJ,
+		&l.Volume24hUsdc, &l.TradesCount, &l.HoldersCount, &feeJ, &perpJ, &rewJ,
 		&l.CreatedAt, &l.UpdatedAt,
 	)
 	if err != nil {
@@ -1772,38 +1821,7 @@ func scanLaunch(s rowScanner) (LaunchToken, error) {
 			l.SpotRewards = &r
 		}
 	}
-	if coreJ.Valid && coreJ.String != "" {
-		var c CoreTickerConfig
-		if json.Unmarshal([]byte(coreJ.String), &c) == nil {
-			l.CoreTicker = &c
-		}
-	}
 	return l, nil
-}
-
-func scanAuction(s rowScanner, now int64) (TickerAuction, error) {
-	var a TickerAuction
-	var winner, launchID sql.NullString
-	var paid sql.NullFloat64
-	if err := s.Scan(&a.ID, &a.Ticker, &a.StartPriceUsdc, &a.FloorPriceUsdc, &a.StartedAt, &a.EndsAt,
-		&a.Status, &winner, &paid, &launchID, &a.RouteToMarginPct); err != nil {
-		return a, err
-	}
-	if winner.Valid {
-		a.WinnerAddress = &winner.String
-	}
-	if paid.Valid {
-		a.PaidPriceUsdc = &paid.Float64
-	}
-	if launchID.Valid {
-		a.LaunchID = &launchID.String
-	}
-	if a.Status == "CLAIMED" && a.PaidPriceUsdc != nil {
-		a.CurrentPriceUsdc = *a.PaidPriceUsdc
-	} else {
-		a.CurrentPriceUsdc = DutchPrice(a.StartPriceUsdc, a.FloorPriceUsdc, a.StartedAt, a.EndsAt, now)
-	}
-	return a, nil
 }
 
 func marshalNullable(v any) sql.NullString {
@@ -1816,10 +1834,6 @@ func marshalNullable(v any) sql.NullString {
 			return sql.NullString{}
 		}
 	case *SpotRewardsConfig:
-		if x == nil {
-			return sql.NullString{}
-		}
-	case *CoreTickerConfig:
 		if x == nil {
 			return sql.NullString{}
 		}

@@ -31,7 +31,7 @@ export const LiveTradeStrip: React.FC<LiveTradeStripProps> = ({ entries, onSelec
       {entries.slice(0, 12).map((ev) => {
         const amountColor =
           ev.side === "SELL"
-            ? "text-[#ff335c]"
+            ? "text-[#ff6678]"
             : ev.side === "BUY"
               ? "text-[#3cffb2]"
               : "text-[#45f3ff]";

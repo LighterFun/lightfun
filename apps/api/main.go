@@ -37,7 +37,12 @@ func main() {
 	lighter.AttachRealtime(candles, stream)
 
 	lighter.SyncOnce(ctx)
-	go lighter.CheckEvmRPC(ctx)
+	evmRelay := NewEvmIndexerClient(cfg.EvmIndexerURL, hub)
+	if evmRelay.Enabled() {
+		evmRelay.StartRelay(ctx)
+	} else {
+		go lighter.CheckEvmRPC(ctx)
+	}
 	lighter.StartPolling(ctx)
 	stream.Start(ctx)
 	candles.Start(ctx, cfg.EnableBackfill)

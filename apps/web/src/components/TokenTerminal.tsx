@@ -8,7 +8,7 @@ import {
   type QuoteResult,
   type TopTrader,
 } from "@lighter-pad/shared";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, ExternalLink } from "lucide-react";
 import { api, type WalletOverviewResponse } from "../lib/api";
 import { topicStream } from "../lib/stream";
 import { ensureWebTradingSession, hasTelegramWebAppAuth, personalSign } from "../lib/webWallet";
@@ -22,7 +22,9 @@ import {
   fmtSignedUsdcInt,
   fmtUsd,
   fmtUsdcInt,
+  lighterExplorerTxUrl,
   shortAddr,
+  shortTraderAddr,
 } from "../lib/format";
 import { DotMatrixIcon } from "./DotMatrixIcon";
 import { HeaderOledWave } from "./HeaderOledWave";
@@ -48,6 +50,82 @@ type BottomTab =
   | "USER_BALANCES"
   | "USER_POSITIONS"
   | "USER_TRADES";
+
+interface TokenSocialLink {
+  key: "website" | "twitter";
+  label: string;
+  href: string;
+}
+
+const TokenSocialSvg: React.FC<{ kind: TokenSocialLink["key"] }> = ({ kind }) => {
+  if (kind === "website") {
+    return (
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.65}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        className="w-[20px] h-[20px] block"
+      >
+        <circle cx="12" cy="12" r="9.5" />
+        <ellipse cx="12" cy="12" rx="4.75" ry="9.5" />
+        <line x1="2.5" y1="12" x2="21.5" y2="12" />
+        <line x1="12" y1="2.5" x2="12" y2="21.5" />
+        <path d="M4.2 7.3C6.5 8.5 9.1 9.1 12 9.1s5.5-.6 7.8-1.8" />
+        <path d="M4.2 16.7C6.5 15.5 9.1 14.9 12 14.9s5.5.6 7.8 1.8" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="currentColor"
+      aria-hidden="true"
+      className="w-[18px] h-[18px] block"
+    >
+      <path d="M12.6 0.75h2.454l-5.36 6.142L16 15.25h-4.937l-3.867 -5.07 -4.425 5.07H0.316l5.733 -6.57L0 0.75h5.063l3.495 4.633L12.601 0.75Zm-0.86 13.028h1.36L4.323 2.145H2.865z" />
+    </svg>
+  );
+};
+
+function normalizeWebsiteUrl(raw?: string | null): string | null {
+  const trimmed = raw?.trim() || "";
+  if (!trimmed || trimmed === "#") return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function normalizeTwitterUrl(raw?: string | null): string | null {
+  const trimmed = raw?.trim() || "";
+  if (!trimmed || trimmed === "#") return null;
+  if (trimmed.startsWith("@")) {
+    const handle = trimmed.slice(1).trim();
+    return handle ? `https://x.com/${handle}` : null;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+  if (/^(?:www\.)?(?:x\.com|twitter\.com)\//i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  const cleanHandle = trimmed.replace(/^\/+/, "");
+  return cleanHandle ? `https://x.com/${cleanHandle}` : null;
+}
 
 /**
  * Left-to-right feathered gradient bar behind trade Value cells.
@@ -170,8 +248,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
     loadWalletOverview();
   }, [walletAddress]);
 
-  const isCoreSettled =
-    detail?.settlementMode === "CORE_DIRECT" || detail?.mode === "CORE_TICKER_LAUNCH";
+  const isCoreSettled = detail?.settlementMode === "CORE_DIRECT";
 
   const activeRealmUsdc = useMemo(() => {
     if (!walletOv) return 0;
@@ -478,18 +555,30 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
   const userTokenValueUsdc = myHolder ? myHolder.balance * detail.priceUsdc : 0;
   const positionsCount = walletAddress && myHolder && myHolder.balance > 0 ? 1 : 0;
   const modeAccent =
-    detail.mode === "EVM_PERP_BACKED"
-      ? "#3cffb2"
-      : detail.mode === "EVM_CLASSIC_REWARDS"
-        ? "#45f3ff"
-        : "#f5c95c";
+    detail.mode === "EVM_PERP_BACKED" ? "#3cffb2" : "#45f3ff";
   const modeInfoLabel = detail.perpBacking
     ? `${detail.perpBacking.direction} ${detail.perpBacking.leverage}x ${detail.perpBacking.symbol}`
     : detail.spotRewards
       ? `${detail.spotRewards.rewardSymbol} REWARDS`
-      : detail.coreTicker
-        ? detail.coreTicker.targetSpotPair
-        : null;
+      : null;
+
+  const websiteHref = normalizeWebsiteUrl(detail.website);
+  const twitterHref = normalizeTwitterUrl(detail.twitter);
+  const socialLinks: TokenSocialLink[] = [];
+  if (websiteHref) {
+    socialLinks.push({
+      key: "website",
+      label: "Website",
+      href: websiteHref,
+    });
+  }
+  if (twitterHref) {
+    socialLinks.push({
+      key: "twitter",
+      label: "X",
+      href: twitterHref,
+    });
+  }
 
   return (
     <div className="h-full w-full flex flex-col lg:flex-row bg-[#06060c] overflow-hidden">
@@ -561,7 +650,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
               </div>
 
               <div className="flex items-center gap-7 font-mono tabular-nums">
-                <div>
+                <div className="w-[78px] shrink-0">
                   <div className="text-[10.5px] tracking-[0.08em] text-[#6d7184] uppercase">
                     24h Change
                   </div>
@@ -570,7 +659,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                       change24hRounded > 0
                         ? "text-[#3cffb2]"
                         : change24hRounded < 0
-                          ? "text-[#ff344a]"
+                          ? "text-[#ff6678]"
                           : "text-[#8a8f9e]"
                     }`}
                   >
@@ -578,7 +667,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                   </div>
                 </div>
 
-                <div>
+                <div className="w-[88px] shrink-0">
                   <div className="text-[10.5px] tracking-[0.08em] text-[#6d7184] uppercase">
                     24h Volume
                   </div>
@@ -622,6 +711,24 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                     accent={gradPct >= 65 ? "#3cffb2" : "#45f3ff"}
                   />
                 </div>
+
+                {socialLinks.length > 0 && (
+                  <div className="flex items-center gap-3 shrink-0">
+                    {socialLinks.map((social) => (
+                      <a
+                        key={social.key}
+                        href={social.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={social.label}
+                        title={social.label}
+                        className="inline-flex items-center justify-center p-1 text-[#8f95a6] hover:text-white transition-colors duration-150 active:scale-[0.94] cursor-pointer"
+                      >
+                        <TokenSocialSvg kind={social.key} />
+                      </a>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -763,14 +870,15 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
           <div className="flex-1 overflow-auto">
             {/* MARKET: TRADES */}
             {bottomTab === "TRADES" && (
-              <table className="w-full min-w-[700px] table-fixed font-mono text-[13px] tabular-nums text-left">
+              <table className="w-full min-w-[680px] table-fixed font-mono text-[13px] tabular-nums text-left">
                 <colgroup>
-                  <col className="w-[11%]" />
-                  <col className="w-[11%]" />
-                  <col className="w-[23%]" />
-                  <col className="w-[21%]" />
-                  <col />
-                  <col className="w-[140px]" />
+                  <col className="w-[13%]" />
+                  <col className="w-[14%]" />
+                  <col className="w-[18%]" />
+                  <col className="w-[16%]" />
+                  <col className="w-[17%]" />
+                  <col className="w-[16%]" />
+                  <col className="w-[6%]" />
                 </colgroup>
                 <thead>
                   <tr className="text-[12px] text-[#7e8192] border-b border-white/[0.05] text-left">
@@ -779,12 +887,14 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                     <th className="py-2 px-3 font-normal whitespace-nowrap">Value</th>
                     <th className="py-2 px-3 font-normal whitespace-nowrap">{detail.symbol}</th>
                     <th className="py-2 px-3 font-normal whitespace-nowrap">MCap</th>
-                    <th className="py-2 pl-3 pr-4 font-normal whitespace-nowrap">Trader</th>
+                    <th className="py-2 px-3 font-normal whitespace-nowrap">Trader</th>
+                    <th className="py-2 pl-3 pr-4 font-normal whitespace-nowrap text-right">Tx</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.04]">
                   {detail.recentTrades.map((tr) => {
                     const isFresh = freshTradeIds.has(tr.id);
+                    const txUrl = lighterExplorerTxUrl(tr.txHash, tr.explorerUrl);
                     return (
                       <tr
                         key={tr.id}
@@ -820,15 +930,34 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                         <td className="py-1.5 px-3 text-[#b4b7c5] whitespace-nowrap">
                           {fmtUsd(tr.priceUsdc * detail.totalSupply, true)}
                         </td>
-                        <td className="py-1.5 pl-3 pr-4 text-[#7e8192] whitespace-nowrap">
-                          {shortAddr(tr.traderAddress)}
+                        <td
+                          className="py-1.5 px-3 text-[#7e8192] whitespace-nowrap"
+                          title={tr.traderAddress}
+                        >
+                          {shortTraderAddr(tr.traderAddress)}
+                        </td>
+                        <td className="py-1.5 pl-3 pr-4 whitespace-nowrap text-right">
+                          {txUrl ? (
+                            <a
+                              href={txUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label="View transaction on Lighter Explorer"
+                              title={`View on Lighter Explorer: ${tr.txHash}`}
+                              className="inline-flex items-center justify-center align-middle text-[#7e8192] hover:text-white transition-colors"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 shrink-0" strokeWidth={1.85} />
+                            </a>
+                          ) : (
+                            <span className="text-[#4c5064]">—</span>
+                          )}
                         </td>
                       </tr>
                     );
                   })}
                   {detail.recentTrades.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="py-8 text-center text-[#7e8192]">
+                      <td colSpan={7} className="py-8 text-center text-[#7e8192]">
                         No trades yet
                       </td>
                     </tr>
@@ -1106,11 +1235,12 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
             {bottomTab === "USER_TRADES" && walletAddress && (
               <table className="w-full min-w-[620px] table-fixed font-mono text-[13px] tabular-nums text-left">
                 <colgroup>
-                  <col className="w-[15%]" />
-                  <col className="w-[15%]" />
-                  <col className="w-[28%]" />
-                  <col />
-                  <col className="w-[132px]" />
+                  <col className="w-[16%]" />
+                  <col className="w-[16%]" />
+                  <col className="w-[22%]" />
+                  <col className="w-[20%]" />
+                  <col className="w-[20%]" />
+                  <col className="w-[6%]" />
                 </colgroup>
                 <thead>
                   <tr className="text-[12px] text-[#7e8192] border-b border-white/[0.05] text-left">
@@ -1118,12 +1248,14 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                     <th className="py-2 px-3 font-normal whitespace-nowrap">Side</th>
                     <th className="py-2 px-3 font-normal whitespace-nowrap">Value</th>
                     <th className="py-2 px-3 font-normal whitespace-nowrap">{detail.symbol}</th>
-                    <th className="py-2 pl-3 pr-4 font-normal whitespace-nowrap">MCap</th>
+                    <th className="py-2 px-3 font-normal whitespace-nowrap">MCap</th>
+                    <th className="py-2 pl-3 pr-4 font-normal whitespace-nowrap text-right">Tx</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.04]">
                   {myTrades.map((tr) => {
                     const isFresh = freshTradeIds.has(tr.id);
+                    const txUrl = lighterExplorerTxUrl(tr.txHash, tr.explorerUrl);
                     return (
                       <tr
                         key={tr.id}
@@ -1156,15 +1288,31 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                         <td className="py-1.5 px-3 text-[#b4b7c5] whitespace-nowrap">
                           {fmtNum(tr.tokenAmount)}
                         </td>
-                        <td className="py-1.5 pl-3 pr-4 text-[#b4b7c5] whitespace-nowrap">
+                        <td className="py-1.5 px-3 text-[#b4b7c5] whitespace-nowrap">
                           {fmtUsd(tr.priceUsdc * detail.totalSupply, true)}
+                        </td>
+                        <td className="py-1.5 pl-3 pr-4 whitespace-nowrap text-right">
+                          {txUrl ? (
+                            <a
+                              href={txUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label="View transaction on Lighter Explorer"
+                              title={`View on Lighter Explorer: ${tr.txHash}`}
+                              className="inline-flex items-center justify-center align-middle text-[#7e8192] hover:text-white transition-colors"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 shrink-0" strokeWidth={1.85} />
+                            </a>
+                          ) : (
+                            <span className="text-[#4c5064]">—</span>
+                          )}
                         </td>
                       </tr>
                     );
                   })}
                   {myTrades.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="py-8 text-center text-[#7e8192]">
+                      <td colSpan={6} className="py-8 text-center text-[#7e8192]">
                         No personal trades yet
                       </td>
                     </tr>
@@ -1415,31 +1563,6 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
           );
         })()}
 
-        {detail.coreTicker && (
-          <div className="p-3.5 pb-0">
-            <div className="p-3 rounded-[4px] border border-white/[0.09] bg-[#0f111a] space-y-1.5 font-mono text-[12px] tabular-nums">
-              <div className="flex items-center justify-between">
-                <span className="text-[13px] font-semibold text-white">
-                  {detail.coreTicker.targetSpotPair}
-                </span>
-                <span className="text-[11px] text-[#f5c95c]">
-                  {detail.coreTicker.coreListingStatus}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#7e8192]">Auction Paid</span>
-                <span className="text-white">{fmtPanelUsd(detail.coreTicker.auctionPaidUsdc)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#7e8192]">L1InteropManager</span>
-                <span className="text-[#45f3ff]">
-                  {detail.coreTicker.l1InteropLinked ? "Linked" : "Queued on Graduation"}
-                </span>
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* BOTTOM OF RIGHT COLUMN: Order Entry */}
         <form onSubmit={handleTrade} className="p-3.5 flex flex-col gap-3.5 flex-1">
           <div className="grid grid-cols-2 gap-1.5">
@@ -1620,7 +1743,8 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
           </div>
 
           <button
-            type="submit"
+            type={walletAddress ? "submit" : "button"}
+            onClick={!walletAddress ? onConnectWallet : undefined}
             disabled={busy}
             className={`trade-cta-btn w-full h-11 rounded-[4px] flex items-center justify-center gap-2 text-[15px] font-bold tracking-[-0.015em] disabled:opacity-50 cursor-pointer ${
               !walletAddress
@@ -1641,24 +1765,26 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
             </span>
           </button>
 
-          <div className="pt-2.5 border-t border-white/[0.06] space-y-1.5 text-[12.5px] font-mono tabular-nums">
-            <div className="flex justify-between">
-              <span className="text-[#7e8192]">Est. Receive</span>
-              <span className="text-white font-medium">
-                {quote
-                  ? side === "BUY"
-                    ? `${fmtNum(quote.tokenAmount)} ${detail.symbol}`
-                    : fmtUsdcInt(quote.netUsdc)
-                  : "—"}
-              </span>
+          {walletAddress && (
+            <div className="pt-2.5 border-t border-white/[0.06] space-y-1.5 text-[12.5px] font-mono tabular-nums">
+              <div className="flex justify-between">
+                <span className="text-[#7e8192]">Est. Receive</span>
+                <span className="text-white font-medium">
+                  {quote
+                    ? side === "BUY"
+                      ? `${fmtNum(quote.tokenAmount)} ${detail.symbol}`
+                      : fmtUsdcInt(quote.netUsdc)
+                    : "—"}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#7e8192]">Price Impact</span>
+                <span className="text-[#45f3ff] font-medium">
+                  {quote ? `${quote.priceImpactPct.toFixed(2)}%` : "—"}
+                </span>
+              </div>
             </div>
-            <div className="flex justify-between">
-              <span className="text-[#7e8192]">Price Impact</span>
-              <span className="text-[#45f3ff] font-medium">
-                {quote ? `${quote.priceImpactPct.toFixed(2)}%` : "—"}
-              </span>
-            </div>
-          </div>
+          )}
         </form>
       </div>
     </div>

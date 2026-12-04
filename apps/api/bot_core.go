@@ -251,12 +251,6 @@ func (b *Bot) resolveLaunchChartAvatar(ctx context.Context, d *LaunchDetail) ima
 				return img
 			}
 		}
-		if d.CoreTicker != nil && strings.TrimSpace(d.CoreTicker.TargetSpotPair) != "" {
-			base := strings.Split(d.CoreTicker.TargetSpotPair, "/")[0]
-			if img, _ := b.emojis.GetPerpAvatar(aCtx, base); img != nil {
-				return img
-			}
-		}
 	}
 	return renderFallbackMonogramAvatar(d.Symbol, false)
 }
@@ -273,12 +267,6 @@ func (b *Bot) resolveLaunchHeaderIcon(ctx context.Context, d *LaunchDetail) stri
 		}
 		if d.SpotRewards != nil && strings.TrimSpace(d.SpotRewards.RewardSymbol) != "" {
 			if eid := b.emojis.PerpEmojiID(d.SpotRewards.RewardSymbol); eid != "" {
-				return customEmojiHTML(eid, "🪙")
-			}
-		}
-		if d.CoreTicker != nil && strings.TrimSpace(d.CoreTicker.TargetSpotPair) != "" {
-			base := strings.Split(d.CoreTicker.TargetSpotPair, "/")[0]
-			if eid := b.emojis.PerpEmojiID(base); eid != "" {
 				return customEmojiHTML(eid, "🪙")
 			}
 		}

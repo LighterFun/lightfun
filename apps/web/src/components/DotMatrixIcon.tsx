@@ -1,6 +1,6 @@
 import React from "react";
 
-type MatrixVariant = "brand" | "disconnected" | "perp" | "rewards" | "core" | "connected";
+type MatrixVariant = "brand" | "disconnected" | "perp" | "rewards" | "connected";
 
 // 0 = dim grid dot, 1 = soft glow halo, 2 = crisp bright white/accent, 3 = inner neon mint flame spark
 const MATRICES: Record<MatrixVariant, number[][]> = {
@@ -45,15 +45,6 @@ const MATRICES: Record<MatrixVariant, number[][]> = {
     [0, 2, 1, 2, 1, 2, 0],
     [0, 0, 2, 1, 2, 0, 0],
     [0, 0, 0, 2, 0, 0, 0],
-  ],
-  core: [
-    [2, 2, 1, 0, 1, 2, 2],
-    [2, 0, 0, 0, 0, 0, 2],
-    [1, 0, 2, 2, 2, 0, 1],
-    [0, 0, 2, 2, 2, 0, 0],
-    [1, 0, 2, 2, 2, 0, 1],
-    [2, 0, 0, 0, 0, 0, 2],
-    [2, 2, 1, 0, 1, 2, 2],
   ],
   connected: [
     [0, 0, 0, 0, 0, 0, 0],

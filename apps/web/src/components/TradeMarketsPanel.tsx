@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LighterPerpMarket, LighterSpotMarket } from "@lighter-pad/shared";
-import { ChevronDown, Search, Star, X } from "lucide-react";
+import { ChevronDown, ExternalLink, Search, Star, X } from "lucide-react";
+import { api, type EvmIndexedToken, type HealthResponse } from "../lib/api";
 import { fmtChange24h, fmtMarketPrice, fmtUsd } from "../lib/format";
+import { topicStream } from "../lib/stream";
 import { MarketAvatar } from "./MarketAvatar";
 
-export type TradeSelectorTab = "PERP" | "SPOT";
+export type TradeSelectorTab = "PERP" | "SPOT" | "EVM";
 export type PerpCategoryFilter = "ALL" | "CRYPTO" | "EQUITIES" | "COMMODITIES" | "PRE_IPO" | "FOREX";
 type SortCol = "symbol" | "price" | "change" | "volume" | "oi";
 
@@ -60,11 +62,13 @@ interface TradeMarketsPanelProps {
   spots: LighterSpotMarket[];
   selectedMarketId: number;
   selectedKind: "PERP" | "SPOT";
+  selectedEvmAddress?: string;
   activeTab: TradeSelectorTab;
   onActiveTabChange: (tab: TradeSelectorTab) => void;
   favorites: ReadonlySet<string>;
   onToggleFavorite: (key: string) => void;
   onSelectMarket: (marketId: number, kind: "PERP" | "SPOT") => void;
+  onSelectEvmToken?: (address: string) => void;
   onHoverMarket?: (marketId: number) => void;
   onCloseDropdown?: () => void;
   maxHeightPx?: number;
@@ -112,7 +116,7 @@ const MarketListRow = React.memo<MarketListRowProps>(
       flash === "up"
         ? "text-[#3cffb2]"
         : flash === "down"
-          ? "text-[#ff335c]"
+          ? "text-[#ff6678]"
           : "text-white";
 
     if (isPanel) {
@@ -131,7 +135,7 @@ const MarketListRow = React.memo<MarketListRowProps>(
               onSelectMarket(row.marketId, row.kind);
             }
           }}
-          className={`relative grid grid-cols-[minmax(0,1fr)_74px_96px] items-center gap-1.5 px-2.5 py-2 cursor-pointer transition-colors ${
+          className={`relative grid grid-cols-[minmax(0,1fr)_74px_96px] items-center gap-1.5 px-3 py-2 cursor-pointer transition-colors ${
             isSelected ? "bg-[#45f3ff]/[0.08]" : "hover:bg-white/[0.038]"
           }`}
         >
@@ -152,7 +156,7 @@ const MarketListRow = React.memo<MarketListRowProps>(
               }}
               aria-pressed={isFav}
               aria-label={isFav ? "Remove favorite" : "Add favorite"}
-              className={`w-4 h-5 inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+              className={`w-4 h-5 -ml-[2.5px] inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
                 isFav
                   ? "text-[#f5c95c]"
                   : "text-[#3e4252] hover:text-[#f5c95c]"
@@ -196,7 +200,7 @@ const MarketListRow = React.memo<MarketListRowProps>(
             </div>
             <div
               className={`text-[10.5px] mt-0.5 ${
-                up ? "text-[#3cffb2]" : "text-[#ff335c]"
+                up ? "text-[#3cffb2]" : "text-[#ff6678]"
               }`}
             >
               {fmtChange24h(row.change24h)}
@@ -277,7 +281,7 @@ const MarketListRow = React.memo<MarketListRowProps>(
 
         <div
           className={`text-right font-mono tabular-nums ${
-            up ? "text-[#3cffb2]" : "text-[#ff335c]"
+            up ? "text-[#3cffb2]" : "text-[#ff6678]"
           }`}
         >
           {fmtChange24h(row.change24h)}
@@ -324,11 +328,13 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
   spots,
   selectedMarketId,
   selectedKind,
+  selectedEvmAddress,
   activeTab,
   onActiveTabChange,
   favorites,
   onToggleFavorite,
   onSelectMarket,
+  onSelectEvmToken,
   onHoverMarket,
   onCloseDropdown,
   maxHeightPx,
@@ -339,11 +345,58 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
   const [sortCol, setSortCol] = useState<SortCol>("volume");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [tickFlash, setTickFlash] = useState<Record<string, "up" | "down">>({});
+  const [devnetInfo, setDevnetInfo] = useState<HealthResponse["evm"] | null>(null);
+  const [evmTokens, setEvmTokens] = useState<EvmIndexedToken[]>([]);
+  const [evmLoading, setEvmLoading] = useState(false);
 
   const prevPricesRef = useRef<Map<string, number>>(new Map());
   const flashTimerRef = useRef<number | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== "EVM") return;
+    let alive = true;
+    setEvmLoading(evmTokens.length === 0);
+    Promise.all([
+      api.devnetInfo().catch(() => null),
+      api.evmTokens({ sort: "liquidity" }).catch(() => ({ items: [] })),
+    ]).then(([info, tokRes]) => {
+      if (!alive) return;
+      if (info) setDevnetInfo(info);
+      if (Array.isArray(tokRes?.items)) setEvmTokens(tokRes.items);
+      setEvmLoading(false);
+    });
+    const unsub = topicStream.subscribe(["evm"], (ev) => {
+      if (!alive) return;
+      if (ev.type === "EVM_HEAD" && ev.payload && typeof ev.payload === "object") {
+        const bn = Number((ev.payload as Record<string, unknown>).blockNumber);
+        if (Number.isFinite(bn) && bn > 0) {
+          setDevnetInfo((prev) =>
+            prev ? { ...prev, latestBlock: bn, reachable: true, wsConnected: true } : prev,
+          );
+        }
+      } else if (ev.type === "EVM_TOKENS" && Array.isArray(ev.payload)) {
+        setEvmTokens(ev.payload as EvmIndexedToken[]);
+      }
+    });
+    return () => {
+      alive = false;
+      unsub();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab]);
+
+  const filteredEvmTokens = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return evmTokens;
+    return evmTokens.filter(
+      (t) =>
+        t.symbol.toLowerCase().includes(q) ||
+        t.name.toLowerCase().includes(q) ||
+        t.address.toLowerCase().includes(q),
+    );
+  }, [evmTokens, search]);
 
   const handleRowHoverStart = useCallback(
     (marketId: number) => {
@@ -544,14 +597,14 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
 
   return (
     <div
-      style={!isPanel && maxHeightPx ? { maxHeight: `${maxHeightPx}px` } : undefined}
+      style={!isPanel && maxHeightPx ? { height: `${maxHeightPx}px` } : undefined}
       className={`flex flex-col min-h-0 bg-[#080910] text-[#f4f5f8] select-none ${
         isPanel
           ? "h-full w-full"
-          : "w-[min(calc(100vw-1.5rem),700px)] max-h-[calc(100dvh-140px)] rounded-[6px] border border-white/[0.11] shadow-[0_24px_64px_rgba(0,0,0,0.78)] overflow-hidden"
+          : "w-[min(calc(100vw-1.5rem),700px)] h-[min(calc(100dvh-140px),560px)] rounded-[6px] border border-white/[0.11] shadow-[0_24px_64px_rgba(0,0,0,0.78)] overflow-hidden"
       }`}
     >
-      {/* Top Tabs Bar (★ | Perps | Spot) */}
+      {/* Top Tabs Bar (★ | Perps | Spot | EVM Devnet) */}
       <div className="shrink-0 h-10 px-3 border-b border-white/[0.07] flex items-center gap-1 bg-[#090a12]">
         <button
           type="button"
@@ -559,7 +612,7 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
           aria-pressed={favOnly}
           aria-label="Favorite markets"
           title="Favorites"
-          className={`h-7 w-7 inline-flex items-center justify-center rounded-[3px] transition-colors cursor-pointer active:scale-[0.96] ${
+          className={`h-7 w-6 -ml-[5.5px] inline-flex items-center justify-center rounded-[3px] transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
             favOnly
               ? "bg-[#f5c95c]/15 text-[#f5c95c]"
               : "text-[#6d7184] hover:text-[#f5c95c] hover:bg-white/[0.04]"
@@ -575,7 +628,7 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
             onActiveTabChange("PERP");
           }}
           aria-pressed={!favOnly && activeTab === "PERP"}
-          className={`h-7 px-2.5 rounded-[3px] text-[12.5px] inline-flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.96] ${
+          className={`h-7 px-2 rounded-[3px] text-[12.5px] inline-flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
             !favOnly && activeTab === "PERP"
               ? "bg-white/[0.1] text-white font-semibold"
               : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
@@ -594,7 +647,7 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
             onActiveTabChange("SPOT");
           }}
           aria-pressed={!favOnly && activeTab === "SPOT"}
-          className={`h-7 px-2.5 rounded-[3px] text-[12.5px] inline-flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.96] ${
+          className={`h-7 px-2 rounded-[3px] text-[12.5px] inline-flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
             !favOnly && activeTab === "SPOT"
               ? "bg-white/[0.1] text-white font-semibold"
               : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
@@ -605,13 +658,202 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
             {spots.length}
           </span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setFavOnly(false);
+            onActiveTabChange("EVM");
+          }}
+          aria-pressed={!favOnly && activeTab === "EVM"}
+          className={`h-7 px-2 rounded-[3px] text-[12.5px] inline-flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
+            !favOnly && activeTab === "EVM"
+              ? "bg-white/[0.1] text-white font-semibold"
+              : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
+          }`}
+        >
+          <span>EVM</span>
+          <span className="font-mono text-[9.5px] uppercase tracking-[0.04em] px-1 py-[2px] rounded-[2px] bg-[#45f3ff]/12 text-[#45f3ff] border border-[#45f3ff]/25 leading-none">
+            Devnet
+          </span>
+        </button>
       </div>
+
+      {!favOnly && activeTab === "EVM" ? (
+        <div className="flex-1 min-h-0 flex flex-col bg-[#080910]">
+          {/* Live EVM Devnet WSS Status Bar */}
+          <div className="shrink-0 px-3 py-1.5 border-b border-white/[0.06] bg-[#080910] flex items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  devnetInfo?.wsConnected || devnetInfo?.reachable ? "bg-[#3cffb2]" : "bg-[#45f3ff]"
+                }`}
+              />
+              <span className="text-[#a9aec0] truncate">
+                {devnetInfo?.latestBlock
+                  ? `#${devnetInfo.latestBlock.toLocaleString("en-US")}`
+                  : `Chain ${devnetInfo?.chainId ?? 19529}`}
+              </span>
+              <span className="text-[#585c6e]">·</span>
+              <span className="text-[#7e8192]">{evmTokens.length} tokens</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={devnetInfo?.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz"}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#7e8192] hover:text-white inline-flex items-center gap-0.5 transition-colors"
+              >
+                <span>Explorer</span>
+                <ExternalLink className="w-2.5 h-2.5" />
+              </a>
+              <a
+                href={devnetInfo?.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz"}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#45f3ff]/85 hover:text-[#45f3ff] inline-flex items-center gap-0.5 transition-colors"
+              >
+                <span>Faucet</span>
+                <ExternalLink className="w-2.5 h-2.5" />
+              </a>
+            </div>
+          </div>
+
+          {/* Search Bar aligned to 10.5px rail */}
+          <div className="shrink-0 px-3 py-2 border-b border-white/[0.06] bg-[#090a12]">
+            <div className="flex items-center gap-2 h-8 px-2.5 rounded-[4px] bg-[#06060c] border border-white/[0.09] focus-within:border-[#45f3ff]/45">
+              <Search className="w-3.5 h-3.5 text-[#6d7184] shrink-0" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search TKA, TKB, WETH, 0x..."
+                aria-label="Search EVM Devnet tokens"
+                className="bg-transparent outline-none text-[12.5px] text-white placeholder:text-[#585c6e] w-full min-w-0"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch("")}
+                  className="text-[#6d7184] hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Column Headers aligned to px-3 */}
+          <div className="shrink-0 grid grid-cols-[minmax(0,1fr)_74px_96px] items-center gap-1.5 px-3 h-8 border-b border-white/[0.07] bg-[#0b0c14] text-[11px] text-[#7e8192]">
+            <span>Token</span>
+            <span className="text-right">Liq / Holders</span>
+            <span className="text-right">Price</span>
+          </div>
+
+          {/* Live Indexed Token Rows */}
+          <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-white/[0.035]">
+            {evmLoading && filteredEvmTokens.length === 0 ? (
+              <div className="py-10 text-center font-mono text-[11.5px] text-[#6d7184]">
+                Syncing EVM Devnet index...
+              </div>
+            ) : filteredEvmTokens.length === 0 ? (
+              <div className="py-10 text-center font-mono text-[11.5px] text-[#6d7184]">
+                No EVM Devnet tokens match &ldquo;{search}&rdquo;
+              </div>
+            ) : (
+              filteredEvmTokens.map((tok) => {
+                const isSel =
+                  Boolean(selectedEvmAddress) &&
+                  selectedEvmAddress!.toLowerCase() === tok.address.toLowerCase();
+                const up = tok.change24hPct >= 0;
+                const hasPrice = typeof tok.priceUsd === "number" && tok.priceUsd > 0;
+                return (
+                  <button
+                    key={tok.address}
+                    type="button"
+                    onClick={() => {
+                      onSelectEvmToken?.(tok.address);
+                      onCloseDropdown?.();
+                    }}
+                    className={`relative w-full grid grid-cols-[minmax(0,1fr)_74px_96px] items-center gap-1.5 px-3 py-2 text-left cursor-pointer transition-colors ${
+                      isSel ? "bg-[#45f3ff]/[0.08]" : "hover:bg-white/[0.038]"
+                    }`}
+                  >
+                    {isSel && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-0 top-1 bottom-1 w-[2px] bg-[#45f3ff] rounded-r"
+                      />
+                    )}
+
+                    <div className="min-w-0 flex items-center gap-2">
+                      <MarketAvatar
+                        symbol={tok.symbol}
+                        kind="SPOT"
+                        baseSymbol={tok.symbol}
+                        size={26}
+                      />
+                      <div className="min-w-0 leading-tight">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-semibold text-[12.5px] text-white">
+                            {tok.symbol}
+                          </span>
+                          {tok.tradesTotal > 0 && (
+                            <span className="font-mono text-[9.5px] px-1 py-[1px] rounded-[2px] bg-[#3cffb2]/12 text-[#3cffb2] leading-none shrink-0">
+                              DEX
+                            </span>
+                          )}
+                        </div>
+                        <div className="truncate text-[10.5px] text-[#6d7184] mt-0.5">
+                          {tok.name}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-right font-mono tabular-nums leading-tight whitespace-nowrap">
+                      <div className="text-[11.5px] text-[#c7cbd6]">
+                        {tok.liquidityUsd > 0 ? fmtUsd(tok.liquidityUsd, true) : "—"}
+                      </div>
+                      <div className="text-[10px] text-[#6d7184] mt-0.5">
+                        {tok.holdersCount} hld
+                      </div>
+                    </div>
+
+                    <div className="text-right font-mono tabular-nums leading-tight whitespace-nowrap">
+                      <div className="text-[12.5px] font-semibold text-white">
+                        {hasPrice ? fmtMarketPrice(tok.priceUsd!) : "—"}
+                      </div>
+                      <div
+                        className={`text-[10.5px] mt-0.5 ${
+                          !hasPrice
+                            ? "text-[#585c6e]"
+                            : tok.tradesTotal > 0
+                              ? up
+                                ? "text-[#3cffb2]"
+                                : "text-[#ff6678]"
+                              : "text-[#6d7184]"
+                        }`}
+                      >
+                        {!hasPrice
+                          ? "No pool"
+                          : tok.tradesTotal > 0
+                            ? `${tok.tradesTotal} swaps`
+                            : "Ref"}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
 
       {/* Category Filter Strip (Perps only) */}
       {!favOnly && activeTab === "PERP" && (
         <div
           className={`shrink-0 border-b border-white/[0.06] flex items-center overflow-x-auto bg-[#080910] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${
-            isPanel ? "px-2 py-1.5 justify-between gap-0.5" : "px-2.5 py-1.5 gap-1"
+            isPanel ? "px-3 py-1.5 justify-between gap-0.5" : "px-3 py-1.5 gap-1"
           }`}
         >
           {PERP_CATS.map((cat) => {
@@ -673,11 +915,11 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
 
       {/* Column Headers */}
       {isPanel ? (
-        <div className="shrink-0 grid grid-cols-[minmax(0,1fr)_74px_96px] items-center gap-1.5 px-2.5 h-8 border-b border-white/[0.07] bg-[#0b0c14] text-[11px] text-[#7e8192]">
+        <div className="shrink-0 grid grid-cols-[minmax(0,1fr)_74px_96px] items-center gap-1.5 px-3 h-8 border-b border-white/[0.07] bg-[#0b0c14] text-[11px] text-[#7e8192]">
           <button
             type="button"
             onClick={() => handleSort("symbol")}
-            className="inline-flex items-center gap-1 hover:text-white cursor-pointer text-left pl-1"
+            className="inline-flex items-center gap-1 hover:text-white cursor-pointer text-left"
           >
             <span>Market</span>
             {renderSortIcon("symbol")}
@@ -783,6 +1025,8 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 };

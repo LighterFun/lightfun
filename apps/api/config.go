@@ -20,6 +20,7 @@ type Config struct {
 	LighterExplorerBase   string
 	CoreDevnetAPIBase     string
 	EvmRPCURL             string
+	EvmIndexerURL         string
 	EvmChainID            int
 	EvmExplorerURL        string
 	FaucetURL             string
@@ -141,6 +142,11 @@ func LoadConfig() Config {
 		poolTarget = DefaultVaultPoolTarget
 	}
 
+	tgToken := envStr("TELEGRAM_BOT_TOKEN", "")
+	if envStr("DISABLE_TELEGRAM_BOT", "false") == "true" {
+		tgToken = ""
+	}
+
 	return Config{
 		Port:                  envStr("PORT", "4010"),
 		Host:                  envStr("HOST", "0.0.0.0"),
@@ -151,6 +157,7 @@ func LoadConfig() Config {
 		LighterExplorerBase:   strings.TrimRight(envStr("LIGHTER_EXPLORER_BASE", envStr("LIGHTER_EXPLORER_URL", "https://app.lighter.xyz/explorer")), "/"),
 		CoreDevnetAPIBase:     strings.TrimRight(envStr("LIGHTER_DEVNET_CORE_API", "https://core-api.devnet.lighterevm.axiom.xyz"), "/"),
 		EvmRPCURL:             envStr("LIGHTER_EVM_RPC_URL", "https://evm-rpc.devnet.lighterevm.axiom.xyz"),
+		EvmIndexerURL:         strings.TrimRight(envStr("EVM_INDEXER_URL", ""), "/"),
 		EvmChainID:            chainID,
 		EvmExplorerURL:        strings.TrimRight(envStr("LIGHTER_EVM_EXPLORER_URL", "https://evm-explorer.devnet.lighterevm.axiom.xyz"), "/"),
 		FaucetURL:             envStr("LIGHTER_DEVNET_FAUCET_URL", "https://faucet.devnet.lighterevm.axiom.xyz"),
@@ -162,7 +169,7 @@ func LoadConfig() Config {
 		WebDistDir:            resolveWebDistDir(envStr("WEB_DIST_DIR", "")),
 		SyncInterval:          time.Duration(envInt("MARKET_REFRESH_MS", 60_000)) * time.Millisecond,
 		EnableBackfill:        envStr("ENABLE_CANDLE_BACKFILL", "true") != "false",
-		TelegramBotToken:      envStr("TELEGRAM_BOT_TOKEN", ""),
+		TelegramBotToken:      tgToken,
 		TelegramBotUsername:   strings.TrimPrefix(envStr("TELEGRAM_BOT_USERNAME", "LightFun_Bot"), "@"),
 		TelegramWebAppURL:     strings.TrimRight(envStr("TELEGRAM_WEB_APP_URL", "https://lightfun.trade"), "/"),
 		TelegramEmojiOwnerID:  envInt64("TELEGRAM_CUSTOM_EMOJI_OWNER_ID", 0),

@@ -20,6 +20,7 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 	if len(emojiOpt) > 0 {
 		emojis = emojiOpt[0]
 	}
+	evmIdx := NewEvmIndexerClient(cfg.EvmIndexerURL, hub)
 
 	mux.HandleFunc("GET /uploads/{filename}", func(w http.ResponseWriter, r *http.Request) {
 		name := filepath.Base(strings.TrimSpace(r.PathValue("filename")))
@@ -135,6 +136,11 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 	})
 
 	mux.HandleFunc("GET /api/devnet/info", func(w http.ResponseWriter, r *http.Request) {
+		if health, ok := evmIdx.FetchHealth(r.Context()); ok {
+			health["configured"] = true
+			writeJSON(w, http.StatusOK, health)
+			return
+		}
 		writeJSON(w, http.StatusOK, lighter.CheckEvmRPC(r.Context()))
 	})
 
@@ -194,9 +200,52 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 	})
 
 	mux.HandleFunc("GET /api/evm/tokens", func(w http.ResponseWriter, r *http.Request) {
+		if evmIdx.ProxyGet(w, r, "/v1/tokens") {
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"items": lighter.GetEvmEcosystemTokens(),
 		})
+	})
+
+	mux.HandleFunc("GET /api/evm/tokens/{address}", func(w http.ResponseWriter, r *http.Request) {
+		addr := escapePathSeg(r.PathValue("address"))
+		if evmIdx.ProxyGet(w, r, "/v1/tokens/"+addr) {
+			return
+		}
+		writeErr(w, http.StatusServiceUnavailable, "EVM indexer unavailable")
+	})
+
+	mux.HandleFunc("GET /api/evm/tokens/{address}/trades", func(w http.ResponseWriter, r *http.Request) {
+		addr := escapePathSeg(r.PathValue("address"))
+		if evmIdx.ProxyGet(w, r, "/v1/tokens/"+addr+"/trades") {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+	})
+
+	mux.HandleFunc("GET /api/evm/tokens/{address}/candles", func(w http.ResponseWriter, r *http.Request) {
+		addr := escapePathSeg(r.PathValue("address"))
+		if evmIdx.ProxyGet(w, r, "/v1/tokens/"+addr+"/candles") {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+	})
+
+	mux.HandleFunc("GET /api/evm/tokens/{address}/holders", func(w http.ResponseWriter, r *http.Request) {
+		addr := escapePathSeg(r.PathValue("address"))
+		if evmIdx.ProxyGet(w, r, "/v1/tokens/"+addr+"/holders") {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+	})
+
+	mux.HandleFunc("GET /api/evm/tokens/{address}/traders", func(w http.ResponseWriter, r *http.Request) {
+		addr := escapePathSeg(r.PathValue("address"))
+		if evmIdx.ProxyGet(w, r, "/v1/tokens/"+addr+"/traders") {
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
 	})
 
 	mux.HandleFunc("GET /api/markets/{marketId}", func(w http.ResponseWriter, r *http.Request) {
@@ -794,45 +843,6 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
-	})
-
-	mux.HandleFunc("GET /api/auctions", func(w http.ResponseWriter, r *http.Request) {
-		items, err := eng.ListAuctions()
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
-	})
-
-	mux.HandleFunc("POST /api/auctions", func(w http.ResponseWriter, r *http.Request) {
-		var in CreateAuctionInput
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
-			return
-		}
-		created, err := eng.CreateAuction(in)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusCreated, created)
-	})
-
-	mux.HandleFunc("POST /api/auctions/{id}/claim", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			BidderAddress string `json:"bidderAddress"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
-			return
-		}
-		updated, err := eng.ClaimAuction(r.PathValue("id"), body.BidderAddress)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, updated)
 	})
 
 	mux.HandleFunc("GET /api/stream", func(w http.ResponseWriter, r *http.Request) {

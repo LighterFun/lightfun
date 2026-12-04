@@ -76,10 +76,7 @@ type BridgeTransfer struct {
 	CreatedAt  int64   `json:"createdAt"`
 }
 
-func realmForLaunchMode(mode string) string {
-	if mode == "CORE_TICKER_LAUNCH" {
-		return "LIGHTER_CORE"
-	}
+func realmForLaunchMode(_ string) string {
 	return "LIGHTER_EVM"
 }
 

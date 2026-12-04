@@ -34,8 +34,6 @@ func modeDisplayLabel(mode string) string {
 	switch mode {
 	case "EVM_PERP_BACKED":
 		return "LighterEVM · Perp-Backed"
-	case "CORE_TICKER_LAUNCH":
-		return "Lighter Core · Ticker Launch"
 	default:
 		return "LighterEVM · Spot Rewards"
 	}
@@ -812,11 +810,6 @@ type marketBrowserRow struct {
 func (b *Bot) renderMarkets(realm, filter, sortKey string, page int) (string, [][]tgButton) {
 	items, _ := b.eng.ListLaunches("", "", "")
 
-	// Backward compatibility: legacy "C" realm maps cleanly into LightFun Core filter ("L" + "C")
-	if realm == "C" {
-		realm = "L"
-		filter = "C"
-	}
 	if realm != "L" {
 		realm = "E"
 	}
@@ -826,24 +819,10 @@ func (b *Bot) renderMarkets(realm, filter, sortKey string, page int) (string, []
 	for _, it := range items {
 		launchAddrs[strings.ToLower(it.EvmTokenAddress)] = true
 		if realm == "L" {
-			// LightFun: ALL launchpad tokens — both Lighter EVM & LightFun Core
-			switch filter {
-			case "E":
-				if it.Mode == "CORE_TICKER_LAUNCH" {
-					continue
-				}
-			case "C":
-				if it.Mode != "CORE_TICKER_LAUNCH" {
-					continue
-				}
-			}
 			launches = append(launches, it)
 		} else {
 			// Lighter EVM: launchpad EVM tokens + external Lighter EVM ERC-20 tokens
 			if filter == "X" {
-				continue
-			}
-			if it.Mode == "CORE_TICKER_LAUNCH" {
 				continue
 			}
 			if filter == "P" && it.Mode != "EVM_PERP_BACKED" {
@@ -892,14 +871,7 @@ func (b *Bot) renderMarkets(realm, filter, sortKey string, page int) (string, []
 
 	header := emojiTag(emojiLighter) + " <b>LighterEVM</b>"
 	if realm == "L" {
-		switch filter {
-		case "E":
-			header = emojiTag(emojiLightFun) + " <b>LightFun · LighterEVM</b>"
-		case "C":
-			header = emojiTag(emojiLightFun) + " <b>LightFun · LightFun Core</b>"
-		default:
-			header = emojiTag(emojiLightFun) + " <b>LightFun</b>"
-		}
+		header = emojiTag(emojiLightFun) + " <b>LightFun</b>"
 	} else {
 		switch filter {
 		case "L":
@@ -929,10 +901,6 @@ func (b *Bot) renderMarkets(realm, filter, sortKey string, page int) (string, []
 			row := rows[i]
 			if row.Launch != nil {
 				it := row.Launch
-				realmTag := "EVM"
-				if it.Mode == "CORE_TICKER_LAUNCH" {
-					realmTag = "Core"
-				}
 				tag := ""
 				if it.PerpBacking != nil {
 					tag = fmt.Sprintf(" · %s %.0fx %s", it.PerpBacking.Direction, it.PerpBacking.Leverage, it.PerpBacking.Symbol)
@@ -940,7 +908,7 @@ func (b *Bot) renderMarkets(realm, filter, sortKey string, page int) (string, []
 					tag = " · " + it.SpotRewards.RewardSymbol + " Yield"
 				}
 				lines = append(lines,
-					fmt.Sprintf("<b>%s</b> %s <code>%s</code>", linkBtnHTML(it.Symbol, "t:"+it.ID+":5m"), htmlEsc(it.Name), realmTag),
+					fmt.Sprintf("<b>%s</b> %s <code>EVM</code>", linkBtnHTML(it.Symbol, "t:"+it.ID+":5m"), htmlEsc(it.Name)),
 					fmt.Sprintf("<b>└</b> MCap <b>%s</b> · Vol %s%s",
 						fmtCompactUSD(it.MarketCapUsdc), fmtCompactUSD(it.Volume24hUsdc), htmlEsc(tag)),
 				)
@@ -1130,9 +1098,6 @@ func (b *Bot) renderTokenCard(ctx context.Context, u *TgUser, w *TgWallet, launc
 		r := d.SpotRewards
 		lines = append(lines, fmt.Sprintf("Spot Rewards: <b>%s</b> · Pool $%.1f · Next %s",
 			htmlEsc(r.RewardSymbol), r.PendingPoolUsdc, fmtCountdownMs(r.NextDropAt)))
-	} else if d.CoreTicker != nil {
-		lines = append(lines, fmt.Sprintf("Lighter Core: <b>%s</b> (%s)",
-			htmlEsc(d.CoreTicker.TargetSpotPair), cStatusLabel(d.CoreTicker.CoreListingStatus)))
 	}
 
 	var socials []string
@@ -1157,7 +1122,7 @@ func (b *Bot) renderTokenCard(ctx context.Context, u *TgUser, w *TgWallet, launc
 	}
 	lines = append(lines, emojiTag(emojiWebsite)+" "+strings.Join(socials, " · "))
 
-	isCore := d.Mode == "CORE_TICKER_LAUNCH" || d.SettlementMode == "CORE_DIRECT"
+	isCore := d.SettlementMode == "CORE_DIRECT"
 	usdcIcon := emojiTag(emojiUSDC)
 	cBal, eBal := b.eng.GetLiveRealmBalances(ctx, w.Address)
 	activeBal := eBal
@@ -1262,13 +1227,6 @@ func (b *Bot) renderTokenCard(ctx context.Context, u *TgUser, w *TgWallet, launc
 		ChartPNG: chartPNG,
 		Symbol:   d.Symbol,
 	}, nil
-}
-
-func cStatusLabel(s string) string {
-	if s == "" {
-		return "STAGING"
-	}
-	return s
 }
 
 // --- QUICK PRICE CARD (/p or /price or group /chart) ---

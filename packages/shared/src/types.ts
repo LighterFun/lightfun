@@ -3,7 +3,6 @@ import { z } from "zod";
 export const LAUNCH_MODES = [
   "EVM_PERP_BACKED",
   "EVM_CLASSIC_REWARDS",
-  "CORE_TICKER_LAUNCH",
 ] as const;
 
 export const LAUNCH_CREATION_FEE_USDC = 6;
@@ -188,7 +187,7 @@ export interface DepositIntentResult {
 
 export interface FeeSplit {
   totalFeeBps: number; // e.g. 100 = 1.00%
-  backingOrRewardsBps: number; // portion of fee going to Perp Margin (PERP_BACKED) or Spot Holder Rewards (CLASSIC_REWARDS) or Liquidity (CORE)
+  backingOrRewardsBps: number; // portion of fee going to Perp Margin (PERP_BACKED) or Spot Holder Rewards (CLASSIC_REWARDS)
   creatorBps: number;
   protocolBps: number;
 }
@@ -250,16 +249,6 @@ export interface LighterCandle {
   V: number; // quote volume (USDC)
 }
 
-export interface CoreTickerConfig {
-  auctionId: string | null;
-  tickerSlot: string;
-  quoteSymbol: string; // USDC
-  targetSpotPair: string; // e.g. MYTKN/USDC
-  auctionPaidUsdc: number;
-  coreListingStatus: "AUCTION_OPEN" | "PRE_CORE_STAGING" | "QUEUED_FOR_L1_INTEROP" | "LIVE_ON_CORE";
-  l1InteropLinked: boolean;
-}
-
 export interface LaunchToken {
   id: string;
   mode: LaunchMode;
@@ -288,7 +277,6 @@ export interface LaunchToken {
   feeSplit: FeeSplit;
   perpBacking: PerpBackingConfig | null;
   spotRewards: SpotRewardsConfig | null;
-  coreTicker: CoreTickerConfig | null;
   masterAccountIndex?: number;
   subaccountIndex?: number;
   coreMasterAddress?: string;
@@ -411,6 +399,7 @@ export interface LaunchTrade {
   feeCreatorUsdc: number;
   feeProtocolUsdc: number;
   txHash: string;
+  explorerUrl?: string;
   interopStatus: "SYNCED" | "ASYNC_CORE_QUEUED" | "SETTLED_CORE";
   createdAt: number;
 }
@@ -429,21 +418,6 @@ export interface PricePoint {
   ts: number;
   priceUsdc: number;
   volumeUsdc: number;
-}
-
-export interface TickerAuction {
-  id: string;
-  ticker: string;
-  startPriceUsdc: number;
-  floorPriceUsdc: number;
-  currentPriceUsdc: number;
-  startedAt: number;
-  endsAt: number;
-  status: "ACTIVE" | "CLAIMED" | "EXPIRED";
-  winnerAddress: string | null;
-  paidPriceUsdc: number | null;
-  launchId: string | null;
-  routeToMarginPct: number; // % of auction bid routed directly into token backing/liquidity
 }
 
 // ---------------------------------------------------------------------------
@@ -494,10 +468,6 @@ export const createLaunchSchema = z.object({
   rewardSpotMarketId: z.number().int().nullable().optional(),
   rewardSymbol: z.string().trim().max(16).optional(),
   rewardVenue: z.enum(["LIGHTER_CORE", "LIGHTER_EVM"]).optional(),
-
-  // Mode 3: CORE_TICKER_LAUNCH
-  auctionId: z.string().trim().optional(),
-  auctionBidUsdc: z.number().min(0).max(1_000_000).optional(),
 });
 
 export type CreateLaunchInput = z.infer<typeof createLaunchSchema>;
@@ -513,28 +483,6 @@ export const tradeRequestSchema = z.object({
 });
 
 export type TradeRequestInput = z.infer<typeof tradeRequestSchema>;
-
-export const createAuctionSchema = z.object({
-  ticker: z
-    .string()
-    .trim()
-    .min(2)
-    .max(10)
-    .transform((s) => s.toUpperCase().replace(/[^A-Z0-9]/g, "")),
-  startPriceUsdc: z.number().min(50).max(500_000).default(2500),
-  floorPriceUsdc: z.number().min(10).max(100_000).default(100),
-  durationMinutes: z.number().int().min(5).max(10_080).default(180),
-  routeToMarginPct: z.number().int().min(0).max(100).default(80),
-});
-
-export type CreateAuctionInput = z.infer<typeof createAuctionSchema>;
-
-export const claimAuctionSchema = z.object({
-  bidderAddress: z
-    .string()
-    .trim()
-    .regex(/^0x[a-fA-F0-9]{40}$/, "Valid 0x EVM address required"),
-});
 
 export const claimRewardsSchema = z.object({
   holderAddress: z

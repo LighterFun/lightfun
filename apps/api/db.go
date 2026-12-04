@@ -63,7 +63,6 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		fee_split_json TEXT NOT NULL,
 		perp_backing_json TEXT,
 		spot_rewards_json TEXT,
-		core_ticker_json TEXT,
 		created_at INTEGER NOT NULL,
 		updated_at INTEGER NOT NULL
 	);
@@ -110,20 +109,6 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		volume_usdc REAL NOT NULL
 	);
 	CREATE INDEX IF NOT EXISTS idx_price_points_launch ON price_points(launch_id, ts ASC);
-
-	CREATE TABLE IF NOT EXISTS auctions (
-		id TEXT PRIMARY KEY,
-		ticker TEXT NOT NULL UNIQUE,
-		start_price_usdc REAL NOT NULL,
-		floor_price_usdc REAL NOT NULL,
-		started_at INTEGER NOT NULL,
-		ends_at INTEGER NOT NULL,
-		status TEXT NOT NULL,
-		winner_address TEXT,
-		paid_price_usdc REAL,
-		launch_id TEXT,
-		route_to_margin_pct INTEGER NOT NULL DEFAULT 80
-	);
 
 	CREATE TABLE IF NOT EXISTS wallet_balances (
 		address TEXT PRIMARY KEY,
@@ -402,8 +387,8 @@ func ResetSimulatedBalances(db *sql.DB) {
 	_, _ = db.Exec(`DELETE FROM core_positions WHERE execution_mode = 'UNIFIED_SIM'`)
 }
 
-// PurgeDemoLaunches removes all synthetic seed tokens (BTC5X, LGOLD, LCORE), their trades,
-// holders, price history, limit orders, price alerts, and demo auctions, while preserving
+// PurgeDemoLaunches removes all synthetic seed tokens (BTC5X, LGOLD), their trades,
+// holders, price history, limit orders, and price alerts, while preserving
 // real user launches, Telegram wallets, and market candles.
 func PurgeDemoLaunches(db *sql.DB) {
 	if db == nil {
@@ -430,7 +415,6 @@ func PurgeDemoLaunches(db *sql.DB) {
 			_, _ = db.Exec(`DELETE FROM launches WHERE id = ?`, id)
 		}
 	}
-	_, _ = db.Exec(`DELETE FROM auctions WHERE UPPER(ticker) IN ('XAU5X', 'LITAI', 'ORBIT', 'LCORE')`)
 	_, _ = db.Exec(`DELETE FROM wallet_balances WHERE LOWER(address) IN (?, ?, ?)`,
 		demoCreator,
 		"0x3f5ce5fbfe3e9af3971dd833d26ba9b5c936f0be",

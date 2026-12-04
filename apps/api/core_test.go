@@ -447,7 +447,7 @@ func TestLiveModeZeroFakeBalancesAndPreservedSeedTokens(t *testing.T) {
 	eng.SeedInitialEcosystem()
 
 	// Seeded demo launchpad tokens MUST still exist
-	for _, sym := range []string{"BTC5X", "LGOLD", "LCORE"} {
+	for _, sym := range []string{"BTC5X", "LGOLD"} {
 		if d, err := eng.ResolveLaunch(sym); err != nil || d == nil {
 			t.Fatalf("expected seeded launch %s to be preserved, got err=%v", sym, err)
 		}
@@ -490,7 +490,7 @@ func TestLiveModeZeroFakeBalancesAndPreservedSeedTokens(t *testing.T) {
 		t.Fatalf("expected unfunded route transfer to fail, got %+v", res)
 	}
 
-	// PurgeDemoLaunches must delete all seeded demo tokens/auctions/trades while keeping real user launches & wallets
+	// PurgeDemoLaunches must delete all seeded demo tokens/trades while keeping real user launches & wallets
 	_, err = db.Exec(`INSERT INTO launches (
 		id, mode, name, symbol, description, creator_address, evm_token_address, curve_contract_address, chain_id,
 		total_supply, circulating_supply, virtual_usdc_reserve, virtual_token_reserve, real_usdc_reserve,
@@ -506,18 +506,13 @@ func TestLiveModeZeroFakeBalancesAndPreservedSeedTokens(t *testing.T) {
 	}
 	PurgeDemoLaunches(db)
 
-	for _, sym := range []string{"BTC5X", "LGOLD", "LCORE"} {
+	for _, sym := range []string{"BTC5X", "LGOLD"} {
 		if d, err := eng.ResolveLaunchExact(sym); err != nil || d != nil {
 			t.Fatalf("demo token %s should be purged, got %+v err=%v", sym, d, err)
 		}
 	}
 	if realLaunch, err := eng.ResolveLaunchExact("REAL"); err != nil || realLaunch == nil {
 		t.Fatalf("real user launch must be preserved after PurgeDemoLaunches, got %+v err=%v", realLaunch, err)
-	}
-	var auctionCnt int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM auctions`).Scan(&auctionCnt)
-	if auctionCnt != 0 {
-		t.Fatalf("expected 0 demo auctions after PurgeDemoLaunches, got %d", auctionCnt)
 	}
 	if wallets, err := eng.ListTgWallets(9090); err != nil || len(wallets) != 1 {
 		t.Fatalf("real user wallet must be preserved after PurgeDemoLaunches: len=%d err=%v", len(wallets), err)

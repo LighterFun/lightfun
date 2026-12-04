@@ -3,10 +3,13 @@ import { API_BASE } from "../lib/api";
 
 const LIGHTER_CDN_BASE = "https://assets.lighter.xyz/fe/token";
 const PLACEHOLDER_SYMBOL_RE = /^(?:PERP|SPOT)\s*#\d+$/i;
+const SINGLE_TOKEN_OVERRIDES: Record<string, string> = {
+  xaut: "/tokens/xaut.png",
+};
 
 export interface MarketAvatarDescriptor {
   symbol: string;
-  kind: "PERP" | "SPOT";
+  kind: "PERP" | "SPOT" | "TOKEN";
   baseSymbol?: string;
   quoteSymbol?: string;
 }
@@ -30,7 +33,7 @@ function getRawBase(symbol: string, baseSymbol?: string): string {
 
 function getAvatarKey(
   symbol: string,
-  kind: "PERP" | "SPOT",
+  kind: "PERP" | "SPOT" | "TOKEN",
   baseSymbol?: string,
   quoteSymbol = "USDC",
 ): string {
@@ -41,7 +44,7 @@ function getAvatarKey(
 
 function buildAvatarCandidates(
   symbol: string,
-  kind: "PERP" | "SPOT",
+  kind: "PERP" | "SPOT" | "TOKEN",
   baseSymbol?: string,
   quoteSymbol = "USDC",
 ): string[] {
@@ -51,6 +54,24 @@ function buildAvatarCandidates(
   }
   const lower = rawBase.toLowerCase();
   const upper = rawBase.toUpperCase();
+
+  if (kind === "TOKEN") {
+    const urls: string[] = [];
+    if (SINGLE_TOKEN_OVERRIDES[lower]) {
+      urls.push(SINGLE_TOKEN_OVERRIDES[lower]);
+    }
+    if (lower.startsWith("rh") && lower.length > 2) {
+      urls.push(`${LIGHTER_CDN_BASE}/${lower.slice(2)}.png`);
+    }
+    urls.push(
+      `${LIGHTER_CDN_BASE}/${lower}.png`,
+      `${API_BASE}/api/avatars/perp/${encodeURIComponent(rawBase)}`,
+      `https://app.hyperliquid.xyz/coins/${upper}.svg`,
+      `${API_BASE}/api/avatars/spot/${encodeURIComponent(rawBase)}`,
+    );
+    return Array.from(new Set(urls));
+  }
+
   const urls: string[] = [
     `${API_BASE}/api/avatars/${kind === "SPOT" ? "spot" : "perp"}/${encodeURIComponent(rawBase)}`,
   ];
@@ -249,10 +270,11 @@ function pickPalette(seed: string) {
 
 interface MarketAvatarProps {
   symbol: string;
-  kind: "PERP" | "SPOT";
+  kind: "PERP" | "SPOT" | "TOKEN";
   baseSymbol?: string;
   quoteSymbol?: string;
   size?: number;
+  framed?: boolean;
   priority?: boolean;
   className?: string;
 }
@@ -264,6 +286,7 @@ export const MarketAvatar: React.FC<MarketAvatarProps> = React.memo(
     baseSymbol,
     quoteSymbol = "USDC",
     size = 28,
+    framed = false,
     priority = false,
     className = "",
   }) => {
@@ -330,8 +353,12 @@ export const MarketAvatar: React.FC<MarketAvatarProps> = React.memo(
     return (
       <span
         aria-hidden="true"
-        style={{ width: size, height: size }}
-        className={`relative inline-flex shrink-0 items-center justify-center overflow-hidden bg-transparent select-none ${className}`}
+        style={{ width: size, height: size, minWidth: size, minHeight: size }}
+        className={`relative inline-flex shrink-0 aspect-square items-center justify-center overflow-hidden select-none ${
+          framed
+            ? "rounded-full bg-[#0e111b] ring-1 ring-inset ring-white/[0.12]"
+            : "bg-transparent"
+        } ${className}`}
       >
         {src ? (
           <img

@@ -2,10 +2,20 @@ import React, { useEffect, useRef, useState } from "react";
 import type { LaunchMode } from "@lighter-pad/shared";
 import { Check, ChevronDown, LayoutGrid, List, Search, X, Zap } from "lucide-react";
 import type { LaunchListItem } from "../lib/api";
-import { fmtAgo, fmtChange24h, fmtUsd } from "../lib/format";
+import { fmtAgo, fmtUsd } from "../lib/format";
 import { DotMatrixIcon } from "./DotMatrixIcon";
+import {
+  LaunchMarketCard,
+  fmtQuickBuyAmount,
+  getModeStyle,
+  getSimpleInfoLabel,
+  getSimpleInfoToneClass,
+  type RowFlashState,
+} from "./LaunchMarketCard";
 import { LedProgressBar } from "./LedProgressBar";
 import { PixelEmblem } from "./PixelEmblem";
+
+export type { RowFlashState };
 
 export type MarketSortOption = "mcap" | "volume" | "grad" | "newest";
 export type LaunchCategoryFilter = "ALL" | "EVM_PERP_BACKED" | "EVM_CLASSIC_REWARDS";
@@ -19,25 +29,7 @@ const SORT_OPTIONS: readonly { id: MarketSortOption; label: string }[] = [
   { id: "newest", label: "Newest" },
 ];
 
-function fmtQuickBuyAmount(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return "$0";
-  if (n >= 1_000_000) {
-    const m = n / 1_000_000;
-    return `$${Number.isInteger(m) ? m : Number(m.toFixed(1))}M`;
-  }
-  if (n >= 1_000) {
-    const k = n / 1_000;
-    return `$${Number.isInteger(k) ? k : Number(k.toFixed(1))}K`;
-  }
-  return `$${Number.isInteger(n) ? n : Number(n.toFixed(2))}`;
-}
 type ViewStyle = "cards" | "list";
-
-export interface RowFlashState {
-  id: string;
-  side: "BUY" | "SELL" | "CYAN";
-  nonce: number;
-}
 
 interface MarketsTerminalProps {
   launches: LaunchListItem[];
@@ -60,45 +52,6 @@ interface MarketsTerminalProps {
   onSelectToken: (id: string) => void;
   onQuickBuy: (launch: LaunchListItem, amountUsdc: number) => void;
   onOpenLaunch: (mode?: LaunchMode) => void;
-}
-
-function getModeStyle(mode: LaunchMode): {
-  short: string;
-  color: string;
-  pillClass: string;
-} {
-  if (mode === "EVM_PERP_BACKED") {
-    return {
-      short: "PERP",
-      color: "#3cffb2",
-      pillClass: "text-[#3cffb2] bg-[#3cffb2]/10 border-[#3cffb2]/25",
-    };
-  }
-  if (mode === "EVM_CLASSIC_REWARDS") {
-    return {
-      short: "YIELD",
-      color: "#45f3ff",
-      pillClass: "text-[#45f3ff] bg-[#45f3ff]/10 border-[#45f3ff]/25",
-    };
-  }
-  return {
-    short: "CORE",
-    color: "#f5c95c",
-    pillClass: "text-[#f5c95c] bg-[#f5c95c]/10 border-[#f5c95c]/25",
-  };
-}
-
-function getSimpleInfoLabel(item: LaunchListItem): string {
-  if (item.perpBacking) {
-    return `${item.perpBacking.direction} ${item.perpBacking.leverage}x ${item.perpBacking.symbol}`;
-  }
-  if (item.spotRewards) {
-    return `${item.spotRewards.rewardSymbol} REWARDS`;
-  }
-  if (item.coreTicker) {
-    return item.coreTicker.targetSpotPair;
-  }
-  return "LIGHTER";
 }
 
 function fmtCompactAge(ts: number): string {
@@ -225,7 +178,7 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
   return (
     <div>
       {/* SINGLE UNIFIED TOOLBAR: Category Tabs + All/Graduated + Search | Quick Buy + Cards/List + Sort */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.07] bg-[#090a10] px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-b border-white/[0.07] bg-[#090a10] px-3 py-2">
         <div className="flex flex-wrap items-center gap-2.5">
           {/* Category Filters first */}
           <div
@@ -235,9 +188,9 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
           >
             {(
               [
-                { id: "ALL", label: "All Markets", dot: null },
-                { id: "EVM_PERP_BACKED", label: "Perp Backed", dot: "#3cffb2" },
-                { id: "EVM_CLASSIC_REWARDS", label: "Spot Rewards", dot: "#45f3ff" },
+                { id: "ALL", label: "All Markets" },
+                { id: "EVM_PERP_BACKED", label: "Perp Backed" },
+                { id: "EVM_CLASSIC_REWARDS", label: "Holder Rewards" },
               ] as const
             ).map((tab) => {
               const active = categoryFilter === tab.id;
@@ -254,13 +207,6 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
                       : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.03]"
                   }`}
                 >
-                  {tab.dot && (
-                    <span
-                      className="w-1.5 h-1.5 rounded-[1px]"
-                      style={{ backgroundColor: tab.dot }}
-                      aria-hidden="true"
-                    />
-                  )}
                   <span>{tab.label}</span>
                   <span className="font-mono text-[11.5px] text-[#6d7184] tabular-nums">
                     {categoryCounts[tab.id]}
@@ -580,148 +526,22 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
         /* DEFAULT VIEW: LARGE PRO CARDS GRID */
         <div className="p-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
           {launches.map((item) => {
-            const style = getModeStyle(item.mode);
-            const infoLabel = getSimpleInfoLabel(item);
             const changePct = resolveChangePct(item, priceChanges);
-            const up = changePct >= 0;
-            const gradPct = Math.min(
-              100,
-              (item.realUsdcReserve / Math.max(1, item.graduationTargetUsdc)) * 100,
-            );
-            const isGraduated = gradPct >= 100 || item.graduated;
-            const nearGrad = !isGraduated && gradPct >= 90;
             const isBusy = busyLaunchId === item.id;
             const isConfirmed = !isBusy && Boolean(confirmedMap[item.id]);
 
             return (
-              <div
+              <LaunchMarketCard
                 key={item.id}
-                onClick={() => onSelectToken(item.id)}
-                className={`relative flex flex-col justify-between gap-3.5 p-4 rounded-[4px] border bg-[#090a10] hover:bg-[#0d0f17] transition-[background-color,border-color] duration-150 cursor-pointer ${
-                  isConfirmed
-                    ? "border-[#3cffb2]/55"
-                    : nearGrad
-                      ? "animate-grad-card border-[#3cffb2]/35"
-                      : "border-white/[0.08] hover:border-white/[0.16]"
-                }`}
-              >
-                {/* Non-remounting flash overlay so card & Quick Buy button NEVER flicker or disappear */}
-                {flashRow?.id === item.id && (
-                  <div
-                    key={flashRow.nonce}
-                    aria-hidden="true"
-                    className={`pointer-events-none absolute inset-0 rounded-[4px] ${flashClassFor(item.id)}`}
-                  />
-                )}
-                {/* Top Section (from top all the way down to Graduation): Big Avatar on left + Info & Top-Right Market Cap / 24h Change */}
-                <div className="flex items-stretch gap-3.5">
-                  <PixelEmblem
-                    seedKey={item.id}
-                    imageUrl={item.imageUrl}
-                    alt={item.symbol}
-                    accentColor={style.color}
-                    size={84}
-                  />
-
-                  <div className="flex-1 min-w-0 flex flex-col justify-between">
-                    {/* Upper block: Token Symbol/Name on left, Big Market Cap + 24h Change on top-right */}
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="font-mono text-[18px] font-bold text-white tracking-[-0.015em] leading-tight truncate">
-                          {item.symbol}
-                        </div>
-                        <div className="text-[13px] text-[#8a8f9e] truncate mt-0.5">
-                          {item.name}
-                        </div>
-                      </div>
-
-                      <div className="text-right font-mono tabular-nums shrink-0">
-                        <div className="text-[22px] font-bold text-white leading-none tracking-[-0.02em]">
-                          {fmtUsd(item.marketCapUsdc, true)}
-                        </div>
-                        <div
-                          className={`text-[13px] font-semibold mt-1 leading-none ${
-                            up ? "text-[#3cffb2]" : "text-[#ff335c]"
-                          }`}
-                        >
-                          {fmtChange24h(changePct)}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Lower line aligned with bottom of the 84px Avatar: LONG 5x BTC / Rewards */}
-                    <div className="pt-2 font-mono">
-                      <span className="text-[13px] text-[#e2e5ef] font-medium truncate block">
-                        {infoLabel}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Bottom: Age + LED Graduation + Quick Buy */}
-                <div className="pt-3 border-t border-white/[0.06] flex items-center justify-between gap-3">
-                  <div className="flex-1 min-w-0 space-y-1.5">
-                    <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[#9ea3b4]">{fmtCompactAge(item.createdAt)}</span>
-                        {!isGraduated && (
-                          <span
-                            className={`uppercase tracking-[0.08em] ${
-                              nearGrad ? "text-[#3cffb2] font-semibold" : "text-[#6d7184]"
-                            }`}
-                          >
-                            Graduation
-                          </span>
-                        )}
-                      </div>
-                      <span
-                        className={
-                          isGraduated || gradPct >= 65
-                            ? "text-[#3cffb2] font-semibold"
-                            : "text-[#c7cbd6]"
-                        }
-                      >
-                        {isGraduated ? "GRADUATED" : `${gradPct.toFixed(1)}%`}
-                      </span>
-                    </div>
-                    <LedProgressBar
-                      pct={gradPct}
-                      cells={14}
-                      stretch
-                      cellHeight={7}
-                      accent={gradPct >= 65 ? "#3cffb2" : "#45f3ff"}
-                    />
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      triggerQuickBuy(item);
-                    }}
-                    className={`quick-buy-btn shrink-0 min-w-[88px] px-3 h-10 rounded-[4px] font-mono font-semibold text-[13px] tabular-nums inline-flex items-center justify-center gap-1 cursor-pointer ${
-                      isBusy
-                        ? "quick-buy-btn--busy"
-                        : isConfirmed
-                          ? "quick-buy-btn--done"
-                          : ""
-                    }`}
-                  >
-                    <span className="relative z-10 inline-flex items-center gap-1">
-                      {isConfirmed ? (
-                        <Check className="w-3.5 h-3.5 shrink-0" strokeWidth={2.6} />
-                      ) : (
-                        <Zap
-                          className={`w-3.5 h-3.5 shrink-0 ${isBusy ? "animate-pulse" : ""}`}
-                          strokeWidth={2}
-                        />
-                      )}
-                      <span>{presetLabel}</span>
-                    </span>
-                  </button>
-                </div>
-              </div>
+                item={item}
+                changePct={changePct}
+                presetLabel={presetLabel}
+                isBusy={isBusy}
+                isConfirmed={isConfirmed}
+                flashRow={flashRow}
+                onSelect={onSelectToken}
+                onQuickBuy={triggerQuickBuy}
+              />
             );
           })}
         </div>
@@ -796,7 +616,11 @@ export const MarketsTerminal: React.FC<MarketsTerminalProps> = ({
                     </td>
 
                     <td className="py-4 px-3">
-                      <span className="text-[13px] text-[#d5d8e2] font-medium">{infoLabel}</span>
+                      <span
+                        className={`text-[13px] font-medium inline-block ${getSimpleInfoToneClass(item)}`}
+                      >
+                        {infoLabel}
+                      </span>
                     </td>
 
                     <td className="py-4 px-3 text-[14px] text-[#c7cbd6]">

@@ -1,7 +1,6 @@
 import type {
   CoreOrderRecord,
   CorePortfolio,
-  CreateAuctionInput,
   CreateLaunchInput,
   DepositIntentResult,
   DepositNetwork,
@@ -18,7 +17,6 @@ import type {
   OrderBookSnapshot,
   PreparedWebTrade,
   QuoteResult,
-  TickerAuction,
   TradeRequestInput,
   VaultPoolStatus,
 } from "@lighter-pad/shared";
@@ -137,12 +135,123 @@ export interface HealthResponse {
   evm: {
     configured: boolean;
     reachable: boolean;
+    wsConnected?: boolean;
+    backfilled?: boolean;
     chainId: number;
     latestBlock: number | null;
+    tokensCount?: number;
+    poolsCount?: number;
+    tradesCount?: number;
     rpcUrl?: string;
     explorerUrl?: string;
-    mode: "DEVNET_RPC_LIVE" | "BACKEND_FIRST_LOCAL";
+    faucetUrl?: string;
+    mode: string;
   };
+}
+
+export interface EvmIndexedToken {
+  address: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  totalSupply: number;
+  primaryPool?: string;
+  priceUsd: number | null;
+  priceQuote?: number | null;
+  quoteSymbol?: string;
+  marketCapUsd: number | null;
+  liquidityUsd: number;
+  change24hPct: number;
+  volume24hUsd: number;
+  buys24h: number;
+  sells24h: number;
+  tradesTotal: number;
+  holdersCount: number;
+  top10Pct: number;
+  isQuoteAsset: boolean;
+  createdBlock: number;
+  createdAt: number;
+  lastTradeAt: number;
+  explorerUrl: string;
+}
+
+export interface EvmIndexedPool {
+  address: string;
+  dexType: string;
+  factory?: string;
+  token0: string;
+  token0Symbol: string;
+  token1: string;
+  token1Symbol: string;
+  feeBps: number;
+  reserve0: number;
+  reserve1: number;
+  liquidityUsd: number;
+  price0Usd?: number | null;
+  price1Usd?: number | null;
+  explorerUrl: string;
+}
+
+export interface EvmTokenDetailResponse {
+  token: EvmIndexedToken;
+  pools: EvmIndexedPool[];
+}
+
+export interface EvmIndexedTrade {
+  id: string;
+  txHash: string;
+  logIndex: number;
+  blockNumber: number;
+  timestamp: number;
+  poolAddress: string;
+  tokenAddress: string;
+  quoteSymbol: string;
+  side: "BUY" | "SELL";
+  trader: string;
+  amountToken: number;
+  amountQuote: number;
+  amountUsd: number;
+  priceUsd: number;
+  priceQuote: number;
+  explorerUrl: string;
+}
+
+export interface EvmIndexedCandle {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+  n: number;
+}
+
+export interface EvmIndexedHolder {
+  rank: number;
+  address: string;
+  balance: number;
+  sharePct: number;
+  isPool: boolean;
+  explorerUrl: string;
+}
+
+export interface EvmIndexedTrader {
+  rank: number;
+  address: string;
+  boughtTokens: number;
+  boughtUsd: number;
+  buyCount: number;
+  soldTokens: number;
+  soldUsd: number;
+  sellCount: number;
+  remainingTokens: number;
+  avgBuyPriceUsd: number;
+  realizedPnlUsd: number;
+  unrealizedPnlUsd: number;
+  totalPnlUsd: number;
+  totalVolumeUsd: number;
+  lastTradeAt: number;
+  explorerUrl: string;
 }
 
 export interface LaunchListItem extends LaunchToken {
@@ -184,6 +293,44 @@ export interface WalletOverviewResponse {
 
 export const api = {
   health: () => request<HealthResponse>("/api/health"),
+  devnetInfo: () => request<HealthResponse["evm"]>("/api/devnet/info"),
+
+  evmTokens: (params?: { search?: string; sort?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.search) sp.set("search", params.search);
+    if (params?.sort) sp.set("sort", params.sort);
+    const qs = sp.toString();
+    return request<{ chainId?: number; count?: number; items: EvmIndexedToken[] }>(
+      `/api/evm/tokens${qs ? `?${qs}` : ""}`,
+    );
+  },
+
+  evmTokenDetail: (address: string) =>
+    request<EvmTokenDetailResponse>(`/api/evm/tokens/${encodeURIComponent(address)}`),
+
+  evmTokenTrades: (address: string, limit = 100) =>
+    request<{ items: EvmIndexedTrade[] }>(
+      `/api/evm/tokens/${encodeURIComponent(address)}/trades?limit=${limit}`,
+    ),
+
+  evmTokenCandles: (
+    address: string,
+    tf: "1m" | "5m" | "15m" | "1h" | "4h" | "1d" = "15m",
+    limit = 500,
+  ) =>
+    request<{ tf: string; items: EvmIndexedCandle[] }>(
+      `/api/evm/tokens/${encodeURIComponent(address)}/candles?tf=${encodeURIComponent(tf)}&limit=${limit}`,
+    ),
+
+  evmTokenHolders: (address: string, limit = 50) =>
+    request<{ items: EvmIndexedHolder[] }>(
+      `/api/evm/tokens/${encodeURIComponent(address)}/holders?limit=${limit}`,
+    ),
+
+  evmTokenTraders: (address: string, sort: "pnl" | "volume" = "pnl", limit = 50) =>
+    request<{ items: EvmIndexedTrader[] }>(
+      `/api/evm/tokens/${encodeURIComponent(address)}/traders?sort=${sort}&limit=${limit}`,
+    ),
 
   markets: (params?: { type?: "perp" | "spot"; category?: string; search?: string }) => {
     const sp = new URLSearchParams();
@@ -420,20 +567,6 @@ export const api = {
     }>(`/api/launches/${encodeURIComponent(id)}/rewards/claim`, {
       method: "POST",
       body: JSON.stringify({ holderAddress }),
-    }),
-
-  listAuctions: () => request<{ items: TickerAuction[] }>("/api/auctions"),
-
-  createAuction: (body: CreateAuctionInput) =>
-    request<TickerAuction>("/api/auctions", {
-      method: "POST",
-      body: JSON.stringify(body),
-    }),
-
-  claimAuction: (id: string, bidderAddress: string) =>
-    request<TickerAuction>(`/api/auctions/${encodeURIComponent(id)}/claim`, {
-      method: "POST",
-      body: JSON.stringify({ bidderAddress }),
     }),
 
   walletBalances: (address: string) =>

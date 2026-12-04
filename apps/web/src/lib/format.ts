@@ -78,7 +78,7 @@ export function fmtMarketPrice(n: number, priceDecimals?: number): string {
   if (abs < 100) {
     const dec = Math.min(4, Math.max(2, priceDecimals ?? 2));
     return `$${abs.toLocaleString("en-US", {
-      minimumFractionDigits: Math.min(2, dec),
+      minimumFractionDigits: dec,
       maximumFractionDigits: dec,
     })}`;
   }
@@ -203,6 +203,34 @@ export function fmtChange24h(pct: number): string {
 export function shortAddr(addr: string): string {
   if (!addr || addr.length < 10) return addr;
   return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
+}
+
+export function shortTraderAddr(addr: string): string {
+  const trimmed = (addr || "").trim();
+  if (!trimmed) return "—";
+  const clean = trimmed.replace(/^0x/i, "");
+  if (clean.length <= 5) return `0x${clean}`;
+  return `0x...${clean.slice(-5)}`;
+}
+
+export function shortTxHash(txHash?: string | null): string {
+  const clean = (txHash || "").trim().replace(/^0x/i, "");
+  if (!clean) return "—";
+  if (clean.length <= 12) return clean;
+  return `${clean.slice(0, 6)}…${clean.slice(-4)}`;
+}
+
+export function lighterExplorerTxUrl(
+  txHash?: string | null,
+  explorerUrl?: string | null,
+): string | null {
+  const explicit = (explorerUrl || "").trim();
+  if (/^https?:\/\//i.test(explicit)) {
+    return explicit;
+  }
+  const clean = (txHash || "").trim().replace(/^0x/i, "");
+  if (!clean) return null;
+  return `https://app.lighter.xyz/explorer/logs/${encodeURIComponent(clean)}`;
 }
 
 export function fmtAgo(ts: number): string {

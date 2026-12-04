@@ -264,7 +264,7 @@ export const CoreMarketsBoard: React.FC<CoreMarketsBoardProps> = ({
                     </td>
                     <td
                       className={`py-3 px-3 font-medium ${
-                        up ? "text-[#3cffb2]" : "text-[#ff335c]"
+                        up ? "text-[#3cffb2]" : "text-[#ff6678]"
                       }`}
                     >
                       {fmtChange24h(p.dailyPriceChange)}
@@ -275,7 +275,7 @@ export const CoreMarketsBoard: React.FC<CoreMarketsBoardProps> = ({
                     </td>
                     <td
                       className={`py-3 px-3 hidden sm:table-cell ${
-                        fr >= 0 ? "text-[#3cffb2]" : "text-[#ff335c]"
+                        fr >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
                       }`}
                     >
                       {fmtFundingPct(fr)}
@@ -331,7 +331,7 @@ export const CoreMarketsBoard: React.FC<CoreMarketsBoardProps> = ({
                     </td>
                     <td
                       className={`py-3.5 px-3 font-medium ${
-                        up ? "text-[#3cffb2]" : "text-[#ff335c]"
+                        up ? "text-[#3cffb2]" : "text-[#ff6678]"
                       }`}
                     >
                       {fmtChange24h(s.dailyPriceChange)}

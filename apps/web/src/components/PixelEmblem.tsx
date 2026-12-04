@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
 interface PixelEmblemProps {
   seedKey: string;
@@ -20,6 +20,10 @@ function hashSeed(input: string): number {
 export const PixelEmblem: React.FC<PixelEmblemProps> = React.memo(
   ({ seedKey, imageUrl, alt, accentColor, size = 32 }) => {
     const [imgFailed, setImgFailed] = useState(false);
+
+    useEffect(() => {
+      setImgFailed(false);
+    }, [imageUrl]);
 
     const cells = useMemo(() => {
       const grid = 6;
@@ -43,13 +47,13 @@ export const PixelEmblem: React.FC<PixelEmblemProps> = React.memo(
       return (
         <div
           style={{ width: size, height: size }}
-          className="rounded-[3px] border border-white/[0.1] bg-[#0d0f17] overflow-hidden shrink-0"
+          className="rounded-[4px] bg-transparent overflow-hidden shrink-0"
         >
           <img
             src={imageUrl}
             alt={alt}
             onError={() => setImgFailed(true)}
-            className="w-full h-full object-cover outline outline-1 -outline-offset-1 outline-white/10"
+            className="w-full h-full object-cover"
           />
         </div>
       );
