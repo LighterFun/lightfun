@@ -677,84 +677,81 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
               </div>
             </div>
 
-            {/* TIMEFRAME + SINGLE PRICE/MARKET CAP TOGGLE + OHLC LEGEND BAR */}
-            <div className="shrink-0 h-9 px-3 border-b border-white/[0.06] bg-[#080910] flex items-center justify-between gap-2">
-              <div className="min-w-0 flex-1 flex items-center gap-2 overflow-hidden">
-                <div className="flex items-center gap-0.5 font-mono text-[11.5px] shrink-0">
-                  {EVM_TFS.map((item) => (
-                    <button
-                      key={item}
-                      type="button"
-                      onClick={() => setTf(item)}
-                      className={`px-2 h-6 rounded-[3px] cursor-pointer transition-colors ${
-                        tf === item
-                          ? "bg-white/[0.12] text-white font-semibold"
-                          : "text-[#7e8192] hover:text-white hover:bg-white/[0.04]"
-                      }`}
-                    >
-                      {item}
-                    </button>
-                  ))}
-                </div>
-
-                <span aria-hidden="true" className="h-4 w-px bg-white/[0.12] shrink-0" />
-
-                {/* Single toggle button switching Price / Market Cap (defaults to Market Cap on EVM) */}
-                <button
-                  type="button"
-                  onClick={() => setChartMetric((m) => (m === "mcap" ? "price" : "mcap"))}
-                  title="Switch between Market Cap and Price"
-                  className="px-2 h-6 rounded-[3px] bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
-                >
-                  <span className={activeMetric === "price" ? "text-[#45f3ff] font-semibold" : "text-[#6d7184]"}>
-                    Price
-                  </span>
-                  <span className="text-[#4c5064]">/</span>
-                  <span className={activeMetric === "mcap" ? "text-[#45f3ff] font-semibold" : "text-[#6d7184]"}>
-                    Market Cap
-                  </span>
-                </button>
-
-                {displayOhlc && (
-                  <div className="hidden lg:flex items-center gap-2 font-mono text-[11px] tabular-nums text-[#7e8192] truncate ml-1">
-                    <span>
-                      O{" "}
-                      <strong className="font-medium text-[#d5d8e2]">
-                        {fmtOhlcVal(displayOhlc.open)}
-                      </strong>
-                    </span>
-                    <span>
-                      H{" "}
-                      <strong className="font-medium text-[#3cffb2]">
-                        {fmtOhlcVal(displayOhlc.high)}
-                      </strong>
-                    </span>
-                    <span>
-                      L{" "}
-                      <strong className="font-medium text-[#ff6678]">
-                        {fmtOhlcVal(displayOhlc.low)}
-                      </strong>
-                    </span>
-                    <span>
-                      C{" "}
-                      <strong
-                        className={`font-medium ${
-                          displayOhlc.close >= displayOhlc.open
-                            ? "text-[#3cffb2]"
-                            : "text-[#ff6678]"
-                        }`}
-                      >
-                        {fmtOhlcVal(displayOhlc.close)}
-                      </strong>
-                    </span>
-                  </div>
-                )}
+            {/* TIMEFRAME + SINGLE PRICE/MARKET CAP TOGGLE BAR */}
+            <div className="shrink-0 h-9 px-3 border-b border-white/[0.06] bg-[#080910] flex items-center gap-2">
+              <div className="flex items-center gap-0.5 font-mono text-[11.5px] shrink-0">
+                {EVM_TFS.map((item) => (
+                  <button
+                    key={item}
+                    type="button"
+                    onClick={() => setTf(item)}
+                    className={`px-2 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                      tf === item
+                        ? "bg-white/[0.12] text-white font-semibold"
+                        : "text-[#7e8192] hover:text-white hover:bg-white/[0.04]"
+                    }`}
+                  >
+                    {item}
+                  </button>
+                ))}
               </div>
+
+              <span aria-hidden="true" className="h-4 w-px bg-white/[0.12] shrink-0" />
+
+              {/* Single toggle button switching Price / Market Cap (defaults to Market Cap on EVM) */}
+              <button
+                type="button"
+                onClick={() => setChartMetric((m) => (m === "mcap" ? "price" : "mcap"))}
+                title="Switch between Market Cap and Price"
+                className="px-2 h-6 rounded-[3px] bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] font-mono text-[11px] inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+              >
+                <span className={activeMetric === "price" ? "text-[#45f3ff] font-semibold" : "text-[#6d7184]"}>
+                  Price
+                </span>
+                <span className="text-[#4c5064]">/</span>
+                <span className={activeMetric === "mcap" ? "text-[#45f3ff] font-semibold" : "text-[#6d7184]"}>
+                  Market Cap
+                </span>
+              </button>
             </div>
 
             {/* CHART CANVAS */}
             <div className="flex-1 min-h-[210px] relative bg-[#06060c]">
               <div ref={chartBoxRef} className="absolute inset-0" />
+              {displayOhlc && (
+                <div className="absolute top-2 left-3 z-10 pointer-events-none flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px] tabular-nums text-[#7e8192]">
+                  <span>
+                    O{" "}
+                    <strong className="font-medium text-[#d5d8e2]">
+                      {fmtOhlcVal(displayOhlc.open)}
+                    </strong>
+                  </span>
+                  <span>
+                    H{" "}
+                    <strong className="font-medium text-[#3cffb2]">
+                      {fmtOhlcVal(displayOhlc.high)}
+                    </strong>
+                  </span>
+                  <span>
+                    L{" "}
+                    <strong className="font-medium text-[#ff6678]">
+                      {fmtOhlcVal(displayOhlc.low)}
+                    </strong>
+                  </span>
+                  <span>
+                    C{" "}
+                    <strong
+                      className={`font-medium ${
+                        displayOhlc.close >= displayOhlc.open
+                          ? "text-[#3cffb2]"
+                          : "text-[#ff6678]"
+                      }`}
+                    >
+                      {fmtOhlcVal(displayOhlc.close)}
+                    </strong>
+                  </span>
+                </div>
+              )}
               {!loading && chartPoints.length === 0 && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 pointer-events-none text-center px-6">
                   <span className="font-mono text-[12px] font-medium text-[#a9aec0]">
