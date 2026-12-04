@@ -277,17 +277,18 @@ func (e *Engine) ensureCallerOwnsAddress(callerTgID int64, verifiedWebAddr, targ
 // --- Pending Web Auth / Launch / Core-Route Intent Stores ---
 
 type WebSessionStatus struct {
-	Address         string  `json:"address"`
-	AccountFound    bool    `json:"accountFound"`
-	AccountIndex    int64   `json:"accountIndex"`
-	AvailableUsdc   float64 `json:"availableUsdc"`
-	SpotUsdc        float64 `json:"spotUsdc"`
-	TotalAssetValue float64 `json:"totalAssetValue"`
-	APIKeyIndex     uint8   `json:"apiKeyIndex"`
-	KeyRegistered   bool    `json:"keyRegistered"`
-	SessionValid    bool    `json:"sessionValid"`
-	ReadyToTrade    bool    `json:"readyToTrade"`
-	ExplorerUrl     string  `json:"explorerUrl,omitempty"`
+	Address            string  `json:"address"`
+	AccountFound       bool    `json:"accountFound"`
+	AccountIndex       int64   `json:"accountIndex"`
+	AccountTradingMode int     `json:"accountTradingMode"`
+	AvailableUsdc      float64 `json:"availableUsdc"`
+	SpotUsdc           float64 `json:"spotUsdc"`
+	TotalAssetValue    float64 `json:"totalAssetValue"`
+	APIKeyIndex        uint8   `json:"apiKeyIndex"`
+	KeyRegistered      bool    `json:"keyRegistered"`
+	SessionValid       bool    `json:"sessionValid"`
+	ReadyToTrade       bool    `json:"readyToTrade"`
+	ExplorerUrl        string  `json:"explorerUrl,omitempty"`
 }
 
 type PreparedWebSessionAuth struct {
@@ -370,17 +371,18 @@ func (e *Engine) GetWebSessionStatus(ctx context.Context, address, verifiedSessi
 		explorer = e.vaults.ExplorerAccountURL(snap.AccountIndex)
 	}
 	return &WebSessionStatus{
-		Address:         addr,
-		AccountFound:    accountFound,
-		AccountIndex:    snap.AccountIndex,
-		AvailableUsdc:   snap.AvailableUsdc,
-		SpotUsdc:        e.spotAssetBalance(snap, "USDC"),
-		TotalAssetValue: snap.TotalAssetValue,
-		APIKeyIndex:     webLighterAPIKeyIndex,
-		KeyRegistered:   keyRegistered,
-		SessionValid:    sessionValid,
-		ReadyToTrade:    accountFound && keyRegistered && sessionValid,
-		ExplorerUrl:     explorer,
+		Address:            addr,
+		AccountFound:       accountFound,
+		AccountIndex:       snap.AccountIndex,
+		AccountTradingMode: snap.AccountTradingMode,
+		AvailableUsdc:      snap.AvailableUsdc,
+		SpotUsdc:           e.spotAssetBalance(snap, "USDC"),
+		TotalAssetValue:    snap.TotalAssetValue,
+		APIKeyIndex:        webLighterAPIKeyIndex,
+		KeyRegistered:      keyRegistered,
+		SessionValid:       sessionValid,
+		ReadyToTrade:       accountFound && keyRegistered && sessionValid,
+		ExplorerUrl:        explorer,
 	}, nil
 }
 

@@ -907,8 +907,12 @@ func (e *Engine) GetCorePortfolio(ctx context.Context, address string) (*CorePor
 		if err != nil {
 			return nil, err
 		}
-		coreBal = cLed
-		evmBal = eLed
+		if cLed > 0 || coreBal <= 0 {
+			coreBal = cLed
+		}
+		if eLed > 0 || evmBal <= 0 {
+			evmBal = eLed
+		}
 	}
 	low := strings.ToLower(address)
 

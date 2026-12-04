@@ -57,6 +57,7 @@ export interface WebSessionStatus {
   address: string;
   accountFound: boolean;
   accountIndex: number;
+  accountTradingMode?: number;
   availableUsdc: number;
   spotUsdc: number;
   totalAssetValue: number;
