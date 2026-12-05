@@ -252,6 +252,21 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_core_orders_addr ON core_orders(LOWER(address), created_at DESC);
 
+	CREATE TABLE IF NOT EXISTS core_tp_sl_orders (
+		id TEXT PRIMARY KEY,
+		address TEXT NOT NULL,
+		market_id INTEGER NOT NULL,
+		symbol TEXT NOT NULL,
+		order_kind TEXT NOT NULL,
+		client_order_index INTEGER NOT NULL,
+		trigger_price REAL NOT NULL,
+		size_base REAL NOT NULL DEFAULT 0,
+		status TEXT NOT NULL DEFAULT 'ACTIVE',
+		tx_hash TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_core_tpsl_active ON core_tp_sl_orders(LOWER(address), market_id, status);
+
 	CREATE TABLE IF NOT EXISTS core_positions (
 		address TEXT NOT NULL,
 		market_id INTEGER NOT NULL,

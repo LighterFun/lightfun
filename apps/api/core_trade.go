@@ -135,19 +135,35 @@ type CorePositionView struct {
 	Leverage         float64 `json:"leverage"`
 	LiquidationPrice float64 `json:"liquidationPrice"`
 	UnrealizedPnlUsd float64 `json:"unrealizedPnlUsd"`
+	RealizedPnlUsd   float64 `json:"realizedPnlUsd"`
 	UnrealizedPnlPct float64 `json:"unrealizedPnlPct"`
 	ExecutionMode    string  `json:"executionMode"` // LIVE_LIGHTER_CORE | UNIFIED_SIM
 	UpdatedAt        int64   `json:"updatedAt"`
 }
 
+type CoreTpSlOrder struct {
+	ID               string  `json:"id"`
+	Address          string  `json:"address"`
+	MarketID         int     `json:"marketId"`
+	Symbol           string  `json:"symbol"`
+	OrderKind        string  `json:"orderKind"` // TP | SL
+	ClientOrderIndex int64   `json:"clientOrderIndex"`
+	TriggerPrice     float64 `json:"triggerPrice"`
+	SizeBase         float64 `json:"sizeBase"`
+	Status           string  `json:"status"` // ACTIVE | CANCELLED | FILLED
+	TxHash           string  `json:"txHash"`
+	CreatedAt        int64   `json:"createdAt"`
+}
+
 type CorePortfolio struct {
-	Address          string             `json:"address"`
-	CoreTradingUsdc  float64            `json:"coreTradingUsdc"`
-	EvmTradingUsdc   float64            `json:"evmTradingUsdc"`
-	OnChain          CoreAccountSnapshot `json:"onChain"`
-	PerpPositions    []CorePositionView `json:"perpPositions"`
-	SpotHoldings     []CorePositionView `json:"spotHoldings"`
-	RecentOrders     []CoreOrderRecord  `json:"recentOrders"`
+	Address         string              `json:"address"`
+	CoreTradingUsdc float64             `json:"coreTradingUsdc"`
+	EvmTradingUsdc  float64             `json:"evmTradingUsdc"`
+	OnChain         CoreAccountSnapshot `json:"onChain"`
+	PerpPositions   []CorePositionView  `json:"perpPositions"`
+	SpotHoldings    []CorePositionView  `json:"spotHoldings"`
+	TpSlOrders      []CoreTpSlOrder     `json:"tpSlOrders"`
+	RecentOrders    []CoreOrderRecord   `json:"recentOrders"`
 	TotalUnrealized  float64            `json:"totalUnrealizedPnl"`
 	TotalMarginUsd   float64            `json:"totalMarginUsd"`
 	TotalSpotUsd     float64            `json:"totalSpotUsd"`
@@ -592,6 +608,77 @@ func (e *Engine) spotAssetBalance(snap CoreAccountSnapshot, baseSymbol string) f
 	return 0
 }
 
+func isLighterNonceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "nonce") || strings.Contains(low, "21104")
+}
+
+func (e *Engine) acquireCoreNonce(txClient *lighterclient.TxClient, accountIndex int64, apiKeyIndex uint8) int64 {
+	if txClient == nil || accountIndex <= 0 {
+		return -1
+	}
+	key := fmt.Sprintf("%d:%d", accountIndex, apiKeyIndex)
+	e.coreExecMu.Lock()
+	if st, ok := e.coreNonces[key]; ok && time.Since(st.updatedAt) < 90*time.Second && st.nextNonce >= 0 {
+		n := st.nextNonce
+		e.coreExecMu.Unlock()
+		return n
+	}
+	e.coreExecMu.Unlock()
+
+	if n, err := txClient.HTTP().GetNextNonce(accountIndex, apiKeyIndex); err == nil && n >= 0 {
+		e.coreExecMu.Lock()
+		e.coreNonces[key] = coreNonceState{nextNonce: n, updatedAt: time.Now()}
+		e.coreExecMu.Unlock()
+		return n
+	}
+	return -1
+}
+
+func (e *Engine) advanceCoreNonce(accountIndex int64, apiKeyIndex uint8, usedNonce int64) {
+	if accountIndex <= 0 || usedNonce < 0 {
+		return
+	}
+	key := fmt.Sprintf("%d:%d", accountIndex, apiKeyIndex)
+	e.coreExecMu.Lock()
+	e.coreNonces[key] = coreNonceState{nextNonce: usedNonce + 1, updatedAt: time.Now()}
+	e.coreExecMu.Unlock()
+}
+
+func (e *Engine) invalidateCoreNonce(accountIndex int64, apiKeyIndex uint8) {
+	if accountIndex <= 0 {
+		return
+	}
+	key := fmt.Sprintf("%d:%d", accountIndex, apiKeyIndex)
+	e.coreExecMu.Lock()
+	delete(e.coreNonces, key)
+	e.coreExecMu.Unlock()
+}
+
+func (e *Engine) isCoreLeverageCached(accountIndex int64, marketID int, imf uint16, mMode uint8) bool {
+	if accountIndex <= 0 {
+		return false
+	}
+	key := fmt.Sprintf("%d:%d", accountIndex, marketID)
+	e.coreExecMu.Lock()
+	st, ok := e.appliedLevs[key]
+	e.coreExecMu.Unlock()
+	return ok && time.Since(st.updatedAt) < 10*time.Minute && st.imf == imf && st.marginMode == mMode
+}
+
+func (e *Engine) rememberCoreLeverage(accountIndex int64, marketID int, imf uint16, mMode uint8) {
+	if accountIndex <= 0 {
+		return
+	}
+	key := fmt.Sprintf("%d:%d", accountIndex, marketID)
+	e.coreExecMu.Lock()
+	e.appliedLevs[key] = coreAppliedLevState{imf: imf, marginMode: mMode, updatedAt: time.Now()}
+	e.coreExecMu.Unlock()
+}
+
 func (e *Engine) executeLiveLighterOrder(
 	ctx context.Context,
 	in CoreOrderInput,
@@ -633,12 +720,12 @@ func (e *Engine) executeLiveLighterOrder(
 		}
 	}
 
-	// Fetch nextNonce ONCE so UpdateLeverage + CreateOrder never double-fetch or collide on nonces!
+	// 0ms cached nonce (fetches GetNextNonce only on cold cache or after nonce mismatch)
 	var curNonce int64 = -1
+	var keyIdx uint8
 	if apiKey != nil {
-		if n, nErr := txClient.HTTP().GetNextNonce(snap.AccountIndex, apiKey.APIKeyIndex); nErr == nil && n >= 0 {
-			curNonce = n
-		}
+		keyIdx = apiKey.APIKeyIndex
+		curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
 	}
 
 	// Set leverage on-chain for Perps before opening, skipping redundant tx if already set identically
@@ -656,14 +743,17 @@ func (e *Engine) executeLiveLighterOrder(
 			mMode = txtypes.IsolatedMargin
 		}
 
-		alreadyMatches := false
-		for _, pos := range snap.Positions {
-			if pos.MarketID == in.MarketID && pos.InitialMarginFrac > 0 {
-				curIMF := math.Round(pos.InitialMarginFrac * 100.0) // e.g. 20.00% -> 2000 bps
-				if math.Abs(curIMF-float64(imf)) <= 15 && pos.MarginMode == int(mMode) {
-					alreadyMatches = true
+		alreadyMatches := e.isCoreLeverageCached(snap.AccountIndex, in.MarketID, imf, mMode)
+		if !alreadyMatches {
+			for _, pos := range snap.Positions {
+				if pos.MarketID == in.MarketID && pos.InitialMarginFrac > 0 {
+					curIMF := math.Round(pos.InitialMarginFrac * 100.0) // e.g. 20.00% -> 2000 bps
+					if math.Abs(curIMF-float64(imf)) <= 15 && pos.MarginMode == int(mMode) {
+						alreadyMatches = true
+						e.rememberCoreLeverage(snap.AccountIndex, in.MarketID, imf, mMode)
+					}
+					break
 				}
-				break
 			}
 		}
 
@@ -678,8 +768,29 @@ func (e *Engine) executeLiveLighterOrder(
 				InitialMarginFraction: imf,
 				MarginMode:            mMode,
 			}, levOpts); lErr == nil {
-				if _, sendErr := e.lighter.SendSignedTx(ctx, levTx); sendErr == nil && curNonce >= 0 {
-					curNonce++
+				if _, sendErr := e.lighter.SendSignedTx(ctx, levTx); sendErr == nil {
+					e.rememberCoreLeverage(snap.AccountIndex, in.MarketID, imf, mMode)
+					if curNonce >= 0 {
+						e.advanceCoreNonce(snap.AccountIndex, keyIdx, curNonce)
+						curNonce++
+					}
+				} else if isLighterNonceError(sendErr) {
+					e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
+					curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+					if curNonce >= 0 {
+						n := curNonce
+						if levTx2, lErr2 := txClient.GetUpdateLeverageTransaction(&lightertypes.UpdateLeverageTxReq{
+							MarketIndex:           int64(in.MarketID),
+							InitialMarginFraction: imf,
+							MarginMode:            mMode,
+						}, &lightertypes.TransactOpts{Nonce: &n}); lErr2 == nil {
+							if _, sendErr2 := e.lighter.SendSignedTx(ctx, levTx2); sendErr2 == nil {
+								e.rememberCoreLeverage(snap.AccountIndex, in.MarketID, imf, mMode)
+								e.advanceCoreNonce(snap.AccountIndex, keyIdx, curNonce)
+								curNonce++
+							}
+						}
+					}
 				}
 			}
 		}
@@ -743,34 +854,45 @@ func (e *Engine) executeLiveLighterOrder(
 		ReduceOnly:       reduceOnly,
 		OrderExpiry:      expiry,
 	}
-	partnerOpts := buildZeroFeePartnerOpts(e.cfg.LighterIntegratorAccountIndex, snap.AccountIndex)
-	if curNonce >= 0 {
-		n := curNonce
-		if partnerOpts == nil {
-			partnerOpts = &lightertypes.TransactOpts{Nonce: &n}
-		} else {
-			partnerOpts.Nonce = &n
+	signAndSendOrder := func(nonceVal int64, allowPartner bool) (string, error) {
+		var opts *lightertypes.TransactOpts
+		if allowPartner {
+			opts = buildZeroFeePartnerOpts(e.cfg.LighterIntegratorAccountIndex, snap.AccountIndex)
 		}
-	}
-	orderTx, err := txClient.GetCreateOrderTransaction(orderReq, partnerOpts)
-	if err != nil {
-		return nil, fmt.Errorf("sign order: %w", err)
+		if nonceVal >= 0 {
+			n := nonceVal
+			if opts == nil {
+				opts = &lightertypes.TransactOpts{Nonce: &n}
+			} else {
+				opts.Nonce = &n
+			}
+		}
+		orderTx, sErr := txClient.GetCreateOrderTransaction(orderReq, opts)
+		if sErr != nil {
+			return "", fmt.Errorf("sign order: %w", sErr)
+		}
+		return e.lighter.SendSignedTx(ctx, orderTx)
 	}
 
-	txHash, err := e.lighter.SendSignedTx(ctx, orderTx)
-	if err != nil && partnerOpts != nil && partnerOpts.TxAttributes != nil && isPartnerAttributionError(err) {
+	txHash, err := signAndSendOrder(curNonce, true)
+	if err != nil && isLighterNonceError(err) {
+		e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
+		curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
 		orderReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
-		var fallbackOpts *lightertypes.TransactOpts
-		if curNonce >= 0 {
-			n := curNonce
-			fallbackOpts = &lightertypes.TransactOpts{Nonce: &n}
-		}
-		if plainTx, pErr := txClient.GetCreateOrderTransaction(orderReq, fallbackOpts); pErr == nil {
-			txHash, err = e.lighter.SendSignedTx(ctx, plainTx)
-		}
+		txHash, err = signAndSendOrder(curNonce, true)
+	}
+	if err != nil && isPartnerAttributionError(err) {
+		orderReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
+		txHash, err = signAndSendOrder(curNonce, false)
 	}
 	if err != nil {
+		if isLighterNonceError(err) {
+			e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
+		}
 		return nil, err
+	}
+	if curNonce >= 0 {
+		e.advanceCoreNonce(snap.AccountIndex, keyIdx, curNonce)
 	}
 
 	rec := &CoreOrderRecord{
@@ -849,9 +971,9 @@ func (e *Engine) waitForCoreOrderSettlement(ctx context.Context, address string,
 		defer cancelSig()
 	}
 
-	deadline := time.NewTimer(1800 * time.Millisecond)
+	deadline := time.NewTimer(1400 * time.Millisecond)
 	defer deadline.Stop()
-	poll := time.NewTicker(220 * time.Millisecond)
+	poll := time.NewTicker(120 * time.Millisecond)
 	defer poll.Stop()
 
 	for {
@@ -860,10 +982,7 @@ func (e *Engine) waitForCoreOrderSettlement(ctx context.Context, address string,
 			return
 		case <-sigCh:
 			if cur, ok := e.lighter.GetCachedCoreAccount(address); ok && isSettled(cur) {
-				// Ensure user_stats available balance is also fresh right after account_all fill
-				if math.Abs(cur.AvailableUsdc-before.AvailableUsdc) < 0.005 {
-					_ = e.lighter.FetchCoreAccountFresh(ctx, address)
-				}
+				// Return immediately without blocking on an extra REST call (user_stats WS updates avail within ~20ms)
 				e.markCoreOrderFilled(rec)
 				return
 			}
@@ -874,7 +993,6 @@ func (e *Engine) waitForCoreOrderSettlement(ctx context.Context, address string,
 				return
 			}
 		case <-deadline.C:
-			// Final fresh check so cache is never stuck with a stale pre-fill snapshot
 			cur := e.lighter.FetchCoreAccountFresh(ctx, address)
 			if isSettled(cur) {
 				e.markCoreOrderFilled(rec)
@@ -1152,18 +1270,23 @@ func (e *Engine) UpdateCoreLeverageForCaller(
 	}
 
 	var txClient *lighterclient.TxClient
+	var apiKey *storedLighterKey
 	if hasManaged {
-		txClient, _, err = e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
+		txClient, apiKey, err = e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
 	} else {
-		txClient, _, err = e.buildWebTxClient(ctx, address, snap.AccountIndex)
+		txClient, apiKey, err = e.buildWebTxClient(ctx, address, snap.AccountIndex)
 	}
 	if err != nil {
 		return "", false, err
 	}
 
+	minMarketIMF := uint16(200)
+	if perp.MaxLeverage > 0 {
+		minMarketIMF = uint16(math.Max(200, math.Round(10000.0/float64(perp.MaxLeverage))))
+	}
 	imf := uint16(math.Round(10000.0 / leverage))
-	if imf < 200 {
-		imf = 200
+	if imf < minMarketIMF {
+		imf = minMarketIMF
 	}
 	if imf > 10000 {
 		imf = 10000
@@ -1172,20 +1295,416 @@ func (e *Engine) UpdateCoreLeverageForCaller(
 	if strings.EqualFold(strings.TrimSpace(marginMode), "ISOLATED") {
 		mMode = txtypes.IsolatedMargin
 	}
+	var keyIdx uint8
+	var curNonce int64 = -1
+	if apiKey != nil {
+		keyIdx = apiKey.APIKeyIndex
+		curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+	}
+	var levOpts *lightertypes.TransactOpts
+	if curNonce >= 0 {
+		n := curNonce
+		levOpts = &lightertypes.TransactOpts{Nonce: &n}
+	}
 	levTx, err := txClient.GetUpdateLeverageTransaction(&lightertypes.UpdateLeverageTxReq{
 		MarketIndex:           int64(marketID),
 		InitialMarginFraction: imf,
 		MarginMode:            mMode,
-	}, nil)
+	}, levOpts)
 	if err != nil {
 		return "", false, fmt.Errorf("sign leverage update: %w", err)
 	}
 	txHash, err = e.lighter.SendSignedTx(ctx, levTx)
+	if err != nil && isLighterNonceError(err) {
+		e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
+		curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+		if curNonce >= 0 {
+			n := curNonce
+			if levTx2, lErr2 := txClient.GetUpdateLeverageTransaction(&lightertypes.UpdateLeverageTxReq{
+				MarketIndex:           int64(marketID),
+				InitialMarginFraction: imf,
+				MarginMode:            mMode,
+			}, &lightertypes.TransactOpts{Nonce: &n}); lErr2 == nil {
+				txHash, err = e.lighter.SendSignedTx(ctx, levTx2)
+			}
+		}
+	}
 	if err != nil {
 		return "", false, err
 	}
+	if curNonce >= 0 {
+		e.advanceCoreNonce(snap.AccountIndex, keyIdx, curNonce)
+	}
+	e.rememberCoreLeverage(snap.AccountIndex, marketID, imf, mMode)
 	e.lighter.InvalidateCoreAccountCache(address)
 	return txHash, true, nil
+}
+
+// SetCoreTpSlForCaller places native on-chain Lighter Core Take Profit and/or Stop Loss reduce-only trigger orders
+// (using atomic OCO grouped orders when both TP & SL are specified).
+func (e *Engine) SetCoreTpSlForCaller(
+	ctx context.Context,
+	callerTgID int64,
+	verifiedWebAddr, address string,
+	marketID int,
+	tpPrice, slPrice float64,
+) ([]CoreTpSlOrder, error) {
+	if !evmAddrRe.MatchString(address) {
+		return nil, errors.New("valid 0x address required")
+	}
+	if tpPrice <= 0 && slPrice <= 0 {
+		return nil, errors.New("enter at least a Take Profit or Stop Loss price")
+	}
+	perp := e.lighter.FindPerpByID(marketID)
+	if perp == nil {
+		return nil, errors.New("perp market not found")
+	}
+
+	l1Priv, keyErr := e.lookupManagedL1PrivateKeyForUser(callerTgID, address)
+	hasManaged := keyErr == nil && l1Priv != ""
+	hasWeb := !hasManaged && verifiedWebAddr != "" && strings.EqualFold(verifiedWebAddr, address) && e.hasRegisteredWebSessionKey(address)
+	if !hasManaged && !hasWeb {
+		return nil, errors.New("enable trading first to set TP / SL")
+	}
+
+	snap := e.lighter.FetchCoreAccount(ctx, address)
+	if !snap.Found || snap.Source != "MAINNET_CORE" || snap.AccountIndex <= 0 {
+		return nil, errors.New("Lighter Core account not funded yet")
+	}
+
+	var pos *CoreOnChainPosition
+	for i := range snap.Positions {
+		if snap.Positions[i].MarketID == marketID && snap.Positions[i].SizeBase > 1e-10 {
+			pos = &snap.Positions[i]
+			break
+		}
+	}
+	if pos == nil {
+		return nil, fmt.Errorf("no open %s position to attach TP / SL", perp.Symbol)
+	}
+
+	refPrice := perp.MarkPrice
+	if refPrice <= 0 {
+		refPrice = perp.LastTradePrice
+	}
+	if refPrice <= 0 {
+		refPrice = pos.AvgEntryPrice
+	}
+
+	var closeIsAsk uint8 = 1 // LONG closes by selling (ask)
+	if pos.Side == "SHORT" {
+		closeIsAsk = 0 // SHORT closes by buying (bid)
+	}
+	if pos.Side == "LONG" {
+		if tpPrice > 0 && tpPrice <= refPrice {
+			return nil, fmt.Errorf("Take Profit ($%.4f) must be above current price ($%.4f) for LONG", tpPrice, refPrice)
+		}
+		if slPrice > 0 && slPrice >= refPrice {
+			return nil, fmt.Errorf("Stop Loss ($%.4f) must be below current price ($%.4f) for LONG", slPrice, refPrice)
+		}
+	} else {
+		if tpPrice > 0 && tpPrice >= refPrice {
+			return nil, fmt.Errorf("Take Profit ($%.4f) must be below current price ($%.4f) for SHORT", tpPrice, refPrice)
+		}
+		if slPrice > 0 && slPrice <= refPrice {
+			return nil, fmt.Errorf("Stop Loss ($%.4f) must be above current price ($%.4f) for SHORT", slPrice, refPrice)
+		}
+	}
+
+	var txClient *lighterclient.TxClient
+	var apiKey *storedLighterKey
+	var err error
+	if hasManaged {
+		txClient, apiKey, err = e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
+	} else {
+		txClient, apiKey, err = e.buildWebTxClient(ctx, address, snap.AccountIndex)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var keyIdx uint8
+	var curNonce int64 = -1
+	if apiKey != nil {
+		keyIdx = apiKey.APIKeyIndex
+		curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+	}
+
+	// Replace any existing active TP/SL order(s) of the same kind on this market cleanly on-chain
+	existing := e.ListActiveCoreTpSl(address, marketID)
+	for _, old := range existing {
+		shouldReplace := (old.OrderKind == "TP" && tpPrice > 0) || (old.OrderKind == "SL" && slPrice > 0)
+		if !shouldReplace {
+			continue
+		}
+		if old.ClientOrderIndex > 0 {
+			var cOpts *lightertypes.TransactOpts
+			if curNonce >= 0 {
+				n := curNonce
+				cOpts = &lightertypes.TransactOpts{Nonce: &n}
+			}
+			if cTx, cErr := txClient.GetCancelOrderTransaction(&lightertypes.CancelOrderTxReq{
+				MarketIndex: int64(marketID),
+				Index:       old.ClientOrderIndex,
+			}, cOpts); cErr == nil {
+				if _, sErr := e.lighter.SendSignedTx(ctx, cTx); sErr == nil && curNonce >= 0 {
+					e.advanceCoreNonce(snap.AccountIndex, keyIdx, curNonce)
+					curNonce++
+				} else if isLighterNonceError(sErr) {
+					e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
+					curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+				}
+			}
+		}
+		_, _ = e.db.Exec(`UPDATE core_tp_sl_orders SET status='CANCELLED' WHERE id=?`, old.ID)
+	}
+
+	priceDec := perp.PriceDecimals
+	priceScale := math.Pow10(priceDec)
+	expiry := time.Now().Add(28 * 24 * time.Hour).UnixMilli()
+	baseClientIdx := (time.Now().UnixMicro() & ((1 << 46) - 1)) + 1
+
+	buildTriggerOrder := func(kind string, trigPx float64, cIdx int64) *lightertypes.CreateOrderTxReq {
+		oType := uint8(txtypes.TakeProfitOrder)
+		if kind == "SL" {
+			oType = uint8(txtypes.StopLossOrder)
+		}
+		scaledTrig := uint32(math.Round(trigPx * priceScale))
+		if scaledTrig == 0 {
+			scaledTrig = 1
+		}
+		execPx := computeCoreIOCLimitPrice(trigPx, closeIsAsk, 500, priceDec)
+		scaledExec := uint32(math.Round(execPx * priceScale))
+		if scaledExec == 0 {
+			scaledExec = 1
+		}
+		return &lightertypes.CreateOrderTxReq{
+			MarketIndex:      int64(marketID),
+			ClientOrderIndex: cIdx,
+			BaseAmount:       0, // Position-tied reduce-only: closes 100% of open position
+			Price:            scaledExec,
+			IsAsk:            closeIsAsk,
+			Type:             oType,
+			TimeInForce:      txtypes.ImmediateOrCancel,
+			ReduceOnly:       1,
+			TriggerPrice:     scaledTrig,
+			OrderExpiry:      expiry,
+		}
+	}
+
+	var created []CoreTpSlOrder
+	nowMs := time.Now().UnixMilli()
+	addr55 := toEIP55Address(address)
+
+	if tpPrice > 0 && slPrice > 0 {
+		tpIdx := baseClientIdx
+		slIdx := baseClientIdx + 1
+		grpReq := &lightertypes.CreateGroupedOrdersTxReq{
+			GroupingType: txtypes.GroupingType_OneCancelsTheOther,
+			Orders: []*lightertypes.CreateOrderTxReq{
+				buildTriggerOrder("TP", tpPrice, tpIdx),
+				buildTriggerOrder("SL", slPrice, slIdx),
+			},
+		}
+		sendGrp := func(nonceVal int64) (string, error) {
+			var opts *lightertypes.TransactOpts
+			if nonceVal >= 0 {
+				n := nonceVal
+				opts = &lightertypes.TransactOpts{Nonce: &n}
+			}
+			txInfo, sErr := txClient.GetCreateGroupedOrdersTransaction(grpReq, opts)
+			if sErr != nil {
+				return "", fmt.Errorf("sign TP/SL OCO: %w", sErr)
+			}
+			return e.lighter.SendSignedTx(ctx, txInfo)
+		}
+		txHash, sErr := sendGrp(curNonce)
+		if sErr != nil && isLighterNonceError(sErr) {
+			e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
+			curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+			txHash, sErr = sendGrp(curNonce)
+		}
+		if sErr != nil {
+			return nil, fmt.Errorf("Lighter TP/SL failed: %w", sErr)
+		}
+		if curNonce >= 0 {
+			e.advanceCoreNonce(snap.AccountIndex, keyIdx, curNonce)
+		}
+		created = append(created,
+			CoreTpSlOrder{
+				ID: uid("tpsl"), Address: addr55, MarketID: marketID, Symbol: perp.Symbol,
+				OrderKind: "TP", ClientOrderIndex: tpIdx, TriggerPrice: tpPrice, SizeBase: pos.SizeBase,
+				Status: "ACTIVE", TxHash: txHash, CreatedAt: nowMs,
+			},
+			CoreTpSlOrder{
+				ID: uid("tpsl"), Address: addr55, MarketID: marketID, Symbol: perp.Symbol,
+				OrderKind: "SL", ClientOrderIndex: slIdx, TriggerPrice: slPrice, SizeBase: pos.SizeBase,
+				Status: "ACTIVE", TxHash: txHash, CreatedAt: nowMs,
+			},
+		)
+	} else {
+		kind := "TP"
+		trigPx := tpPrice
+		if slPrice > 0 {
+			kind = "SL"
+			trigPx = slPrice
+		}
+		cIdx := baseClientIdx
+		ordReq := buildTriggerOrder(kind, trigPx, cIdx)
+		sendSingle := func(nonceVal int64) (string, error) {
+			var opts *lightertypes.TransactOpts
+			if nonceVal >= 0 {
+				n := nonceVal
+				opts = &lightertypes.TransactOpts{Nonce: &n}
+			}
+			txInfo, sErr := txClient.GetCreateOrderTransaction(ordReq, opts)
+			if sErr != nil {
+				return "", fmt.Errorf("sign %s: %w", kind, sErr)
+			}
+			return e.lighter.SendSignedTx(ctx, txInfo)
+		}
+		txHash, sErr := sendSingle(curNonce)
+		if sErr != nil && isLighterNonceError(sErr) {
+			e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
+			curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+			txHash, sErr = sendSingle(curNonce)
+		}
+		if sErr != nil {
+			return nil, fmt.Errorf("Lighter %s failed: %w", kind, sErr)
+		}
+		if curNonce >= 0 {
+			e.advanceCoreNonce(snap.AccountIndex, keyIdx, curNonce)
+		}
+		created = append(created, CoreTpSlOrder{
+			ID: uid("tpsl"), Address: addr55, MarketID: marketID, Symbol: perp.Symbol,
+			OrderKind: kind, ClientOrderIndex: cIdx, TriggerPrice: trigPx, SizeBase: pos.SizeBase,
+			Status: "ACTIVE", TxHash: txHash, CreatedAt: nowMs,
+		})
+	}
+
+	for _, rec := range created {
+		_, _ = e.db.Exec(`
+			INSERT INTO core_tp_sl_orders (id, address, market_id, symbol, order_kind, client_order_index, trigger_price, size_base, status, tx_hash, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, rec.ID, rec.Address, rec.MarketID, rec.Symbol, rec.OrderKind, rec.ClientOrderIndex, rec.TriggerPrice, rec.SizeBase, rec.Status, rec.TxHash, rec.CreatedAt)
+	}
+	if port, pErr := e.GetCorePortfolio(ctx, address); pErr == nil && port != nil {
+		e.hub.PublishTopic("wallet:"+strings.ToLower(address), "PORTFOLIO_UPDATE", port)
+	}
+	return created, nil
+}
+
+// CancelCoreTpSlForCaller cancels an active on-chain Lighter TP or SL trigger order by its stored ID.
+func (e *Engine) CancelCoreTpSlForCaller(
+	ctx context.Context,
+	callerTgID int64,
+	verifiedWebAddr, address, orderID string,
+) error {
+	if !evmAddrRe.MatchString(address) || strings.TrimSpace(orderID) == "" {
+		return errors.New("valid address and orderId required")
+	}
+	var marketID int
+	var clientIdx int64
+	err := e.db.QueryRow(`
+		SELECT market_id, client_order_index
+		FROM core_tp_sl_orders
+		WHERE id=? AND LOWER(address)=LOWER(?) AND status='ACTIVE'
+	`, orderID, address).Scan(&marketID, &clientIdx)
+	if err != nil {
+		return errors.New("active TP/SL order not found")
+	}
+
+	l1Priv, keyErr := e.lookupManagedL1PrivateKeyForUser(callerTgID, address)
+	hasManaged := keyErr == nil && l1Priv != ""
+	hasWeb := !hasManaged && verifiedWebAddr != "" && strings.EqualFold(verifiedWebAddr, address) && e.hasRegisteredWebSessionKey(address)
+	if !hasManaged && !hasWeb {
+		return errors.New("enable trading first to cancel TP / SL")
+	}
+
+	snap := e.lighter.FetchCoreAccount(ctx, address)
+	if snap.Found && snap.Source == "MAINNET_CORE" && snap.AccountIndex > 0 && clientIdx > 0 {
+		var txClient *lighterclient.TxClient
+		var apiKey *storedLighterKey
+		if hasManaged {
+			txClient, apiKey, err = e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
+		} else {
+			txClient, apiKey, err = e.buildWebTxClient(ctx, address, snap.AccountIndex)
+		}
+		if err == nil && txClient != nil {
+			var keyIdx uint8
+			var curNonce int64 = -1
+			if apiKey != nil {
+				keyIdx = apiKey.APIKeyIndex
+				curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+			}
+			sendCancel := func(nonceVal int64) error {
+				var opts *lightertypes.TransactOpts
+				if nonceVal >= 0 {
+					n := nonceVal
+					opts = &lightertypes.TransactOpts{Nonce: &n}
+				}
+				cTx, cErr := txClient.GetCancelOrderTransaction(&lightertypes.CancelOrderTxReq{
+					MarketIndex: int64(marketID),
+					Index:       clientIdx,
+				}, opts)
+				if cErr != nil {
+					return cErr
+				}
+				_, sErr := e.lighter.SendSignedTx(ctx, cTx)
+				return sErr
+			}
+			cErr := sendCancel(curNonce)
+			if cErr != nil && isLighterNonceError(cErr) {
+				e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
+				curNonce = e.acquireCoreNonce(txClient, snap.AccountIndex, keyIdx)
+				cErr = sendCancel(curNonce)
+			}
+			if cErr == nil && curNonce >= 0 {
+				e.advanceCoreNonce(snap.AccountIndex, keyIdx, curNonce)
+			}
+		}
+	}
+
+	_, _ = e.db.Exec(`UPDATE core_tp_sl_orders SET status='CANCELLED' WHERE id=?`, orderID)
+	if port, pErr := e.GetCorePortfolio(ctx, address); pErr == nil && port != nil {
+		e.hub.PublishTopic("wallet:"+strings.ToLower(address), "PORTFOLIO_UPDATE", port)
+	}
+	return nil
+}
+
+func (e *Engine) ListActiveCoreTpSl(address string, marketID int) []CoreTpSlOrder {
+	if e.db == nil {
+		return []CoreTpSlOrder{}
+	}
+	var rows *sql.Rows
+	var err error
+	if marketID >= 0 {
+		rows, err = e.db.Query(`
+			SELECT id, address, market_id, symbol, order_kind, client_order_index, trigger_price, size_base, status, tx_hash, created_at
+			FROM core_tp_sl_orders
+			WHERE LOWER(address)=LOWER(?) AND market_id=? AND status='ACTIVE'
+			ORDER BY created_at DESC
+		`, address, marketID)
+	} else {
+		rows, err = e.db.Query(`
+			SELECT id, address, market_id, symbol, order_kind, client_order_index, trigger_price, size_base, status, tx_hash, created_at
+			FROM core_tp_sl_orders
+			WHERE LOWER(address)=LOWER(?) AND status='ACTIVE'
+			ORDER BY created_at DESC
+		`, address)
+	}
+	if err != nil {
+		return []CoreTpSlOrder{}
+	}
+	defer rows.Close()
+	out := make([]CoreTpSlOrder, 0, 8)
+	for rows.Next() {
+		var r CoreTpSlOrder
+		if rows.Scan(&r.ID, &r.Address, &r.MarketID, &r.Symbol, &r.OrderKind, &r.ClientOrderIndex, &r.TriggerPrice, &r.SizeBase, &r.Status, &r.TxHash, &r.CreatedAt) == nil {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // UpdateCoreAccountModeForCaller switches Lighter Core account mode between Unified (1) and Standard (0).
@@ -1374,6 +1893,7 @@ func (e *Engine) buildCorePortfolioFromSnap(address string, snap CoreAccountSnap
 			Leverage:         op.Leverage,
 			LiquidationPrice: op.LiquidationPrice,
 			UnrealizedPnlUsd: op.UnrealizedPnlUsd,
+			RealizedPnlUsd:   op.RealizedPnlUsd,
 			UnrealizedPnlPct: pnlPct,
 			ExecutionMode:    "LIVE_LIGHTER_CORE",
 			UpdatedAt:        time.Now().UnixMilli(),
@@ -1496,6 +2016,22 @@ func (e *Engine) buildCorePortfolioFromSnap(address string, snap CoreAccountSnap
 	}
 
 	orders := e.ListCoreOrders(address, 25)
+	tpSlAll := e.ListActiveCoreTpSl(address, -1)
+	activeTpSl := make([]CoreTpSlOrder, 0, len(tpSlAll))
+	if len(tpSlAll) > 0 {
+		openPerpMarkets := make(map[int]bool, len(perps))
+		for _, p := range perps {
+			openPerpMarkets[p.MarketID] = true
+		}
+		for _, o := range tpSlAll {
+			if snap.Found && !openPerpMarkets[o.MarketID] {
+				// Position has closed on-chain -> auto-retire attached TP/SL order rows
+				_, _ = e.db.Exec(`UPDATE core_tp_sl_orders SET status='FILLED' WHERE id=?`, o.ID)
+				continue
+			}
+			activeTpSl = append(activeTpSl, o)
+		}
+	}
 	return &CorePortfolio{
 		Address:         toEIP55Address(address),
 		CoreTradingUsdc: coreBal,
@@ -1503,6 +2039,7 @@ func (e *Engine) buildCorePortfolioFromSnap(address string, snap CoreAccountSnap
 		OnChain:         snap,
 		PerpPositions:   perps,
 		SpotHoldings:    spots,
+		TpSlOrders:      activeTpSl,
 		RecentOrders:    orders,
 		TotalUnrealized: totalUnrealized,
 		TotalMarginUsd:  totalMargin,

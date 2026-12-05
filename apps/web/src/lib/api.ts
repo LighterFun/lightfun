@@ -479,6 +479,26 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  coreSetTpSl: (body: {
+    address: string;
+    marketId: number;
+    tpPrice?: number;
+    slPrice?: number;
+  }) =>
+    request<{ ok: boolean; orders: import("@lighter-pad/shared").CoreTpSlOrder[]; portfolio: CorePortfolio }>(
+      "/api/core/tpsl",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+
+  coreCancelTpSl: (body: { address: string; orderId: string }) =>
+    request<{ ok: boolean; portfolio: CorePortfolio }>("/api/core/tpsl/cancel", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
   bridgeNetworks: () =>
     request<{
       networks: DepositNetwork[];

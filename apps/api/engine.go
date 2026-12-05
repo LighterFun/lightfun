@@ -107,6 +107,17 @@ const launchSelectCols = `id, mode, name, symbol, description, image_url, websit
 	volume_24h_usdc, trades_count, holders_count, fee_split_json,
 	perp_backing_json, spot_rewards_json, created_at, updated_at`
 
+type coreNonceState struct {
+	nextNonce int64
+	updatedAt time.Time
+}
+
+type coreAppliedLevState struct {
+	imf        uint16
+	marginMode uint8
+	updatedAt  time.Time
+}
+
 type Engine struct {
 	cfg        Config
 	db         *sql.DB
@@ -122,20 +133,26 @@ type Engine struct {
 
 	mu          sync.Mutex
 	launchLocks sync.Map // map[string]*sync.Mutex for non-blocking per-token trade serialization
+
+	coreExecMu  sync.Mutex
+	coreNonces  map[string]coreNonceState
+	appliedLevs map[string]coreAppliedLevState
 }
 
 func NewEngine(cfg Config, db *sql.DB, lighter *LighterClient, hub *EventHub) *Engine {
 	e := &Engine{
-		cfg:        cfg,
-		db:         db,
-		lighter:    lighter,
-		hub:        hub,
-		keyring:    NewUserVaultKeyring(),
-		vaults:     NewVaultPoolManager(cfg, db, lighter),
-		webIntents: newWebIntentStore(),
-		webAuth:    newWebAuthIntentStore(),
-		webLaunch:  newWebLaunchIntentStore(),
-		webRoute:   newWebRouteIntentStore(),
+		cfg:         cfg,
+		db:          db,
+		lighter:     lighter,
+		hub:         hub,
+		keyring:     NewUserVaultKeyring(),
+		vaults:      NewVaultPoolManager(cfg, db, lighter),
+		webIntents:  newWebIntentStore(),
+		webAuth:     newWebAuthIntentStore(),
+		webLaunch:   newWebLaunchIntentStore(),
+		webRoute:    newWebRouteIntentStore(),
+		coreNonces:  make(map[string]coreNonceState),
+		appliedLevs: make(map[string]coreAppliedLevState),
 	}
 	if cfg.AllowPaperTrading || strings.EqualFold(cfg.SettlementMode, "PAPER_SIM") {
 		e.settlement = PaperSettlementAdapter{}

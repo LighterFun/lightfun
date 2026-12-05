@@ -138,9 +138,24 @@ export interface CorePositionView {
   leverage: number;
   liquidationPrice: number;
   unrealizedPnlUsd: number;
+  realizedPnlUsd?: number;
   unrealizedPnlPct: number;
   executionMode: "LIVE_LIGHTER_CORE" | "UNIFIED_SIM";
   updatedAt: number;
+}
+
+export interface CoreTpSlOrder {
+  id: string;
+  address: string;
+  marketId: number;
+  symbol: string;
+  orderKind: "TP" | "SL";
+  clientOrderIndex: number;
+  triggerPrice: number;
+  sizeBase: number;
+  status: "ACTIVE" | "CANCELLED" | "FILLED";
+  txHash: string;
+  createdAt: number;
 }
 
 export interface CorePortfolio {
@@ -160,6 +175,7 @@ export interface CorePortfolio {
   };
   perpPositions: CorePositionView[];
   spotHoldings: CorePositionView[];
+  tpSlOrders?: CoreTpSlOrder[];
   recentOrders: CoreOrderRecord[];
   totalUnrealizedPnl: number;
   totalMarginUsd: number;

@@ -22,10 +22,14 @@ import type {
 } from "@lighter-pad/shared";
 import {
   BookOpen,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ExternalLink,
   Star,
+  Target,
+  X,
 } from "lucide-react";
 import { api } from "../lib/api";
 import {
@@ -305,6 +309,11 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const [accountModeModalOpen, setAccountModeModalOpen] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [tpSlOpen, setTpSlOpen] = useState(false);
+  const [tpInput, setTpInput] = useState("");
+  const [slInput, setSlInput] = useState("");
+  const [tpSlBusy, setTpSlBusy] = useState(false);
+  const tpInputRef = useRef<HTMLInputElement | null>(null);
 
   const mainPaneRef = useRef<HTMLDivElement | null>(null);
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
@@ -374,6 +383,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     }
     setLimitPrice("");
     setAmountPct(0);
+    setTpInput("");
+    setSlInput("");
     const cachedDetail = getCachedMarketDetail(marketId);
     const cachedBook = cachedDetail?.orderBook ?? null;
     setBook(cachedBook);
@@ -1039,7 +1050,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     };
   }, []);
 
-  // Compute live-marked positions for bottom dock + chart overlays
+  // Compute live-marked positions for bottom dock + chart overlays (PnL = unrealized + realized)
   const livePositions = useMemo(() => {
     const raw = [...(portfolio?.perpPositions ?? []), ...(portfolio?.spotHoldings ?? [])];
     return raw.map((pos) => {
@@ -1048,15 +1059,20 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       const mark = liveMark > 0 ? liveMark : pos.markPrice;
       const notional = Math.abs(pos.sizeBase) * mark;
       const diff = pos.side === "SHORT" ? pos.entryPrice - mark : mark - pos.entryPrice;
-      const pnlUsd = pos.entryPrice > 0 ? diff * Math.abs(pos.sizeBase) : pos.unrealizedPnlUsd;
+      const unrealizedUsd = pos.entryPrice > 0 ? diff * Math.abs(pos.sizeBase) : pos.unrealizedPnlUsd;
+      const realizedUsd = pos.realizedPnlUsd ?? 0;
+      const totalPnlUsd = unrealizedUsd + realizedUsd;
       const basis = pos.marketKind === "SPOT" ? pos.entryPrice * Math.abs(pos.sizeBase) : pos.marginUsd;
-      const pnlPct = basis > 0 ? (pnlUsd / basis) * 100 : pos.unrealizedPnlPct;
+      const totalPnlPct = basis > 0 ? (totalPnlUsd / basis) * 100 : pos.unrealizedPnlPct;
       return {
         ...pos,
         markPrice: mark,
         notionalUsd: notional > 0 ? notional : pos.notionalUsd,
-        unrealizedPnlUsd: pnlUsd,
-        unrealizedPnlPct: pnlPct,
+        unrealizedPnlUsd: unrealizedUsd,
+        realizedPnlUsd: realizedUsd,
+        totalPnlUsd,
+        totalPnlPct,
+        unrealizedPnlPct: basis > 0 ? (unrealizedUsd / basis) * 100 : pos.unrealizedPnlPct,
       };
     });
   }, [portfolio, livePricesMap]);
@@ -1066,7 +1082,57 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     [livePositions, marketId, isSpot],
   );
 
-  // Draw Entry & Liquidation lines + left-aligned PnL badge directly on chart
+  const activeTpSlOrders = useMemo(
+    () =>
+      (portfolio?.tpSlOrders ?? []).filter(
+        (o) => o.marketId === marketId && o.status === "ACTIVE",
+      ),
+    [portfolio?.tpSlOrders, marketId],
+  );
+  const activeTpOrder = useMemo(
+    () => activeTpSlOrders.find((o) => o.orderKind === "TP") ?? null,
+    [activeTpSlOrders],
+  );
+  const activeSlOrder = useMemo(
+    () => activeTpSlOrders.find((o) => o.orderKind === "SL") ?? null,
+    [activeTpSlOrders],
+  );
+
+  const tpDraftNum = useMemo(() => {
+    const n = Number(tpInput);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }, [tpInput]);
+  const slDraftNum = useMemo(() => {
+    const n = Number(slInput);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }, [slInput]);
+
+  const calcProjectedPnl = useCallback(
+    (targetPrice: number) => {
+      if (!activePosition || targetPrice <= 0 || activePosition.entryPrice <= 0) return null;
+      const diff =
+        activePosition.side === "SHORT"
+          ? activePosition.entryPrice - targetPrice
+          : targetPrice - activePosition.entryPrice;
+      const usd = diff * Math.abs(activePosition.sizeBase);
+      const pct = activePosition.marginUsd > 0 ? (usd / activePosition.marginUsd) * 100 : 0;
+      return { usd, pct };
+    },
+    [activePosition],
+  );
+
+  const tpDraftProj = useMemo(() => calcProjectedPnl(tpDraftNum), [calcProjectedPnl, tpDraftNum]);
+  const slDraftProj = useMemo(() => calcProjectedPnl(slDraftNum), [calcProjectedPnl, slDraftNum]);
+
+  const fmtPosEntry = useCallback((px: number) => {
+    if (!Number.isFinite(px) || px <= 0) return "—";
+    if (px >= 1000) return fmtMarketPrice(px, 2);
+    if (px >= 1) return fmtMarketPrice(px, 3);
+    if (px >= 0.01) return fmtMarketPrice(px, 4);
+    return fmtMarketPrice(px, 5);
+  }, []);
+
+  // Draw Entry, reddish Liquidation, active TP/SL, and real-time draft TP/SL preview lines directly on chart
   useEffect(() => {
     const cs = candleSeriesRef.current;
     if (!cs) return;
@@ -1096,11 +1162,11 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         labels.push({
           price: activePosition.entryPrice,
           label: isSpot ? "SPOT" : `${activePosition.side} ${activePosition.leverage}x`,
-          value: `${activePosition.unrealizedPnlUsd >= 0 ? "+" : ""}${fmtPanelUsd(activePosition.unrealizedPnlUsd)} (${fmtPctInt(activePosition.unrealizedPnlPct)})`,
+          value: `${activePosition.totalPnlUsd >= 0 ? "+" : ""}${fmtPanelUsd(activePosition.totalPnlUsd)} (${fmtPctInt(activePosition.totalPnlPct)})`,
           tone:
-            activePosition.unrealizedPnlUsd > 0
+            activePosition.totalPnlUsd > 0
               ? "positive"
-              : activePosition.unrealizedPnlUsd < 0
+              : activePosition.totalPnlUsd < 0
                 ? "negative"
                 : "neutral",
         });
@@ -1109,7 +1175,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         posLinesRef.current.push(
           cs.createPriceLine({
             price: activePosition.liquidationPrice,
-            color: "#f5c95c",
+            color: "#f2556a",
             lineWidth: 1,
             lineStyle: LineStyle.Dotted,
             axisLabelVisible: true,
@@ -1117,9 +1183,120 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           }),
         );
       }
+
+      // Confirmed on-chain TP line
+      if (!isSpot && activeTpOrder && activeTpOrder.triggerPrice > 0) {
+        const proj = calcProjectedPnl(activeTpOrder.triggerPrice);
+        posLinesRef.current.push(
+          cs.createPriceLine({
+            price: activeTpOrder.triggerPrice,
+            color: "#3cffb2",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: "TP",
+          }),
+        );
+        labels.push({
+          price: activeTpOrder.triggerPrice,
+          label: "TP",
+          value: proj
+            ? `${proj.usd >= 0 ? "+" : ""}${fmtPanelUsd(proj.usd)} (${fmtPctInt(proj.pct)})`
+            : fmtPosEntry(activeTpOrder.triggerPrice),
+          tone: "positive",
+        });
+      }
+
+      // Confirmed on-chain SL line
+      if (!isSpot && activeSlOrder && activeSlOrder.triggerPrice > 0) {
+        const proj = calcProjectedPnl(activeSlOrder.triggerPrice);
+        posLinesRef.current.push(
+          cs.createPriceLine({
+            price: activeSlOrder.triggerPrice,
+            color: "#ff6678",
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: "SL",
+          }),
+        );
+        labels.push({
+          price: activeSlOrder.triggerPrice,
+          label: "SL",
+          value: proj
+            ? `${proj.usd >= 0 ? "+" : ""}${fmtPanelUsd(proj.usd)} (${fmtPctInt(proj.pct)})`
+            : fmtPosEntry(activeSlOrder.triggerPrice),
+          tone: "negative",
+        });
+      }
+
+      // Real-time draft TP preview line while typing or tapping ROE presets
+      if (
+        !isSpot &&
+        tpDraftNum > 0 &&
+        (!activeTpOrder || Math.abs(activeTpOrder.triggerPrice - tpDraftNum) > 1e-9)
+      ) {
+        posLinesRef.current.push(
+          cs.createPriceLine({
+            price: tpDraftNum,
+            color: "rgba(60, 255, 178, 0.72)",
+            lineWidth: 1,
+            lineStyle: LineStyle.LargeDashed,
+            axisLabelVisible: true,
+            title: "TP Preview",
+          }),
+        );
+        labels.push({
+          price: tpDraftNum,
+          label: "TP Preview",
+          value: tpDraftProj
+            ? `${tpDraftProj.usd >= 0 ? "+" : ""}${fmtPanelUsd(tpDraftProj.usd)} (${fmtPctInt(tpDraftProj.pct)})`
+            : fmtPosEntry(tpDraftNum),
+          tone: "positive",
+          dashed: true,
+        });
+      }
+
+      // Real-time draft SL preview line while typing or tapping ROE presets
+      if (
+        !isSpot &&
+        slDraftNum > 0 &&
+        (!activeSlOrder || Math.abs(activeSlOrder.triggerPrice - slDraftNum) > 1e-9)
+      ) {
+        posLinesRef.current.push(
+          cs.createPriceLine({
+            price: slDraftNum,
+            color: "rgba(255, 102, 120, 0.75)",
+            lineWidth: 1,
+            lineStyle: LineStyle.LargeDashed,
+            axisLabelVisible: true,
+            title: "SL Preview",
+          }),
+        );
+        labels.push({
+          price: slDraftNum,
+          label: "SL Preview",
+          value: slDraftProj
+            ? `${slDraftProj.usd >= 0 ? "+" : ""}${fmtPanelUsd(slDraftProj.usd)} (${fmtPctInt(slDraftProj.pct)})`
+            : fmtPosEntry(slDraftNum),
+          tone: "negative",
+          dashed: true,
+        });
+      }
     }
     posPrimitiveRef.current?.setLabels(labels);
-  }, [activePosition, isSpot]);
+  }, [
+    activePosition,
+    activeTpOrder,
+    activeSlOrder,
+    tpDraftNum,
+    slDraftNum,
+    tpDraftProj,
+    slDraftProj,
+    calcProjectedPnl,
+    fmtPosEntry,
+    isSpot,
+  ]);
 
   const startResizeBottom = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -1184,8 +1361,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     },
     [maxOrderAsset, isSpotSell],
   );
-  const totalLiveUnrealizedPnl = useMemo(
-    () => livePositions.reduce((sum, p) => sum + p.unrealizedPnlUsd, 0),
+  const totalLivePnl = useMemo(
+    () => livePositions.reduce((sum, p) => sum + p.totalPnlUsd, 0),
     [livePositions],
   );
 
@@ -1295,6 +1472,84 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       onToast(err instanceof Error ? err.message : "Close failed", "err");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const applyTpSlRoePreset = (kind: "TP" | "SL", roePct: number) => {
+    if (!activePosition || activePosition.entryPrice <= 0) return;
+    const lev = Math.max(1, activePosition.leverage);
+    const moveRatio = roePct / 100 / lev;
+    const isShort = activePosition.side === "SHORT";
+    const rawPrice =
+      kind === "TP"
+        ? isShort
+          ? activePosition.entryPrice * (1 - moveRatio)
+          : activePosition.entryPrice * (1 + moveRatio)
+        : isShort
+          ? activePosition.entryPrice * (1 + moveRatio)
+          : activePosition.entryPrice * (1 - moveRatio);
+    if (!Number.isFinite(rawPrice) || rawPrice <= 0) return;
+    const dec = Math.min(6, Math.max(priceDecimals, rawPrice < 1 ? 4 : rawPrice < 1000 ? 3 : 2));
+    const formatted = Number(rawPrice.toFixed(dec)).toString();
+    if (kind === "TP") setTpInput(formatted);
+    else setSlInput(formatted);
+  };
+
+  const handleSubmitTpSl = async () => {
+    if (!walletAddress || !activePosition) return;
+    if (tpDraftNum <= 0 && slDraftNum <= 0) {
+      onToast("Enter a Take Profit or Stop Loss price", "err");
+      return;
+    }
+    setTpSlBusy(true);
+    try {
+      if (isLiveCore && !hasTelegramWebAppAuth()) {
+        await ensureWebTradingSession(walletAddress);
+      }
+      const res = await api.coreSetTpSl({
+        address: walletAddress,
+        marketId,
+        tpPrice: tpDraftNum > 0 ? tpDraftNum : undefined,
+        slPrice: slDraftNum > 0 ? slDraftNum : undefined,
+      });
+      if (res.portfolio) setPortfolio(res.portfolio);
+      setTpInput("");
+      setSlInput("");
+      const parts: string[] = [];
+      if (tpDraftNum > 0) parts.push(`TP ${fmtPosEntry(tpDraftNum)}`);
+      if (slDraftNum > 0) parts.push(`SL ${fmtPosEntry(slDraftNum)}`);
+      onToast(`${displayName} ${parts.join(" · ")} set`, "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to set TP / SL", "err");
+    } finally {
+      setTpSlBusy(false);
+    }
+  };
+
+  const handleCancelTpSl = async (orderId: string, label: string) => {
+    if (!walletAddress) return;
+    setTpSlBusy(true);
+    try {
+      if (isLiveCore && !hasTelegramWebAppAuth()) {
+        await ensureWebTradingSession(walletAddress);
+      }
+      const res = await api.coreCancelTpSl({ address: walletAddress, orderId });
+      if (res.portfolio) setPortfolio(res.portfolio);
+      onToast(`Cancelled ${displayName} ${label}`, "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Cancel failed", "err");
+    } finally {
+      setTpSlBusy(false);
+    }
+  };
+
+  const focusTpSlForPosition = (posMarketId: number, posKind: "PERP" | "SPOT") => {
+    if (posMarketId !== marketId || (posKind === "SPOT") !== isSpot) {
+      onSelectMarket(posMarketId, posKind);
+    }
+    if (posKind === "PERP") {
+      setTpSlOpen(true);
+      window.setTimeout(() => tpInputRef.current?.focus(), 80);
     }
   };
 
@@ -2078,14 +2333,14 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 </span>
                 {livePositions.length > 0 && (
                   <span>
-                    uPnL:{" "}
+                    PnL:{" "}
                     <strong
                       className={
-                        totalLiveUnrealizedPnl >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
+                        totalLivePnl >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
                       }
                     >
-                      {totalLiveUnrealizedPnl > 0 ? "+" : ""}
-                      {fmtPanelUsd(totalLiveUnrealizedPnl)}
+                      {totalLivePnl > 0 ? "+" : ""}
+                      {fmtPanelUsd(totalLivePnl)}
                     </strong>
                   </span>
                 )}
@@ -2109,96 +2364,119 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 </button>
               </div>
             ) : bottomTab === "positions" ? (
-              <table className="w-full min-w-[640px] text-left border-collapse">
+              <table className="w-full min-w-[700px] text-left border-collapse">
                 <thead>
                   <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
                     <th className="py-2 pl-3 pr-2 font-normal">Market</th>
                     <th className="py-2 px-2 font-normal">Size</th>
                     <th className="py-2 px-2 font-normal">Entry</th>
-                    <th className="py-2 px-2 font-normal">Price / Liq</th>
-                    <th className="py-2 px-2 font-normal">Unrealized PnL</th>
+                    <th className="py-2 px-2 font-normal">Liq. Price</th>
+                    <th className="py-2 px-2 font-normal">Margin</th>
+                    <th className="py-2 px-2 font-normal">PnL</th>
                     <th className="py-2 pl-2 pr-3.5 font-normal text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.04]">
-                  {livePositions.map((pos) => (
-                    <tr
-                      key={`${pos.marketKind}-${pos.marketId}`}
-                      onClick={() => onSelectMarket(pos.marketId, pos.marketKind)}
-                      className="hover:bg-white/[0.03] cursor-pointer transition-colors"
-                    >
-                      <td className="py-2 pl-3 pr-2">
-                        <div className="flex items-center gap-2">
-                          <MarketAvatar
-                            symbol={pos.symbol}
-                            kind={pos.marketKind}
-                            size={20}
-                            priority
-                          />
-                          <span
-                            className={`font-semibold ${
-                              pos.side === "SHORT"
-                                ? "text-[#ff6678]"
-                                : pos.side === "SPOT"
-                                  ? "text-[#f5c95c]"
-                                  : "text-[#3cffb2]"
-                            }`}
-                          >
-                            {pos.side === "SPOT"
-                              ? pos.symbol.split("/")[0]
-                              : `${pos.symbol} ${pos.side} ${pos.leverage}x`}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="py-2 px-2 text-white">
-                        {fmtNum(pos.sizeBase, 4)} ({fmtUsd(pos.notionalUsd, true)})
-                      </td>
-                      <td className="py-2 px-2 text-[#a9aec0]">
-                        {fmtMarketPrice(pos.entryPrice)}
-                      </td>
-                      <td className="py-2 px-2 text-[#a9aec0]">
-                        {fmtMarketPrice(pos.markPrice)}
-                        {pos.liquidationPrice > 0
-                          ? ` / ${fmtMarketPrice(pos.liquidationPrice)}`
-                          : ""}
-                      </td>
-                      <td
-                        className={`py-2 px-2 font-semibold ${
-                          pos.unrealizedPnlUsd >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
-                        }`}
+                  {livePositions.map((pos) => {
+                    const posTpSl = (portfolio?.tpSlOrders ?? []).filter(
+                      (o) => o.marketId === pos.marketId && o.status === "ACTIVE",
+                    );
+                    const hasTp = posTpSl.some((o) => o.orderKind === "TP");
+                    const hasSl = posTpSl.some((o) => o.orderKind === "SL");
+                    return (
+                      <tr
+                        key={`${pos.marketKind}-${pos.marketId}`}
+                        onClick={() => focusTpSlForPosition(pos.marketId, pos.marketKind)}
+                        className="hover:bg-white/[0.03] cursor-pointer transition-colors"
                       >
-                        {pos.unrealizedPnlUsd > 0 ? "+" : ""}
-                        {fmtPanelUsd(pos.unrealizedPnlUsd)} ({fmtPctInt(pos.unrealizedPnlPct)})
-                      </td>
-                      <td
-                        className="py-2 pl-2 pr-3.5 text-right"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={submitting}
-                            onClick={() => handleClose(pos.marketId, pos.marketKind, 50)}
-                            className="px-2 py-0.5 rounded-[2px] bg-white/[0.06] hover:bg-white/[0.12] text-[#d5d8e2] border border-white/[0.1] cursor-pointer text-[11px]"
-                          >
-                            50%
-                          </button>
-                          <button
-                            type="button"
-                            disabled={submitting}
-                            onClick={() => handleClose(pos.marketId, pos.marketKind, 100)}
-                            className="px-2 py-0.5 rounded-[2px] bg-[#ff6678]/16 hover:bg-[#ff6678]/26 text-[#ff6678] border border-[#ff6678]/35 cursor-pointer text-[11px]"
-                          >
-                            {pos.marketKind === "SPOT" ? "Sell 100%" : "Close"}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                        <td className="py-2 pl-3 pr-2">
+                          <div className="flex items-center gap-2">
+                            <MarketAvatar
+                              symbol={pos.symbol}
+                              kind={pos.marketKind}
+                              size={20}
+                              priority
+                            />
+                            <span
+                              className={`font-semibold ${
+                                pos.side === "SHORT"
+                                  ? "text-[#ff6678]"
+                                  : pos.side === "SPOT"
+                                    ? "text-[#f5c95c]"
+                                    : "text-[#3cffb2]"
+                              }`}
+                            >
+                              {pos.side === "SPOT"
+                                ? pos.symbol.split("/")[0]
+                                : `${pos.symbol} ${pos.side} ${pos.leverage}x`}
+                            </span>
+                            {(hasTp || hasSl) && (
+                              <span className="inline-flex items-center gap-1 text-[9.5px] font-medium">
+                                {hasTp && (
+                                  <span className="px-1 py-[1px] rounded-[2px] bg-[#3cffb2]/12 text-[#3cffb2] border border-[#3cffb2]/25">
+                                    TP
+                                  </span>
+                                )}
+                                {hasSl && (
+                                  <span className="px-1 py-[1px] rounded-[2px] bg-[#ff6678]/12 text-[#ff6678] border border-[#ff6678]/25">
+                                    SL
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2 px-2 text-white">
+                          {fmtNum(pos.sizeBase, 4)} ({fmtUsd(pos.notionalUsd, true)})
+                        </td>
+                        <td className="py-2 px-2 text-[#c8cdd9]">
+                          {fmtPosEntry(pos.entryPrice)}
+                        </td>
+                        <td className="py-2 px-2 text-[#ff6678]">
+                          {pos.liquidationPrice > 0 ? fmtPosEntry(pos.liquidationPrice) : "—"}
+                        </td>
+                        <td className="py-2 px-2 text-[#d5d8e2]">
+                          {fmtPanelUsd(pos.marginUsd)}
+                        </td>
+                        <td
+                          className={`py-2 px-2 font-semibold ${
+                            pos.totalPnlUsd >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
+                          }`}
+                        >
+                          {pos.totalPnlUsd > 0 ? "+" : ""}
+                          {fmtPanelUsd(pos.totalPnlUsd)} ({fmtPctInt(pos.totalPnlPct)})
+                        </td>
+                        <td
+                          className="py-2 pl-2 pr-3.5 text-right"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center gap-1.5">
+                            {pos.marketKind === "PERP" && (
+                              <button
+                                type="button"
+                                onClick={() => focusTpSlForPosition(pos.marketId, "PERP")}
+                                className="px-2 py-0.5 rounded-[3px] bg-white/[0.06] hover:bg-white/[0.12] text-[#d5d8e2] hover:text-white border border-white/[0.1] cursor-pointer text-[11px] transition-colors"
+                              >
+                                TP / SL
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={submitting}
+                              onClick={() => handleClose(pos.marketId, pos.marketKind, 100)}
+                              className="px-2.5 py-0.5 rounded-[3px] bg-[#ff6678]/16 hover:bg-[#ff6678]/28 text-[#ff6678] border border-[#ff6678]/35 cursor-pointer text-[11px] font-medium transition-colors"
+                            >
+                              {pos.marketKind === "SPOT" ? "Market Sell" : "Market Close"}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {livePositions.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="py-7 text-center text-[#666a7c]">
-                        No open Lighter Core positions yet
+                      <td colSpan={7} className="py-7 text-center text-[#666a7c]">
+                        No open positions yet
                       </td>
                     </tr>
                   )}
@@ -2508,7 +2786,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             {!isSpot && estLiqPrice > 0 && (
               <div className="flex justify-between">
                 <span>Est. Liq. Price</span>
-                <span className="text-[#f5c95c]">
+                <span className="text-[#ff6678]">
                   {fmtMarketPrice(estLiqPrice, priceDecimals)}
                 </span>
               </div>
@@ -2561,6 +2839,200 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                     : `${side} ${displayName}`}
             </span>
           </button>
+
+          {/* Inline Live-Preview TP / SL Dock right under LONG/SHORT (chart stays 100% visible!) */}
+          {!isSpot && activePosition && (
+            <div className="rounded-[4px] bg-[#06060c] border border-white/[0.09] overflow-hidden font-mono tabular-nums">
+              <button
+                type="button"
+                onClick={() => setTpSlOpen((prev) => !prev)}
+                className="w-full px-2.5 py-2 flex items-center justify-between gap-2 hover:bg-white/[0.03] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Target className="w-3.5 h-3.5 text-[#8a8f9e] shrink-0" />
+                  <span className="text-[11.5px] font-semibold text-white">TP / SL</span>
+                  <span className="text-[10.5px] text-[#6d7184] truncate">
+                    {activePosition.side} {activePosition.leverage}x
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {activeTpOrder && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-[2px] bg-[#3cffb2]/12 text-[#3cffb2]">
+                      TP {fmtPosEntry(activeTpOrder.triggerPrice)}
+                    </span>
+                  )}
+                  {activeSlOrder && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-[2px] bg-[#ff6678]/12 text-[#ff6678]">
+                      SL {fmtPosEntry(activeSlOrder.triggerPrice)}
+                    </span>
+                  )}
+                  {!activeTpOrder && !activeSlOrder && !tpSlOpen && (
+                    <span className="text-[10.5px] text-[#7e8192]">Add</span>
+                  )}
+                  {tpSlOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-[#7e8192]" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-[#7e8192]" />
+                  )}
+                </div>
+              </button>
+
+              {tpSlOpen && (
+                <div className="px-2.5 pb-2.5 pt-2 border-t border-white/[0.06] space-y-2.5">
+                  {/* Active On-Chain TP / SL Pills with 1-click cancel */}
+                  {activeTpSlOrders.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeTpSlOrders.map((ord) => {
+                        const isTp = ord.orderKind === "TP";
+                        return (
+                          <div
+                            key={ord.id}
+                            className={`inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-[3px] text-[10.5px] border ${
+                              isTp
+                                ? "bg-[#3cffb2]/10 border-[#3cffb2]/25 text-[#3cffb2]"
+                                : "bg-[#ff6678]/10 border-[#ff6678]/25 text-[#ff6678]"
+                            }`}
+                          >
+                            <span className="font-semibold">{ord.orderKind}</span>
+                            <span className="text-white">{fmtPosEntry(ord.triggerPrice)}</span>
+                            <button
+                              type="button"
+                              disabled={tpSlBusy}
+                              onClick={() => void handleCancelTpSl(ord.id, ord.orderKind)}
+                              title={`Cancel ${ord.orderKind}`}
+                              className="w-4 h-4 rounded-[2px] inline-flex items-center justify-center hover:bg-white/10 text-current cursor-pointer disabled:opacity-40"
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Take Profit Input + Instant ROE Presets (live preview line on chart!) */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10.5px]">
+                      <span className="text-[#8a8f9e]">Take Profit</span>
+                      {tpDraftProj ? (
+                        <span className="text-[#3cffb2] font-semibold">
+                          {tpDraftProj.usd >= 0 ? "+" : ""}
+                          {fmtPanelUsd(tpDraftProj.usd)} ({fmtPctInt(tpDraftProj.pct)})
+                        </span>
+                      ) : (
+                        <span className="text-[#565a6e]">Live on chart</span>
+                      )}
+                    </div>
+                    <div className="relative flex items-center">
+                      <input
+                        ref={tpInputRef}
+                        type="number"
+                        step="any"
+                        value={tpInput}
+                        onChange={(e) => setTpInput(e.target.value)}
+                        placeholder={
+                          activeTpOrder
+                            ? String(activeTpOrder.triggerPrice)
+                            : "TP price (USDC)"
+                        }
+                        className="w-full h-8 pl-2.5 pr-7 rounded-[3px] bg-[#0b0c14] border border-white/[0.1] focus:border-[#3cffb2]/55 outline-none text-[12px] text-white"
+                      />
+                      {tpInput && (
+                        <button
+                          type="button"
+                          onClick={() => setTpInput("")}
+                          aria-label="Clear TP"
+                          className="absolute right-1.5 text-[#6d7184] hover:text-white cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {[10, 25, 50, 100].map((roe) => (
+                        <button
+                          key={roe}
+                          type="button"
+                          onClick={() => applyTpSlRoePreset("TP", roe)}
+                          className="h-5 rounded-[2px] bg-[#3cffb2]/[0.07] hover:bg-[#3cffb2]/[0.16] text-[#3cffb2] text-[10px] font-medium transition-colors cursor-pointer"
+                        >
+                          +{roe}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Stop Loss Input + Instant ROE Presets (live preview line on chart!) */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10.5px]">
+                      <span className="text-[#8a8f9e]">Stop Loss</span>
+                      {slDraftProj ? (
+                        <span className="text-[#ff6678] font-semibold">
+                          {slDraftProj.usd >= 0 ? "+" : ""}
+                          {fmtPanelUsd(slDraftProj.usd)} ({fmtPctInt(slDraftProj.pct)})
+                        </span>
+                      ) : (
+                        <span className="text-[#565a6e]">Live on chart</span>
+                      )}
+                    </div>
+                    <div className="relative flex items-center">
+                      <input
+                        type="number"
+                        step="any"
+                        value={slInput}
+                        onChange={(e) => setSlInput(e.target.value)}
+                        placeholder={
+                          activeSlOrder
+                            ? String(activeSlOrder.triggerPrice)
+                            : "SL price (USDC)"
+                        }
+                        className="w-full h-8 pl-2.5 pr-7 rounded-[3px] bg-[#0b0c14] border border-white/[0.1] focus:border-[#ff6678]/55 outline-none text-[12px] text-white"
+                      />
+                      {slInput && (
+                        <button
+                          type="button"
+                          onClick={() => setSlInput("")}
+                          aria-label="Clear SL"
+                          className="absolute right-1.5 text-[#6d7184] hover:text-white cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {[5, 10, 25, 50].map((roe) => (
+                        <button
+                          key={roe}
+                          type="button"
+                          onClick={() => applyTpSlRoePreset("SL", roe)}
+                          className="h-5 rounded-[2px] bg-[#ff6678]/[0.07] hover:bg-[#ff6678]/[0.16] text-[#ff6678] text-[10px] font-medium transition-colors cursor-pointer"
+                        >
+                          -{roe}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={tpSlBusy || (tpDraftNum <= 0 && slDraftNum <= 0)}
+                    onClick={() => void handleSubmitTpSl()}
+                    className="w-full h-8 rounded-[3px] bg-[#f4f5f8] hover:bg-white text-[#06060c] text-[11.5px] font-bold transition-[background-color,transform] active:scale-[0.98] disabled:opacity-35 cursor-pointer"
+                  >
+                    {tpSlBusy
+                      ? "Applying..."
+                      : tpDraftNum > 0 && slDraftNum > 0
+                        ? "Set TP / SL"
+                        : tpDraftNum > 0
+                          ? "Set Take Profit"
+                          : slDraftNum > 0
+                            ? "Set Stop Loss"
+                            : "Set TP / SL"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Pinned Bottom Account Funds Summary (Chainzy TradeFundsSummaryRows style) */}
@@ -2577,18 +3049,18 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               </span>
             </div>
             <div className="flex items-center justify-between text-[#8a8f9e]">
-              <span>Unrealized PnL</span>
+              <span>PnL</span>
               <span
                 className={
-                  totalLiveUnrealizedPnl > 0
+                  totalLivePnl > 0
                     ? "text-[#3cffb2] font-semibold"
-                    : totalLiveUnrealizedPnl < 0
+                    : totalLivePnl < 0
                       ? "text-[#ff6678] font-semibold"
                       : "text-[#8a8f9e]"
                 }
               >
-                {totalLiveUnrealizedPnl > 0 ? "+" : ""}
-                {fmtPanelUsd(totalLiveUnrealizedPnl)}
+                {totalLivePnl > 0 ? "+" : ""}
+                {fmtPanelUsd(totalLivePnl)}
               </span>
             </div>
           </div>

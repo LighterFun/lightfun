@@ -21,6 +21,8 @@ export interface ChartPositionLabel {
   tone: PositionLabelTone;
   /** Vertical placement relative to the price coordinate (default: "above") */
   placement?: "above" | "center";
+  /** Renders a subtle dashed border for live TP/SL draft preview lines */
+  dashed?: boolean;
 }
 
 interface ComputedLabel extends ChartPositionLabel {
@@ -64,8 +66,8 @@ class PositionLineLabelsRenderer implements IPrimitivePaneRenderer {
 
     target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
       const boxHeight = 22;
-      const padLeft = 9;
-      const padRight = 9;
+      const padLeft = 8;
+      const padRight = 8;
       const gap = 7;
       const leftX = 14;
 
@@ -119,17 +121,19 @@ class PositionLineLabelsRenderer implements IPrimitivePaneRenderer {
                   valueColor: "#d5d8e2",
                 };
 
-        // Badge surface + border
-        drawRoundedRect(ctx, leftX + 0.5, boxY + 0.5, boxW, boxHeight, 3);
+        // Clean badge surface + crisp border (no heavy left vertical bar)
+        drawRoundedRect(ctx, leftX + 0.5, boxY + 0.5, boxW, boxHeight, 4);
         ctx.fillStyle = palette.bg;
         ctx.fill();
         ctx.lineWidth = 1;
         ctx.strokeStyle = palette.border;
+        if (item.dashed) {
+          ctx.setLineDash([4, 3]);
+        } else {
+          ctx.setLineDash([]);
+        }
         ctx.stroke();
-
-        // Crisp 2px left accent bar inside rounded edge
-        ctx.fillStyle = palette.accent;
-        ctx.fillRect(leftX + 1, boxY + 3, 2, boxHeight - 6);
+        ctx.setLineDash([]);
 
         const midY = boxY + boxHeight / 2 + 0.5;
         let textX = leftX + padLeft;

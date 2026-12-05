@@ -535,6 +535,54 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		})
 	})
 
+	mux.HandleFunc("POST /api/core/tpsl", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Address  string  `json:"address"`
+			MarketID int     `json:"marketId"`
+			TpPrice  float64 `json:"tpPrice"`
+			SlPrice  float64 `json:"slPrice"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		callerTgID := extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		orders, err := eng.SetCoreTpSlForCaller(r.Context(), callerTgID, verifiedWebAddr, body.Address, body.MarketID, body.TpPrice, body.SlPrice)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		port, _ := eng.GetCorePortfolio(r.Context(), body.Address)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"orders":    orders,
+			"portfolio": port,
+		})
+	})
+
+	mux.HandleFunc("POST /api/core/tpsl/cancel", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Address string `json:"address"`
+			OrderID string `json:"orderId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		callerTgID := extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		if err := eng.CancelCoreTpSlForCaller(r.Context(), callerTgID, verifiedWebAddr, body.Address, body.OrderID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		port, _ := eng.GetCorePortfolio(r.Context(), body.Address)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"portfolio": port,
+		})
+	})
+
 	// --- Real Cross-Chain Deposit Intents, Spot <-> Perps Route, and L1 Withdraw ---
 
 	mux.HandleFunc("GET /api/bridge/networks", func(w http.ResponseWriter, r *http.Request) {
