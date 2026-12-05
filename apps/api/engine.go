@@ -101,6 +101,7 @@ func subMatches(topics map[string]struct{}, topic string, isDefaultGlobal bool) 
 const launchSelectCols = `id, mode, name, symbol, description, image_url, website, twitter,
 	creator_address, evm_token_address, curve_contract_address, chain_id,
 	master_account_index, subaccount_index, core_master_address, settlement_mode, vault_id,
+	migration_status, evm_pool_address, evm_migration_tx, evm_migrated_at, evm_migration_error,
 	total_supply, circulating_supply, virtual_usdc_reserve, virtual_token_reserve,
 	real_usdc_reserve, graduation_target_usdc, graduated, price_usdc, market_cap_usdc,
 	volume_24h_usdc, trades_count, holders_count, fee_split_json,
@@ -619,6 +620,9 @@ func (e *Engine) executeTradeCore(launchID string, in TradeRequestInput, evalOrd
 	}
 	if l == nil {
 		return nil, nil, errors.New("launch not found")
+	}
+	if l.MigrationStatus == "MIGRATING" || l.MigrationStatus == "MIGRATED" {
+		return nil, nil, errors.New("token has migrated to Lighter EVM — trade it in the EVM terminal")
 	}
 
 	// Live Lighter Core Direct Settlement (2-phase non-blocking against global DB mutex)
@@ -1790,6 +1794,7 @@ func scanLaunch(s rowScanner) (LaunchToken, error) {
 		&l.ID, &l.Mode, &l.Name, &l.Symbol, &l.Description, &img, &web, &tw,
 		&l.CreatorAddress, &l.EvmTokenAddress, &l.CurveContractAddress, &l.ChainID,
 		&l.MasterAccountIndex, &l.SubaccountIndex, &l.CoreMasterAddress, &l.SettlementMode, &l.VaultID,
+		&l.MigrationStatus, &l.EvmPoolAddress, &l.EvmMigrationTx, &l.EvmMigratedAt, &l.EvmMigrationError,
 		&l.TotalSupply, &l.CirculatingSupply, &l.VirtualUsdcReserve, &l.VirtualTokenReserve,
 		&l.RealUsdcReserve, &l.GraduationTargetUsdc, &grad, &l.PriceUsdc, &l.MarketCapUsdc,
 		&l.Volume24hUsdc, &l.TradesCount, &l.HoldersCount, &feeJ, &perpJ, &rewJ,

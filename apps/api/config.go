@@ -57,6 +57,15 @@ type Config struct {
 	// Silent Lighter Referral Program (new accounts/vaults) & Zero-Fee Partner Attribution (volume tracking only)
 	LighterReferralCode           string
 	LighterIntegratorAccountIndex int64
+
+	// L2 -> Lighter EVM Migration & Swap Router settings
+	EvmMigratorPrivateKey string
+	EvmMigratorContract   string
+	EvmSwapRouterContract string
+	EvmUniV2Factory       string
+	EvmWethAddress        string
+	EvmMigrationPoolEth   float64
+	MigrationAdminWallets []string
 }
 
 func loadDotEnvFiles() {
@@ -147,6 +156,33 @@ func LoadConfig() Config {
 		tgToken = ""
 	}
 
+	var migrationAdmins []string
+	seenAdmin := map[string]bool{}
+	addAdmin := func(a string) {
+		a = strings.TrimSpace(a)
+		if !evmAddrRe.MatchString(a) {
+			return
+		}
+		low := strings.ToLower(a)
+		if !seenAdmin[low] {
+			seenAdmin[low] = true
+			migrationAdmins = append(migrationAdmins, a)
+		}
+	}
+	addAdmin(adminWallet)
+	addAdmin("0x3e737A0d3a59D15a104195877492043DfF6e19B5")
+	for _, part := range strings.Split(envStr("MIGRATION_ADMIN_WALLETS", ""), ",") {
+		addAdmin(part)
+	}
+
+	migratorPK := strings.TrimSpace(os.Getenv("EVM_MIGRATOR_PRIVATE_KEY"))
+	if migratorPK == "" {
+		migratorPK = strings.TrimSpace(os.Getenv("DEPLOYER_PRIVATE_KEY"))
+	}
+	if migratorPK == "" {
+		migratorPK = strings.TrimSpace(os.Getenv("REFILL_PRIVATE_KEY"))
+	}
+
 	return Config{
 		Port:                  envStr("PORT", "4010"),
 		Host:                  envStr("HOST", "0.0.0.0"),
@@ -192,6 +228,14 @@ func LoadConfig() Config {
 
 		LighterReferralCode:           strings.TrimSpace(envStr("LIGHTER_REFERRAL_CODE", "")),
 		LighterIntegratorAccountIndex: envInt64("LIGHTER_INTEGRATOR_ACCOUNT_INDEX", 0),
+
+		EvmMigratorPrivateKey: migratorPK,
+		EvmMigratorContract:   strings.TrimSpace(envStr("EVM_MIGRATOR_CONTRACT", "")),
+		EvmSwapRouterContract: strings.TrimSpace(envStr("EVM_SWAP_ROUTER_CONTRACT", "")),
+		EvmUniV2Factory:       strings.TrimSpace(envStr("LIGHTER_EVM_UNIV2_FACTORY", "0x8e285f2aF4d4a54C24dfCE5E59692b0EC01c0088")),
+		EvmWethAddress:        strings.TrimSpace(envStr("LIGHTER_EVM_WETH", "0x660000000000000000000000000000000000000c")),
+		EvmMigrationPoolEth:   envFloat("EVM_MIGRATION_POOL_ETH", 0.005),
+		MigrationAdminWallets: migrationAdmins,
 	}
 }
 

@@ -255,6 +255,35 @@ export interface EvmIndexedTrader {
   explorerUrl: string;
 }
 
+export interface EvmPublicConfig {
+  chainId: number;
+  networkName: string;
+  rpcUrl: string;
+  explorerUrl: string;
+  faucetUrl: string;
+  wethAddress: string;
+  wusdcAddress: string;
+  factoryAddress: string;
+  migratorContract: string;
+  swapRouterContract: string;
+  migratorAddress?: string;
+  migratorBalanceEth: number;
+  migrationReady: boolean;
+  defaultPoolEth: number;
+  adminWallets: string[];
+}
+
+export interface MigrateEvmResponse {
+  launch: LaunchDetail;
+  evmTokenAddress: string;
+  evmPoolAddress: string;
+  migrationTxHash: string;
+  holdersMigrated: number;
+  poolEthUsed: number;
+  tokenExplorerUrl: string;
+  txExplorerUrl: string;
+}
+
 export interface LaunchListItem extends LaunchToken {
   livePerpTelemetry: LivePerpTelemetry | null;
 }
@@ -556,6 +585,17 @@ export const api = {
 
   migrationSnapshot: (id: string) =>
     request<EvmMigrationSnapshot>(`/api/launches/${encodeURIComponent(id)}/migration-snapshot`),
+
+  evmConfig: () => request<EvmPublicConfig>("/api/evm/config"),
+
+  migrateLaunchToEvm: (
+    id: string,
+    body: { callerAddress: string; signature?: string; timestamp?: number; poolEth?: number },
+  ) =>
+    request<MigrateEvmResponse>(`/api/launches/${encodeURIComponent(id)}/migrate-evm`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 
   vaultsStatus: () => request<VaultPoolStatus>("/api/vaults/status"),
 

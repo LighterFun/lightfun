@@ -9,7 +9,7 @@ import {
   type TopTrader,
 } from "@lighter-pad/shared";
 import { ArrowLeft, ExternalLink } from "lucide-react";
-import { api, type WalletOverviewResponse } from "../lib/api";
+import { api, type EvmPublicConfig, type WalletOverviewResponse } from "../lib/api";
 import { topicStream } from "../lib/stream";
 import { ensureWebTradingSession, hasTelegramWebAppAuth, personalSign } from "../lib/webWallet";
 import {
@@ -38,8 +38,12 @@ interface TokenTerminalProps {
   launchId: string;
   walletAddress: string | null;
   isLiveCore?: boolean;
+  needsEnableTrading?: boolean;
+  enablingTrading?: boolean;
+  onEnableTrading?: () => void;
   onConnectWallet: () => void;
   onOpenBridge?: () => void;
+  onOpenEvmToken?: (address: string) => void;
   onBack: () => void;
   onToast: (text: string, kind?: ToastKind) => void;
 }
@@ -213,12 +217,18 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
   launchId,
   walletAddress,
   isLiveCore = true,
+  needsEnableTrading = false,
+  enablingTrading = false,
+  onEnableTrading,
   onConnectWallet,
   onOpenBridge,
+  onOpenEvmToken,
   onBack,
   onToast,
 }) => {
   const [detail, setDetail] = useState<LaunchDetail | null>(null);
+  const [evmCfg, setEvmCfg] = useState<EvmPublicConfig | null>(null);
+  const [migrating, setMigrating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
   const [amount, setAmount] = useState("250");
@@ -248,6 +258,10 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
   useEffect(() => {
     loadWalletOverview();
   }, [walletAddress]);
+
+  useEffect(() => {
+    api.evmConfig().then(setEvmCfg).catch(() => {});
+  }, []);
 
   const isCoreSettled = detail?.settlementMode === "CORE_DIRECT";
 
@@ -447,6 +461,38 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
       setAmount(formatScrubAmount((maxRef * pct) / 100, side === "BUY"));
     } else {
       setAmount("0");
+    }
+  };
+
+  const isMigratedToEvm = detail?.migrationStatus === "MIGRATED" && Boolean(detail.evmTokenAddress);
+  const canMigrateToEvm = useMemo(() => {
+    if (!walletAddress || !detail) return false;
+    const w = walletAddress.toLowerCase();
+    if (detail.creatorAddress.toLowerCase() === w) return true;
+    return (evmCfg?.adminWallets ?? []).some((a) => a.toLowerCase() === w);
+  }, [walletAddress, detail, evmCfg?.adminWallets]);
+
+  const handleMigrateToEvm = async () => {
+    if (!detail || !walletAddress || migrating) return;
+    setMigrating(true);
+    try {
+      const ts = Date.now();
+      const msg = `LightFun EVM Migration\nLaunch: ${detail.id}\nSymbol: ${detail.symbol}\nCaller: ${walletAddress}\nTimestamp: ${ts}`;
+      const sig = await personalSign(walletAddress, msg);
+      const res = await api.migrateLaunchToEvm(detail.id, {
+        callerAddress: walletAddress,
+        signature: sig,
+        timestamp: ts,
+      });
+      if (res.launch) setDetail(res.launch);
+      onToast(`Migrated ${detail.symbol} to EVM (${res.holdersMigrated} holders)`, "ok");
+      if (res.evmTokenAddress && onOpenEvmToken) {
+        onOpenEvmToken(res.evmTokenAddress);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Migration failed", "err");
+    } finally {
+      setMigrating(false);
     }
   };
 
@@ -1565,7 +1611,37 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
           );
         })()}
 
-        {/* BOTTOM OF RIGHT COLUMN: Order Entry */}
+        {/* BOTTOM OF RIGHT COLUMN: Migrated Banner OR Order Entry */}
+        {isMigratedToEvm ? (
+          <div className="p-3.5 flex flex-col gap-3 flex-1 font-mono">
+            <div className="p-3 rounded-[4px] bg-[#06060c] border border-[#3cffb2]/30 space-y-2">
+              <div className="text-[12px] font-bold text-[#3cffb2] uppercase tracking-[0.06em]">
+                Migrated to EVM
+              </div>
+              <p className="font-sans text-[12.5px] text-[#a9aec0] leading-relaxed">
+                All holder balances and liquidity for {detail.symbol} have moved to Lighter EVM.
+              </p>
+            </div>
+            {onOpenEvmToken && (
+              <button
+                type="button"
+                onClick={() => onOpenEvmToken(detail.evmTokenAddress)}
+                className="trade-cta-btn trade-cta-buy w-full h-11 rounded-[4px] font-mono text-[13px] font-bold cursor-pointer"
+              >
+                <span className="relative z-10">Trade {detail.symbol} on EVM</span>
+              </button>
+            )}
+            <a
+              href={`${evmCfg?.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz"}/token/${detail.evmTokenAddress}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full h-9 rounded-[4px] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.1] text-[12px] text-white inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <span>View Token on Explorer</span>
+              <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+            </a>
+          </div>
+        ) : (
         <form onSubmit={handleTrade} className="p-3.5 flex flex-col gap-3.5 flex-1">
           <div className="grid grid-cols-2 gap-1.5">
             <button
@@ -1659,11 +1735,17 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
           </div>
 
           <button
-            type={walletAddress ? "submit" : "button"}
-            onClick={!walletAddress ? onConnectWallet : undefined}
-            disabled={busy}
-            className={`trade-cta-btn w-full h-11 rounded-[4px] flex items-center justify-center gap-2 text-[15px] font-bold tracking-[-0.015em] disabled:opacity-50 cursor-pointer ${
+            type={walletAddress && !(needsEnableTrading && isCoreSettled) ? "submit" : "button"}
+            onClick={
               !walletAddress
+                ? onConnectWallet
+                : needsEnableTrading && isCoreSettled && onEnableTrading
+                  ? onEnableTrading
+                  : undefined
+            }
+            disabled={busy || enablingTrading}
+            className={`trade-cta-btn w-full h-11 rounded-[4px] flex items-center justify-center gap-2 text-[15px] font-bold tracking-[-0.015em] disabled:opacity-50 cursor-pointer ${
+              !walletAddress || (needsEnableTrading && isCoreSettled)
                 ? "trade-cta-connect"
                 : side === "BUY"
                   ? "trade-cta-buy"
@@ -1673,11 +1755,15 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
             <span className="relative z-10">
               {!walletAddress
                 ? "Connect Wallet to Trade"
-                : busy
-                  ? "Submitting..."
-                  : side === "BUY"
-                    ? `Buy ${detail.symbol}`
-                    : `Sell ${detail.symbol}`}
+                : needsEnableTrading && isCoreSettled
+                  ? enablingTrading
+                    ? "Enabling Trading..."
+                    : "Enable Trading"
+                  : busy
+                    ? "Submitting..."
+                    : side === "BUY"
+                      ? `Buy ${detail.symbol}`
+                      : `Sell ${detail.symbol}`}
             </span>
           </button>
 
@@ -1701,7 +1787,26 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
               </div>
             </div>
           )}
+
+          {canMigrateToEvm && (
+            <div className="mt-auto pt-3 border-t border-white/[0.06] space-y-1.5">
+              <button
+                type="button"
+                disabled={migrating}
+                onClick={() => void handleMigrateToEvm()}
+                className="w-full h-9 rounded-[4px] bg-[#45f3ff]/12 hover:bg-[#45f3ff]/20 border border-[#45f3ff]/35 text-[#45f3ff] font-mono text-[12px] font-semibold cursor-pointer disabled:opacity-50 transition-colors"
+              >
+                {migrating ? "Migrating to EVM..." : `Migrate ${detail.symbol} to EVM`}
+              </button>
+              {detail.evmMigrationError && (
+                <div className="text-[11px] font-mono text-[#ff6678] break-words">
+                  {detail.evmMigrationError}
+                </div>
+              )}
+            </div>
+          )}
         </form>
+        )}
       </div>
     </div>
   );

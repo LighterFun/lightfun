@@ -99,6 +99,9 @@ interface CoreMarketTerminalProps {
   spots: LighterSpotMarket[];
   walletAddress: string | null;
   isLiveCore?: boolean;
+  needsEnableTrading?: boolean;
+  enablingTrading?: boolean;
+  onEnableTrading?: () => void;
   onSelectMarket: (marketId: number, kind: "PERP" | "SPOT") => void;
   onSelectEvmToken?: (address: string) => void;
   onConnectWallet: () => void;
@@ -165,6 +168,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   spots,
   walletAddress,
   isLiveCore = true,
+  needsEnableTrading = false,
+  enablingTrading = false,
+  onEnableTrading,
   onSelectMarket,
   onSelectEvmToken,
   onConnectWallet,
@@ -2165,10 +2171,18 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           {/* Primary Machined Execution CTA */}
           <button
             type="button"
-            disabled={submitting}
-            onClick={handleSubmitOrder}
+            disabled={submitting || enablingTrading}
+            onClick={() => {
+              if (!walletAddress) {
+                onConnectWallet();
+              } else if (needsEnableTrading && onEnableTrading) {
+                onEnableTrading();
+              } else {
+                void handleSubmitOrder();
+              }
+            }}
             className={`trade-cta-btn h-11 rounded-[4px] font-mono text-[13px] font-bold cursor-pointer disabled:opacity-50 ${
-              !walletAddress
+              !walletAddress || needsEnableTrading
                 ? "trade-cta-connect"
                 : side === "SHORT" || side === "SELL"
                   ? "trade-cta-sell"
@@ -2178,9 +2192,13 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             <span className="relative z-10">
               {!walletAddress
                 ? "Connect Wallet"
-                : submitting
-                  ? "Executing..."
-                  : `${side} ${displayName}`}
+                : needsEnableTrading
+                  ? enablingTrading
+                    ? "Enabling Trading..."
+                    : "Enable Trading"
+                  : submitting
+                    ? "Executing..."
+                    : `${side} ${displayName}`}
             </span>
           </button>
         </div>

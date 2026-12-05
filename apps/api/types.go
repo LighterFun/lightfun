@@ -221,6 +221,11 @@ type LaunchToken struct {
 	StrategyExplorerURL  string             `json:"strategyExplorerUrl,omitempty"`
 	SettlementMode       string             `json:"settlementMode,omitempty"`
 	VaultID              string             `json:"-"`
+	MigrationStatus      string             `json:"migrationStatus,omitempty"`
+	EvmPoolAddress       string             `json:"evmPoolAddress,omitempty"`
+	EvmMigrationTx       string             `json:"evmMigrationTx,omitempty"`
+	EvmMigratedAt        int64              `json:"evmMigratedAt,omitempty"`
+	EvmMigrationError    string             `json:"evmMigrationError,omitempty"`
 	TotalSupply          float64            `json:"totalSupply"`
 	CirculatingSupply    float64            `json:"circulatingSupply"`
 	VirtualUsdcReserve   float64            `json:"virtualUsdcReserve"`

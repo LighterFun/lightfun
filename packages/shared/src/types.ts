@@ -283,6 +283,11 @@ export interface LaunchToken {
   vaultExplorerUrl?: string;
   strategyExplorerUrl?: string;
   settlementMode?: string;
+  migrationStatus?: "NONE" | "MIGRATING" | "MIGRATED" | "FAILED" | string;
+  evmPoolAddress?: string;
+  evmMigrationTx?: string;
+  evmMigratedAt?: number;
+  evmMigrationError?: string;
   createdAt: number;
   updatedAt: number;
 }

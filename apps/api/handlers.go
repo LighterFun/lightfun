@@ -144,6 +144,10 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		writeJSON(w, http.StatusOK, lighter.CheckEvmRPC(r.Context()))
 	})
 
+	mux.HandleFunc("GET /api/evm/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, eng.GetEvmPublicConfig(r.Context()))
+	})
+
 	mux.HandleFunc("GET /api/markets", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		typ := q.Get("type")
@@ -825,6 +829,21 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			return
 		}
 		writeJSON(w, http.StatusOK, snap)
+	})
+
+	mux.HandleFunc("POST /api/launches/{id}/migrate-evm", func(w http.ResponseWriter, r *http.Request) {
+		var body MigrateEvmRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		res, err := eng.ExecuteEvmMigration(r.Context(), r.PathValue("id"), verifiedWebAddr, body)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
 	})
 
 	mux.HandleFunc("POST /api/launches/{id}/rewards/claim", func(w http.ResponseWriter, r *http.Request) {

@@ -20,9 +20,20 @@ import {
   type EvmIndexedToken,
   type EvmIndexedTrade,
   type EvmIndexedTrader,
+  type EvmPublicConfig,
   type HealthResponse,
 } from "../lib/api";
-import { fmtAgo, fmtChange24h, fmtMarketPrice, fmtNum, fmtPanelUsd, fmtUsd, shortTraderAddr } from "../lib/format";
+import {
+  executeEvmBuy,
+  executeEvmSell,
+  fmtEthCompact,
+  formatUnits,
+  parseUnits,
+  quoteRouterExactIn,
+  readEvmWalletBalances,
+  resolveBuyPairsPath,
+} from "../lib/evmTrade";
+import { fmtAgo, fmtChange24h, fmtMarketPrice, fmtNum, fmtUsd, shortTraderAddr } from "../lib/format";
 import { topicStream } from "../lib/stream";
 import { AmountScrubInput, formatScrubAmount } from "./AmountScrubInput";
 import { HeaderOledWave } from "./HeaderOledWave";
@@ -191,6 +202,8 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   const [traders, setTraders] = useState<EvmIndexedTrader[]>([]);
   const [candles, setCandles] = useState<EvmIndexedCandle[]>([]);
   const [devnetInfo, setDevnetInfo] = useState<HealthResponse["evm"] | null>(null);
+  const [evmCfg, setEvmCfg] = useState<EvmPublicConfig | null>(null);
+  const [wethPools, setWethPools] = useState<EvmIndexedPool[]>([]);
 
   const [tf, setTf] = useState<EvmTF>("15m");
   const [chartMetric, setChartMetric] = useState<ChartMetric>("mcap");
@@ -200,11 +213,16 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   const [loading, setLoading] = useState(true);
   const [copied, setCopied] = useState(false);
 
-  // Right trading panel state
+  // Right trading panel state (native ETH default + silent automatic WETH support)
   const [tradeSide, setTradeSide] = useState<"BUY" | "SELL">("BUY");
-  const [amountInput, setAmountInput] = useState("100");
+  const [amountInput, setAmountInput] = useState("0.01");
   const [amountPct, setAmountPct] = useState(0);
-  const [evmUsdcBalance, setEvmUsdcBalance] = useState(0);
+  const [nativeEthWei, setNativeEthWei] = useState<bigint>(0n);
+  const [wethWei, setWethWei] = useState<bigint>(0n);
+  const [onChainTokenWei, setOnChainTokenWei] = useState<bigint>(0n);
+  const [quotedOut, setQuotedOut] = useState<number>(0);
+  const [swapBusy, setSwapBusy] = useState(false);
+  const [swapStatus, setSwapStatus] = useState<string>("");
 
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -229,12 +247,13 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   const loadTokenData = useCallback(async () => {
     setLoading(true);
     try {
-      const [detail, trRes, hRes, tRes, info] = await Promise.all([
+      const [detail, trRes, hRes, tRes, info, cfg] = await Promise.all([
         api.evmTokenDetail(tokenAddress),
         api.evmTokenTrades(tokenAddress, 120).catch(() => ({ items: [] })),
         api.evmTokenHolders(tokenAddress, 60).catch(() => ({ items: [] })),
         api.evmTokenTraders(tokenAddress, traderSort, 60).catch(() => ({ items: [] })),
         api.devnetInfo().catch(() => null),
+        api.evmConfig().catch(() => null),
       ]);
       setToken(detail.token);
       setPools(detail.pools ?? []);
@@ -242,6 +261,15 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
       setHolders(hRes.items ?? []);
       setTraders(tRes.items ?? []);
       if (info) setDevnetInfo(info);
+      if (cfg) {
+        setEvmCfg(cfg);
+        if (cfg.wethAddress && cfg.wethAddress.toLowerCase() !== tokenAddress.toLowerCase()) {
+          api
+            .evmTokenDetail(cfg.wethAddress)
+            .then((w) => setWethPools(w.pools ?? []))
+            .catch(() => {});
+        }
+      }
     } catch {
       // keep previous state if transient error
     } finally {
@@ -253,27 +281,38 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
     void loadTokenData();
   }, [loadTokenData]);
 
-  useEffect(() => {
+  const refreshWalletBalances = useCallback(async () => {
     if (!walletAddress) {
-      setEvmUsdcBalance(0);
+      setNativeEthWei(0n);
+      setWethWei(0n);
+      setOnChainTokenWei(0n);
       return;
     }
-    let alive = true;
-    api
-      .corePortfolio(walletAddress)
-      .then((p) => {
-        if (alive) setEvmUsdcBalance(p?.evmTradingUsdc ?? 0);
-      })
-      .catch(() => {
-        if (alive) setEvmUsdcBalance(0);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [walletAddress]);
+    const rpc = evmCfg?.rpcUrl || devnetInfo?.rpcUrl || "https://evm-rpc.devnet.lighterevm.axiom.xyz";
+    const wethAddr = evmCfg?.wethAddress || "0x660000000000000000000000000000000000000c";
+    try {
+      const res = await readEvmWalletBalances(
+        rpc,
+        walletAddress,
+        wethAddr,
+        tokenAddress,
+        token?.decimals ?? 18,
+      );
+      setNativeEthWei(res.nativeEthWei);
+      setWethWei(res.wethWei);
+      setOnChainTokenWei(res.tokenWei);
+    } catch {
+      // keep previous balances on transient network error
+    }
+  }, [walletAddress, evmCfg?.rpcUrl, evmCfg?.wethAddress, devnetInfo?.rpcUrl, tokenAddress, token?.decimals]);
+
+  useEffect(() => {
+    void refreshWalletBalances();
+  }, [refreshWalletBalances]);
 
   useEffect(() => {
     setAmountPct(0);
+    setQuotedOut(0);
   }, [tokenAddress]);
 
   useEffect(() => {
@@ -506,38 +545,45 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
     window.setTimeout(() => setCopied(false), 1400);
   };
 
-  const handleTradeSubmit = () => {
-    if (!walletAddress) {
-      onConnectWallet();
-      return;
+  const wethAddress = evmCfg?.wethAddress || "0x660000000000000000000000000000000000000c";
+  const buyPairsPath = useMemo(
+    () => resolveBuyPairsPath(tokenAddress, wethAddress, pools, wethPools),
+    [tokenAddress, wethAddress, pools, wethPools],
+  );
+  const tokenDecimals = token?.decimals ?? 18;
+  const nativeEthBal = formatUnits(nativeEthWei, 18);
+  const wethBal = formatUnits(wethWei, 18);
+  const spendableEthForScrub = useMemo(() => {
+    const gasBuf = nativeEthBal > 0.001 ? 0.0005 : 0;
+    const usableNative = Math.max(0, nativeEthBal - gasBuf);
+    return usableNative + wethBal;
+  }, [nativeEthBal, wethBal]);
+
+  const ethUsdPrice = useMemo(() => {
+    const ethPerp = perps.find((p) => p.symbol.toUpperCase() === "ETH");
+    if (ethPerp && ethPerp.markPrice > 0) return ethPerp.markPrice;
+    const ethPool = pools.find((p) => p.token0Symbol === "WETH" || p.token1Symbol === "WETH");
+    if (ethPool) {
+      if (ethPool.token0Symbol === "WETH" && ethPool.price0Usd) return ethPool.price0Usd;
+      if (ethPool.token1Symbol === "WETH" && ethPool.price1Usd) return ethPool.price1Usd;
     }
-    const amt = Number(amountInput) || 0;
-    if (amt <= 0) {
-      onToast("Enter a positive amount", "err");
-      return;
-    }
-    if (pools.length === 0) {
-      onToast(`No active liquidity pool found for ${token?.symbol || "this token"} yet`, "err");
-      return;
-    }
-    onToast(
-      `EVM Devnet ${tradeSide === "BUY" ? "Buy" : "Sell"} router execution is coming online soon`,
-      "ok",
-    );
-  };
+    return 0;
+  }, [perps, pools]);
 
   const change24h = token?.change24hPct ?? 0;
   const livePriceUsd = token?.priceUsd ?? null;
   const formattedPrice = fmtCompactPrice(livePriceUsd);
-  const explorerBase = devnetInfo?.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz";
-  const faucetUrl = devnetInfo?.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz";
+  const explorerBase = evmCfg?.explorerUrl || devnetInfo?.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz";
+  const faucetUrl = evmCfg?.faucetUrl || devnetInfo?.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz";
   const sym = token?.symbol || shortTraderAddr(tokenAddress);
   const myTokenBalance = useMemo(() => {
+    const chainBal = formatUnits(onChainTokenWei, tokenDecimals);
+    if (chainBal > 0) return chainBal;
     if (!walletAddress) return 0;
     const low = walletAddress.toLowerCase();
     return holders.find((h) => h.address.toLowerCase() === low)?.balance ?? 0;
-  }, [walletAddress, holders]);
-  const maxOrderAsset = tradeSide === "BUY" ? evmUsdcBalance : myTokenBalance;
+  }, [onChainTokenWei, tokenDecimals, walletAddress, holders]);
+  const maxOrderAsset = tradeSide === "BUY" ? spendableEthForScrub : myTokenBalance;
 
   const handleAmountTextChange = useCallback(
     (next: string) => {
@@ -556,21 +602,112 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
     (pct: number) => {
       setAmountPct(pct);
       if (maxOrderAsset > 0) {
-        setAmountInput(formatScrubAmount(maxOrderAsset * (pct / 100), tradeSide === "BUY"));
+        setAmountInput(formatScrubAmount(maxOrderAsset * (pct / 100), false));
       } else {
         setAmountInput("0");
       }
     },
-    [maxOrderAsset, tradeSide],
+    [maxOrderAsset],
   );
 
   const parsedAmount = Math.max(0, Number(amountInput) || 0);
-  const estOutput =
-    livePriceUsd && livePriceUsd > 0 && parsedAmount > 0
+
+  // Live on-chain quote from LightFunSwapRouter whenever router & path are ready
+  useEffect(() => {
+    if (!evmCfg?.swapRouterContract || buyPairsPath.length === 0 || parsedAmount <= 0) {
+      setQuotedOut(0);
+      return;
+    }
+    let alive = true;
+    const tmr = window.setTimeout(() => {
+      const pairs = tradeSide === "BUY" ? buyPairsPath : [...buyPairsPath].reverse();
+      const tokenIn = tradeSide === "BUY" ? wethAddress : tokenAddress;
+      const inDecimals = tradeSide === "BUY" ? 18 : tokenDecimals;
+      const outDecimals = tradeSide === "BUY" ? tokenDecimals : 18;
+      const amtWei = parseUnits(amountInput, inDecimals);
+      if (amtWei <= 0n) {
+        if (alive) setQuotedOut(0);
+        return;
+      }
+      quoteRouterExactIn(evmCfg.rpcUrl, evmCfg.swapRouterContract, pairs, tokenIn, amtWei)
+        .then((outWei) => {
+          if (alive) setQuotedOut(formatUnits(outWei, outDecimals));
+        })
+        .catch(() => {
+          if (alive) setQuotedOut(0);
+        });
+    }, 180);
+    return () => {
+      alive = false;
+      window.clearTimeout(tmr);
+    };
+  }, [evmCfg?.rpcUrl, evmCfg?.swapRouterContract, buyPairsPath, tradeSide, amountInput, parsedAmount, wethAddress, tokenAddress, tokenDecimals]);
+
+  const fallbackEstOutput =
+    livePriceUsd && livePriceUsd > 0 && ethUsdPrice > 0 && parsedAmount > 0
       ? tradeSide === "BUY"
-        ? parsedAmount / livePriceUsd
-        : parsedAmount * livePriceUsd
+        ? (parsedAmount * ethUsdPrice) / livePriceUsd
+        : (parsedAmount * livePriceUsd) / ethUsdPrice
       : 0;
+  const estOutput = quotedOut > 0 ? quotedOut : fallbackEstOutput;
+
+  const handleTradeSubmit = async () => {
+    if (!walletAddress) {
+      onConnectWallet();
+      return;
+    }
+    if (parsedAmount <= 0) {
+      onToast("Enter a positive amount", "err");
+      return;
+    }
+    if (buyPairsPath.length === 0) {
+      onToast(`No active ETH liquidity pool found for ${sym} yet`, "err");
+      return;
+    }
+    if (!evmCfg?.swapRouterContract) {
+      onToast("Swap contract is being initialized — deploy router first", "err");
+      return;
+    }
+    setSwapBusy(true);
+    setSwapStatus("");
+    try {
+      let txHash: string;
+      if (tradeSide === "BUY") {
+        const totalWei = parseUnits(amountInput, 18);
+        txHash = await executeEvmBuy({
+          cfg: evmCfg,
+          walletAddress,
+          pairs: buyPairsPath,
+          tokenOut: tokenAddress,
+          totalEthWei: totalWei,
+          nativeEthWei,
+          wethWei,
+          onStatus: setSwapStatus,
+        });
+        onToast(`Bought ${sym} (${txHash.slice(0, 10)}...)`, "ok");
+      } else {
+        const sellWei = parseUnits(amountInput, tokenDecimals);
+        const clampedSellWei = onChainTokenWei > 0n && sellWei > onChainTokenWei ? onChainTokenWei : sellWei;
+        txHash = await executeEvmSell({
+          cfg: evmCfg,
+          walletAddress,
+          buyPairs: buyPairsPath,
+          tokenIn: tokenAddress,
+          amountInWei: clampedSellWei,
+          onStatus: setSwapStatus,
+        });
+        onToast(`Sold ${sym} for ETH (${txHash.slice(0, 10)}...)`, "ok");
+      }
+      setAmountPct(0);
+      void refreshWalletBalances();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Swap failed";
+      onToast(msg, "err");
+    } finally {
+      setSwapBusy(false);
+      setSwapStatus("");
+    }
+  };
 
   const fmtOhlcVal = (v: number) =>
     (activeMetric === "mcap" ? formatMcapAxis(v) : formatPriceAxis(v)) || "—";
@@ -1161,11 +1298,11 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
             </button>
           </div>
 
-          {/* Amount Input + Left Futuristic Tick-Bar % Scrubber */}
+          {/* Amount Input + Left Borderless Tick-Bar % Scrubber (native ETH default + silent WETH support) */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between font-mono text-[11px] text-[#7e8192]">
               <div className="flex items-center gap-1.5">
-                <span>{tradeSide === "BUY" ? "Amount (USDC)" : `Amount (${sym})`}</span>
+                <span>{tradeSide === "BUY" ? "Amount (ETH)" : `Amount (${sym})`}</span>
                 {amountPct > 0 && (
                   <span className="tabular-nums font-semibold text-[#e6e9f2]">
                     {amountPct}%
@@ -1178,12 +1315,16 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                   if (maxOrderAsset > 0) handleAmountPercentChange(100);
                 }}
                 className="tabular-nums hover:text-white transition-colors cursor-pointer"
-                title="Use 100% of available balance"
+                title={
+                  tradeSide === "BUY" && wethBal > 0
+                    ? `Native ${fmtEthCompact(nativeEthBal)} ETH + ${fmtEthCompact(wethBal)} WETH (used automatically)`
+                    : "Use 100% of available balance"
+                }
               >
                 Avail:{" "}
                 <strong className="text-white">
                   {tradeSide === "BUY"
-                    ? fmtPanelUsd(evmUsdcBalance)
+                    ? `${fmtEthCompact(nativeEthBal)} ETH`
                     : `${fmtNum(myTokenBalance, 4)} ${sym}`}
                 </strong>
               </button>
@@ -1194,7 +1335,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
               onValueChange={handleAmountTextChange}
               percent={amountPct}
               onPercentChange={handleAmountPercentChange}
-              unit={tradeSide === "BUY" ? "USDC" : sym}
+              unit={tradeSide === "BUY" ? "ETH" : sym}
               tone={tradeSide === "SELL" ? "sell" : "buy"}
             />
           </div>
@@ -1208,11 +1349,11 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
               </div>
               {estOutput > 0 && (
                 <div className="flex items-center justify-between text-[#7e8192]">
-                  <span>{tradeSide === "BUY" ? "Est. Receive" : "Est. Value"}</span>
+                  <span>Est. Receive</span>
                   <span className="text-white font-semibold">
                     {tradeSide === "BUY"
                       ? `${fmtNum(estOutput, 2)} ${sym}`
-                      : fmtUsd(estOutput, estOutput >= 1000)}
+                      : `${fmtEthCompact(estOutput)} ETH`}
                   </span>
                 </div>
               )}
@@ -1222,8 +1363,9 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
           {/* Primary Trade CTA */}
           <button
             type="button"
-            onClick={handleTradeSubmit}
-            className={`w-full h-11 rounded-[4px] font-mono text-[13px] font-bold tracking-[0.02em] cursor-pointer trade-cta-btn ${
+            disabled={swapBusy}
+            onClick={() => void handleTradeSubmit()}
+            className={`w-full h-11 rounded-[4px] font-mono text-[13px] font-bold tracking-[0.02em] cursor-pointer disabled:opacity-60 trade-cta-btn ${
               !walletAddress
                 ? "trade-cta-connect"
                 : tradeSide === "BUY"
@@ -1234,9 +1376,11 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
             <span className="relative z-10">
               {!walletAddress
                 ? "Connect Wallet"
-                : tradeSide === "BUY"
-                  ? `Buy ${sym}`
-                  : `Sell ${sym}`}
+                : swapBusy
+                  ? swapStatus || "Swapping..."
+                  : tradeSide === "BUY"
+                    ? `Buy ${sym}`
+                    : `Sell ${sym}`}
             </span>
           </button>
         </div>

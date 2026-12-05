@@ -749,6 +749,9 @@ export const App: React.FC = () => {
   }, [perps, spots]);
 
   const isLiveCore = health?.settlementMode !== "PAPER_SIM";
+  const needsEnableTrading = Boolean(
+    walletAddress && isLiveCore && !hasTelegramWebAppAuth() && !webSession?.readyToTrade,
+  );
 
   const refreshWebSession = useCallback((addr: string | null) => {
     if (!addr) {
@@ -1108,17 +1111,6 @@ export const App: React.FC = () => {
               + Launch Token
             </button>
 
-            {walletAddress && isLiveCore && !hasTelegramWebAppAuth() && !webSession?.readyToTrade && (
-              <button
-                type="button"
-                disabled={authorizingSession}
-                onClick={handleEnableTrading}
-                className="px-3 h-[34px] bg-[#3cffb2]/12 hover:bg-[#3cffb2]/20 border border-[#3cffb2]/45 text-[#3cffb2] text-[12px] font-semibold rounded-[3px] transition-[background-color,transform] duration-150 active:scale-[0.96] disabled:opacity-50 cursor-pointer shrink-0"
-              >
-                {authorizingSession ? "Signing..." : "Enable Trading"}
-              </button>
-            )}
-
             <button
               type="button"
               onClick={handleConnectWallet}
@@ -1166,6 +1158,9 @@ export const App: React.FC = () => {
               spots={spots}
               walletAddress={walletAddress}
               isLiveCore={isLiveCore}
+              needsEnableTrading={needsEnableTrading}
+              enablingTrading={authorizingSession}
+              onEnableTrading={handleEnableTrading}
               onSelectMarket={openCoreMarket}
               onSelectEvmToken={openEvmToken}
               onConnectWallet={handleConnectWallet}
@@ -1177,8 +1172,12 @@ export const App: React.FC = () => {
               launchId={selectedLaunchId}
               walletAddress={walletAddress}
               isLiveCore={isLiveCore}
+              needsEnableTrading={needsEnableTrading}
+              enablingTrading={authorizingSession}
+              onEnableTrading={handleEnableTrading}
               onConnectWallet={handleConnectWallet}
               onOpenBridge={() => setBridgeOpen(true)}
+              onOpenEvmToken={openEvmToken}
               onBack={() => goHome()}
               onToast={showToast}
             />

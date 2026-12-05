@@ -640,6 +640,9 @@ func (e *Engine) PrepareWebBuy(ctx context.Context, verifiedWebAddr, launchID, t
 	if err != nil || l == nil {
 		return nil, errors.New("launch not found")
 	}
+	if l.MigrationStatus == "MIGRATING" || l.MigrationStatus == "MIGRATED" {
+		return nil, errors.New("token has migrated to Lighter EVM — trade it in the EVM terminal")
+	}
 	if l.MasterAccountIndex <= 0 {
 		return nil, errors.New("launch does not have an active Lighter Core Master vault")
 	}
