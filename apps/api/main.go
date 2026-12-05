@@ -48,6 +48,7 @@ func main() {
 	candles.Start(ctx, cfg.EnableBackfill)
 
 	eng := NewEngine(cfg, db, lighter, hub)
+	stream.SetAccountUpdateHook(eng.HandleWSAccountUpdate)
 	eng.SeedInitialEcosystem()
 	eng.vaults.Start(ctx)
 	eng.StartCycleLoop(ctx)

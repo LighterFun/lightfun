@@ -40,6 +40,7 @@ export interface LighterPerpMarket {
   maxLeverage: number;
   takerFeeBps: number;
   makerFeeBps: number;
+  minBaseAmount?: number;
   minQuoteAmount: number;
   sizeDecimals: number;
   priceDecimals: number;
@@ -67,6 +68,8 @@ export interface LighterSpotMarket {
   dailyLow?: number;
   sizeDecimals: number;
   priceDecimals: number;
+  minBaseAmount?: number;
+  minQuoteAmount?: number;
   venue?: RewardVenue;
   minTransferAmount?: number;
   updatedAt?: number;

@@ -930,6 +930,7 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		rawTopics := strings.TrimSpace(r.URL.Query().Get("topics"))
 		var topics []string
 		var watchedIDs []int
+		var watchedWallets []string
 		if rawTopics != "" {
 			for _, t := range strings.Split(rawTopics, ",") {
 				t = strings.TrimSpace(strings.ToLower(t))
@@ -941,19 +942,57 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 					if mid, err := strconv.Atoi(strings.TrimPrefix(t, "market:")); err == nil && mid >= 0 {
 						watchedIDs = append(watchedIDs, mid)
 					}
+				} else if strings.HasPrefix(t, "wallet:") {
+					addr := strings.TrimPrefix(t, "wallet:")
+					if evmAddrRe.MatchString(addr) {
+						watchedWallets = append(watchedWallets, addr)
+					}
 				}
 			}
 		}
 
-		// Activate upstream Lighter WebSocket channels on-demand for any subscribed market:{id}
+		// Activate upstream Lighter WebSocket channels on-demand for any subscribed market:{id} and wallet:{addr}
+		var relMu sync.Mutex
 		var releases []func()
+		streamClosed := false
+		addRelease := func(fn func()) {
+			if fn == nil {
+				return
+			}
+			relMu.Lock()
+			if streamClosed {
+				relMu.Unlock()
+				fn()
+				return
+			}
+			releases = append(releases, fn)
+			relMu.Unlock()
+		}
 		if lighter.stream != nil {
 			for _, mid := range watchedIDs {
-				releases = append(releases, lighter.stream.WatchMarket(mid))
+				addRelease(lighter.stream.WatchMarket(mid))
+			}
+			for _, wAddr := range watchedWallets {
+				addr := wAddr
+				if cached, ok := lighter.GetCachedCoreAccount(addr); ok && cached.Found && cached.AccountIndex > 0 {
+					addRelease(lighter.stream.WatchAccount(addr, cached.AccountIndex))
+				} else {
+					go func() {
+						snap := lighter.FetchCoreAccount(r.Context(), addr)
+						if snap.Found && snap.AccountIndex > 0 {
+							addRelease(lighter.stream.WatchAccount(addr, snap.AccountIndex))
+						}
+					}()
+				}
 			}
 		}
 		defer func() {
-			for _, rel := range releases {
+			relMu.Lock()
+			streamClosed = true
+			toRelease := releases
+			releases = nil
+			relMu.Unlock()
+			for _, rel := range toRelease {
 				rel()
 			}
 		}()

@@ -71,6 +71,7 @@ const PCT_PRESETS = [25, 50, 75, 100] as const;
 interface BridgeModalProps {
   open: boolean;
   walletAddress: string | null;
+  initialSession?: WebSessionStatus | null;
   isLiveCore?: boolean;
   onClose: () => void;
   onConnectWallet: () => void;
@@ -80,6 +81,7 @@ interface BridgeModalProps {
 export const BridgeModal: React.FC<BridgeModalProps> = ({
   open,
   walletAddress,
+  initialSession = null,
   isLiveCore = true,
   onClose,
   onConnectWallet,
@@ -90,7 +92,8 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
   const [selectedChain, setSelectedChain] = useState("42161");
   const [amount, setAmount] = useState("100");
   const [intent, setIntent] = useState<DepositIntentResult | null>(null);
-  const [sessionStatus, setSessionStatus] = useState<WebSessionStatus | null>(null);
+  const [sessionStatus, setSessionStatus] = useState<WebSessionStatus | null>(initialSession);
+  const [loadingSession, setLoadingSession] = useState(false);
   const [routeDir, setRouteDir] = useState<"PS" | "SP">("PS");
   const [withdrawRoute, setWithdrawRoute] = useState<"PERPS" | "SPOT">("PERPS");
   const [busy, setBusy] = useState(false);
@@ -109,6 +112,10 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
       })
       .catch(() => {});
     if (walletAddress) {
+      if (initialSession && initialSession.address.toLowerCase() === walletAddress.toLowerCase()) {
+        setSessionStatus((prev) => prev ?? initialSession);
+      }
+      setLoadingSession(true);
       api
         .webSessionStatus(walletAddress)
         .then((st) => {
@@ -117,9 +124,11 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
             setWithdrawRoute("SPOT");
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => setLoadingSession(false));
     } else {
       setSessionStatus(null);
+      setLoadingSession(false);
     }
   };
 
@@ -301,7 +310,11 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
               )}
             </div>
             <div className="text-white font-semibold mt-0.5 tabular-nums">
-              {walletAddress ? fmtUsd(perpsAvail) : "—"}
+              {!walletAddress
+                ? "—"
+                : loadingSession && !sessionStatus
+                  ? "…"
+                  : fmtUsd(perpsAvail)}
               {sessionStatus?.accountFound && (
                 <span className="text-[#7e8192] font-normal ml-1.5">
                   (Total {fmtUsd(sessionStatus.totalAssetValue)})
@@ -312,8 +325,12 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
           <div>
             <div className="text-[#6d7184]">Lighter Spot USDC</div>
             <div className="text-white font-semibold mt-0.5 tabular-nums">
-              {walletAddress ? fmtUsd(spotAvail) : "—"}
-              {walletAddress && sessionStatus && !sessionStatus.accountFound && (
+              {!walletAddress
+                ? "—"
+                : loadingSession && !sessionStatus
+                  ? "…"
+                  : fmtUsd(spotAvail)}
+              {walletAddress && !loadingSession && sessionStatus && !sessionStatus.accountFound && (
                 <span className="text-[#f5c95c] font-normal ml-1.5">Unfunded</span>
               )}
               {isUnified && spotAvail <= 0.01 && perpsAvail > 0 && (

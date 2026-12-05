@@ -124,6 +124,7 @@ type CoreOnChainPosition struct {
 	AllocatedMargin   float64 `json:"allocatedMargin"`
 	InitialMarginFrac float64 `json:"initialMarginFrac"`
 	Leverage          float64 `json:"leverage"`
+	MarginMode        int     `json:"marginMode"` // 0 = Cross, 1 = Isolated
 }
 
 type CoreAccountSnapshot struct {
@@ -147,8 +148,9 @@ type EvmOnChainBalance struct {
 }
 
 type coreAccCacheEntry struct {
-	ts   time.Time
-	snap CoreAccountSnapshot
+	ts     time.Time
+	wsLive bool
+	snap   CoreAccountSnapshot
 }
 
 type evmBalCacheEntry struct {
@@ -182,6 +184,7 @@ type LighterClient struct {
 
 	acctMu      sync.RWMutex
 	coreCache   map[string]coreAccCacheEntry
+	acctByIndex map[int64]string // accountIndex -> lowercase L1 address
 	evmBalCache map[string]evmBalCacheEntry
 
 	rpcMu        sync.Mutex
@@ -210,6 +213,7 @@ func NewLighterClient(cfg Config) *LighterClient {
 		source:      "FALLBACK_SNAPSHOT",
 		candleCache: make(map[string]candleCacheEntry),
 		coreCache:   make(map[string]coreAccCacheEntry),
+		acctByIndex: make(map[int64]string),
 		evmBalCache: make(map[string]evmBalCacheEntry),
 	}
 	c.rebuildIndexesLocked()
@@ -274,6 +278,7 @@ type rawOrderBookDetail struct {
 	Status       string    `json:"status"`
 	TakerFee     flexFloat `json:"taker_fee"`
 	MakerFee     flexFloat `json:"maker_fee"`
+	MinBase      flexFloat `json:"min_base_amount"`
 	MinQuote     flexFloat `json:"min_quote_amount"`
 	SizeDec      int       `json:"size_decimals"`
 	PriceDec     int       `json:"price_decimals"`
@@ -432,6 +437,7 @@ func (c *LighterClient) SyncOnce(ctx context.Context) {
 			MaxLeverage:      maxLev,
 			TakerFeeBps:      int(math.Round(float64(m.TakerFee) * 100)),
 			MakerFeeBps:      int(math.Round(float64(m.MakerFee) * 100)),
+			MinBaseAmount:    float64(m.MinBase),
 			MinQuoteAmount:   minQ,
 			SizeDecimals:     m.SizeDec,
 			PriceDecimals:    m.PriceDec,
@@ -462,6 +468,8 @@ func (c *LighterClient) SyncOnce(ctx context.Context) {
 			DailyQuoteVolume:  float64(m.DailyVol),
 			SizeDecimals:      m.SizeDec,
 			PriceDecimals:     m.PriceDec,
+			MinBaseAmount:     float64(m.MinBase),
+			MinQuoteAmount:    float64(m.MinQuote),
 			Venue:             "LIGHTER_CORE",
 			MinTransferAmount: minTxBySym[strings.ToUpper(base)],
 			UpdatedAt:         nowMs,
@@ -1237,6 +1245,7 @@ func (c *LighterClient) getJSON(ctx context.Context, url string, dst any) error 
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "LightFun/1.0")
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -1248,58 +1257,229 @@ func (c *LighterClient) getJSON(ctx context.Context, url string, dst any) error 
 	return json.NewDecoder(resp.Body).Decode(dst)
 }
 
-// FetchCoreAccount queries Lighter Core API (devnet + mainnet fallback) for live account balances.
+// FetchCoreAccount returns the live Lighter Core account snapshot from hot RAM (WS-synced)
+// or fetches fresh from Lighter Mainnet REST on cold/stale reads.
 func (c *LighterClient) FetchCoreAccount(ctx context.Context, address string) CoreAccountSnapshot {
+	return c.fetchCoreAccount(ctx, address, false)
+}
+
+// FetchCoreAccountFresh bypasses the RAM cache and fetches directly from Lighter Mainnet REST.
+// On transient upstream errors it preserves the last-known-good snapshot rather than zeroing balances.
+func (c *LighterClient) FetchCoreAccountFresh(ctx context.Context, address string) CoreAccountSnapshot {
+	return c.fetchCoreAccount(ctx, address, true)
+}
+
+func (c *LighterClient) GetCachedCoreAccount(address string) (CoreAccountSnapshot, bool) {
+	key := strings.ToLower(strings.TrimSpace(address))
+	c.acctMu.RLock()
+	ent, ok := c.coreCache[key]
+	c.acctMu.RUnlock()
+	if !ok {
+		return CoreAccountSnapshot{}, false
+	}
+	return ent.snap, true
+}
+
+func (c *LighterClient) GetCachedEvmBalance(address string) EvmOnChainBalance {
+	key := strings.ToLower(strings.TrimSpace(address))
+	c.acctMu.RLock()
+	ent, ok := c.evmBalCache[key]
+	c.acctMu.RUnlock()
+	if !ok {
+		return EvmOnChainBalance{}
+	}
+	return ent.bal
+}
+
+func (c *LighterClient) RegisterAccountAddress(address string, accountIndex int64) {
+	if accountIndex <= 0 || !evmAddrRe.MatchString(address) {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(address))
+	c.acctMu.Lock()
+	c.acctByIndex[accountIndex] = key
+	c.acctMu.Unlock()
+}
+
+func (c *LighterClient) fetchCoreAccount(ctx context.Context, address string, forceFresh bool) CoreAccountSnapshot {
 	if !evmAddrRe.MatchString(address) {
 		return CoreAccountSnapshot{}
 	}
 	key := strings.ToLower(address)
+	var prevEntry coreAccCacheEntry
+	hasPrev := false
+
 	c.acctMu.RLock()
-	if ent, ok := c.coreCache[key]; ok && time.Since(ent.ts) < 6*time.Second {
-		c.acctMu.RUnlock()
-		return ent.snap
+	if ent, ok := c.coreCache[key]; ok {
+		prevEntry = ent
+		hasPrev = true
+		if !forceFresh {
+			ttl := 6 * time.Second
+			if ent.wsLive && c.stream != nil && c.stream.Connected() && c.stream.IsAccountWatched(ent.snap.AccountIndex) {
+				ttl = 45 * time.Second
+			}
+			if !ent.snap.Found {
+				// Short negative TTL so newly funded accounts appear quickly
+				ttl = 3 * time.Second
+			}
+			if time.Since(ent.ts) < ttl {
+				c.acctMu.RUnlock()
+				return ent.snap
+			}
+		}
 	}
 	c.acctMu.RUnlock()
 
-	tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	tctx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	defer cancel()
 
-	var devSnap, mainSnap CoreAccountSnapshot
-	var wg sync.WaitGroup
-	if c.cfg.CoreDevnetAPIBase != "" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			devSnap = c.fetchCoreAccountFrom(tctx, c.cfg.CoreDevnetAPIBase, "DEVNET_CORE", address)
-		}()
+	baseURL := c.cfg.LighterAPIBase
+	source := "MAINNET_CORE"
+	if baseURL == "" && c.cfg.CoreDevnetAPIBase != "" {
+		baseURL = c.cfg.CoreDevnetAPIBase
+		source = "DEVNET_CORE"
 	}
-	if c.cfg.LighterAPIBase != "" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			mainSnap = c.fetchCoreAccountFrom(tctx, c.cfg.LighterAPIBase, "MAINNET_CORE", address)
-		}()
+	if baseURL == "" {
+		if hasPrev {
+			return prevEntry.snap
+		}
+		return CoreAccountSnapshot{Source: "NOT_REGISTERED"}
 	}
-	wg.Wait()
+
+	url := fmt.Sprintf("%s/api/v1/account?by=l1_address&value=%s", baseURL, toEIP55Address(address))
+	list, err := c.fetchAllCoreAccountsURLWithErr(tctx, url, source)
+	if err != nil {
+		// Transient upstream failure (timeout, 429, 5xx): NEVER poison cache with NOT_REGISTERED ($0.00)!
+		if hasPrev && prevEntry.snap.Found {
+			return prevEntry.snap
+		}
+		return CoreAccountSnapshot{Source: "UNAVAILABLE"}
+	}
 
 	snap := CoreAccountSnapshot{Source: "NOT_REGISTERED"}
-	switch {
-	case mainSnap.Found && (mainSnap.TotalAssetValue > 0 || !devSnap.Found):
-		snap = mainSnap
-	case devSnap.Found:
-		snap = devSnap
+	if len(list) > 0 {
+		snap = list[0]
 	}
 
 	c.acctMu.Lock()
-	c.coreCache[key] = coreAccCacheEntry{ts: time.Now(), snap: snap}
+	wsLive := hasPrev && prevEntry.wsLive
+	c.coreCache[key] = coreAccCacheEntry{ts: time.Now(), wsLive: wsLive, snap: snap}
+	if snap.Found && snap.AccountIndex > 0 {
+		c.acctByIndex[snap.AccountIndex] = key
+	}
 	c.acctMu.Unlock()
 	return snap
+}
+
+// ApplyWSAccountAll merges a live Lighter WS account_all:{index} frame into hot RAM in O(1).
+func (c *LighterClient) ApplyWSAccountAll(
+	accountIndex int64,
+	positions []CoreOnChainPosition,
+	assets []CoreSpotAsset,
+) (string, bool) {
+	if accountIndex <= 0 {
+		return "", false
+	}
+	c.acctMu.Lock()
+	defer c.acctMu.Unlock()
+
+	key, ok := c.acctByIndex[accountIndex]
+	if !ok || key == "" {
+		return "", false
+	}
+	ent, hasEnt := c.coreCache[key]
+	snap := ent.snap
+	if !hasEnt || !snap.Found {
+		snap = CoreAccountSnapshot{
+			Found:        true,
+			Source:       "MAINNET_CORE",
+			AccountIndex: accountIndex,
+		}
+	}
+
+	changed := len(snap.Positions) != len(positions)
+	if !changed {
+		oldByMkt := make(map[int]CoreOnChainPosition, len(snap.Positions))
+		for _, p := range snap.Positions {
+			oldByMkt[p.MarketID] = p
+		}
+		for _, np := range positions {
+			op, exists := oldByMkt[np.MarketID]
+			if !exists || op.Side != np.Side ||
+				math.Abs(op.SizeBase-np.SizeBase) > 1e-8 ||
+				math.Abs(op.AvgEntryPrice-np.AvgEntryPrice) > 1e-8 ||
+				math.Abs(op.Leverage-np.Leverage) > 0.01 {
+				changed = true
+				break
+			}
+		}
+	}
+
+	snap.Found = true
+	snap.Source = "MAINNET_CORE"
+	snap.AccountIndex = accountIndex
+	snap.Positions = positions
+	snap.OpenPerpsCount = len(positions)
+	if assets != nil {
+		snap.SpotAssets = assets
+	}
+	c.coreCache[key] = coreAccCacheEntry{ts: time.Now(), wsLive: true, snap: snap}
+	return key, changed
+}
+
+// ApplyWSUserStats merges a live Lighter WS user_stats:{index} frame into hot RAM in O(1).
+func (c *LighterClient) ApplyWSUserStats(
+	accountIndex int64,
+	available, collateral, totalAssetValue float64,
+	tradingMode int,
+	hasTradingMode bool,
+) (string, bool) {
+	if accountIndex <= 0 {
+		return "", false
+	}
+	c.acctMu.Lock()
+	defer c.acctMu.Unlock()
+
+	key, ok := c.acctByIndex[accountIndex]
+	if !ok || key == "" {
+		return "", false
+	}
+	ent, hasEnt := c.coreCache[key]
+	snap := ent.snap
+	if !hasEnt || !snap.Found {
+		snap = CoreAccountSnapshot{
+			Found:        true,
+			Source:       "MAINNET_CORE",
+			AccountIndex: accountIndex,
+		}
+	}
+
+	changed := math.Abs(snap.AvailableUsdc-available) > 0.005 ||
+		math.Abs(snap.CollateralUsdc-collateral) > 0.005 ||
+		(hasTradingMode && snap.AccountTradingMode != tradingMode)
+
+	snap.Found = true
+	snap.Source = "MAINNET_CORE"
+	snap.AccountIndex = accountIndex
+	snap.AvailableUsdc = available
+	snap.CollateralUsdc = collateral
+	snap.TotalAssetValue = totalAssetValue
+	if hasTradingMode {
+		snap.AccountTradingMode = tradingMode
+	}
+	c.coreCache[key] = coreAccCacheEntry{ts: time.Now(), wsLive: true, snap: snap}
+	return key, changed
 }
 
 func (c *LighterClient) InvalidateCoreAccountCache(address string) {
 	key := strings.ToLower(strings.TrimSpace(address))
 	c.acctMu.Lock()
-	delete(c.coreCache, key)
+	if ent, ok := c.coreCache[key]; ok {
+		// Mark stale rather than deleting so a transient error still has last-known-good fallback
+		ent.ts = time.Time{}
+		ent.wsLive = false
+		c.coreCache[key] = ent
+	}
 	delete(c.evmBalCache, key)
 	c.acctMu.Unlock()
 }
@@ -1341,16 +1521,22 @@ func (c *LighterClient) fetchCoreAccountURL(ctx context.Context, url, source str
 }
 
 func (c *LighterClient) fetchAllCoreAccountsURL(ctx context.Context, url, source string) []CoreAccountSnapshot {
+	list, _ := c.fetchAllCoreAccountsURLWithErr(ctx, url, source)
+	return list
+}
+
+func (c *LighterClient) fetchAllCoreAccountsURLWithErr(ctx context.Context, url, source string) ([]CoreAccountSnapshot, error) {
 	var raw struct {
-		Code     int `json:"code"`
+		Code     int    `json:"code"`
+		Message  string `json:"message"`
 		Accounts []struct {
 			AccountIndex       int64     `json:"account_index"`
 			AccountTradingMode int       `json:"account_trading_mode"`
 			AvailableBalance   flexFloat `json:"available_balance"`
-			Collateral        flexFloat `json:"collateral"`
-			TotalAssetValue   flexFloat `json:"total_asset_value"`
-			PendingOrderCount int       `json:"pending_order_count"`
-			Positions         []struct {
+			Collateral         flexFloat `json:"collateral"`
+			TotalAssetValue    flexFloat `json:"total_asset_value"`
+			PendingOrderCount  int       `json:"pending_order_count"`
+			Positions          []struct {
 				MarketID              int       `json:"market_id"`
 				Symbol                string    `json:"symbol"`
 				InitialMarginFraction flexFloat `json:"initial_margin_fraction"`
@@ -1362,6 +1548,7 @@ func (c *LighterClient) fetchAllCoreAccountsURL(ctx context.Context, url, source
 				RealizedPnl           flexFloat `json:"realized_pnl"`
 				LiquidationPrice      flexFloat `json:"liquidation_price"`
 				AllocatedMargin       flexFloat `json:"allocated_margin"`
+				MarginMode            int       `json:"margin_mode"`
 			} `json:"positions"`
 			Assets []struct {
 				Symbol        string    `json:"symbol"`
@@ -1372,8 +1559,35 @@ func (c *LighterClient) fetchAllCoreAccountsURL(ctx context.Context, url, source
 			} `json:"assets"`
 		} `json:"accounts"`
 	}
-	if err := c.getJSON(ctx, url, &raw); err != nil || len(raw.Accounts) == 0 {
-		return nil
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "LightFun/1.0")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	decErr := json.NewDecoder(resp.Body).Decode(&raw)
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotFound {
+		// Lighter returns HTTP 400 {"code":21100,"message":"account not found"} for genuinely unfunded addresses.
+		lowMsg := strings.ToLower(raw.Message)
+		if raw.Code == 21100 || strings.Contains(lowMsg, "not found") || resp.StatusCode == http.StatusNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, raw.Message)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if decErr != nil {
+		return nil, decErr
+	}
+	if len(raw.Accounts) == 0 {
+		return nil, nil
 	}
 	out := make([]CoreAccountSnapshot, 0, len(raw.Accounts))
 	for _, acc := range raw.Accounts {
@@ -1420,6 +1634,7 @@ func (c *LighterClient) fetchAllCoreAccountsURL(ctx context.Context, url, source
 				AllocatedMargin:   float64(p.AllocatedMargin),
 				InitialMarginFrac: imf,
 				Leverage:          lev,
+				MarginMode:        p.MarginMode,
 			})
 		}
 		out = append(out, CoreAccountSnapshot{
@@ -1428,15 +1643,15 @@ func (c *LighterClient) fetchAllCoreAccountsURL(ctx context.Context, url, source
 			AccountIndex:       acc.AccountIndex,
 			AccountTradingMode: acc.AccountTradingMode,
 			AvailableUsdc:      float64(acc.AvailableBalance),
-			CollateralUsdc:  float64(acc.Collateral),
-			TotalAssetValue: float64(acc.TotalAssetValue),
-			OpenPerpsCount:  len(positions),
-			PendingOrders:   acc.PendingOrderCount,
-			SpotAssets:      assets,
-			Positions:       positions,
+			CollateralUsdc:     float64(acc.Collateral),
+			TotalAssetValue:    float64(acc.TotalAssetValue),
+			OpenPerpsCount:     len(positions),
+			PendingOrders:      acc.PendingOrderCount,
+			SpotAssets:         assets,
+			Positions:          positions,
 		})
 	}
-	return out
+	return out, nil
 }
 
 // FetchEvmOnChainBalances queries Lighter EVM RPC for live native ETH and wUSDC ERC20 balances.

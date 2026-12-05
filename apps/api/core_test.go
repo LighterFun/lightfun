@@ -1003,3 +1003,79 @@ func TestCandleStoreHistoricalBackfillNeverPoisonsHotCache(t *testing.T) {
 		t.Fatalf("expected stale 1m head to be picked first, got found=%v mid=%d tf=%s", found, mid, tf)
 	}
 }
+
+func TestMinQuote1xSafeRoundingAndWSAccountSync(t *testing.T) {
+	// 1. $10 margin @ 1x on LIT ($2.053 ask, $2.0526 mark, min_quote=$10, size_dec=2)
+	// Old math.Round gave 4.87 LIT -> 4.87 * 2.0526 = $9.996 < $10.00 (rejected!).
+	scaled := computeSafeScaledBase(10.0/2.053, 2.053, 2.0526, 10.0, 1.0, 1.0, 29.95, "PERP", false, 2)
+	actualLit := float64(scaled) / 100.0
+	if actualLit*2.0526 < 10.00 {
+		t.Fatalf("expected $10 @ 1x on LIT to safely exceed $10.00 min_quote_amount, got %.2f LIT ($%.4f)", actualLit, actualLit*2.0526)
+	}
+
+	// 2. Real-time WS account_all + user_stats updates hot RAM cache immediately & triggers PORTFOLIO_UPDATE SSE
+	var upstreamFail atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if upstreamFail.Load() {
+			http.Error(w, "upstream overloaded", http.StatusTooManyRequests)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 200,
+			"accounts": []map[string]any{{
+				"account_index":        774404,
+				"account_trading_mode": 1,
+				"available_balance":    "29.95",
+				"collateral":           "29.95",
+				"total_asset_value":    "29.95",
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := Config{LighterAPIBase: srv.URL}
+	lighter := NewLighterClient(cfg)
+	hub := NewEventHub()
+	stream := NewLighterStream("wss://unused", lighter, nil, hub)
+	lighter.AttachRealtime(nil, stream)
+
+	addr := "0x3e737A0d3a59D15a104195877492043DfF6e19B5"
+	snap := lighter.FetchCoreAccount(context.Background(), addr)
+	if !snap.Found || snap.AccountIndex != 774404 || snap.AvailableUsdc != 29.95 {
+		t.Fatalf("unexpected initial account snapshot: %+v", snap)
+	}
+
+	// Transient 429 must NEVER poison cache with NOT_REGISTERED ($0.00)
+	upstreamFail.Store(true)
+	snapRetry := lighter.FetchCoreAccountFresh(context.Background(), addr)
+	if !snapRetry.Found || snapRetry.AvailableUsdc != 29.95 {
+		t.Fatalf("expected last-known-good snapshot preserved on transient 429, got %+v", snapRetry)
+	}
+
+	// Live WS account_all + user_stats frames update positions and available balance in RAM in O(1)
+	acctAllFrame := []byte(`{
+		"type":"update/account_all",
+		"channel":"account_all:774404",
+		"positions":{
+			"120":{"market_id":120,"symbol":"LIT","initial_margin_fraction":"20.00","sign":1,"position":"24.35","avg_entry_price":"2.0526","position_value":"49.88","unrealized_pnl":"-0.09","liquidation_price":"0.9347","margin_mode":0}
+		},
+		"assets":{
+			"3":{"symbol":"USDC","asset_id":3,"balance":"0","locked_balance":"0","margin_balance":"29.95"}
+		}
+	}`)
+	userStatsFrame := []byte(`{
+		"type":"update/user_stats",
+		"channel":"user_stats:774404",
+		"stats":{"collateral":"29.95","portfolio_value":"29.86","available_balance":"19.87","account_trading_mode":1}
+	}`)
+	stream.handleFrame(acctAllFrame)
+	stream.handleFrame(userStatsFrame)
+
+	cached, ok := lighter.GetCachedCoreAccount(addr)
+	if !ok || len(cached.Positions) != 1 || cached.Positions[0].Symbol != "LIT" || cached.Positions[0].SizeBase != 24.35 {
+		t.Fatalf("expected WS account_all position in RAM, got ok=%v snap=%+v", ok, cached)
+	}
+	if cached.AvailableUsdc != 19.87 || cached.TotalAssetValue != 29.86 {
+		t.Fatalf("expected WS user_stats balances in RAM, got avail=%.2f total=%.2f", cached.AvailableUsdc, cached.TotalAssetValue)
+	}
+}

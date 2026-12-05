@@ -61,6 +61,7 @@ type LighterPerpMarket struct {
 	MaxLeverage      int     `json:"maxLeverage"`
 	TakerFeeBps      int     `json:"takerFeeBps"`
 	MakerFeeBps      int     `json:"makerFeeBps"`
+	MinBaseAmount    float64 `json:"minBaseAmount,omitempty"`
 	MinQuoteAmount   float64 `json:"minQuoteAmount"`
 	SizeDecimals     int     `json:"sizeDecimals"`
 	PriceDecimals    int     `json:"priceDecimals"`
@@ -86,6 +87,8 @@ type LighterSpotMarket struct {
 	DailyLow          float64 `json:"dailyLow,omitempty"`
 	SizeDecimals      int     `json:"sizeDecimals"`
 	PriceDecimals     int     `json:"priceDecimals"`
+	MinBaseAmount     float64 `json:"minBaseAmount,omitempty"`
+	MinQuoteAmount    float64 `json:"minQuoteAmount,omitempty"`
 	Venue             string  `json:"venue"`
 	MinTransferAmount float64 `json:"minTransferAmount"`
 	UpdatedAt         int64   `json:"updatedAt,omitempty"`

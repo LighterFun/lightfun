@@ -40,10 +40,26 @@ type watchedMarket struct {
 	subscribed bool
 }
 
+type watchedAccount struct {
+	address    string
+	refs       int
+	unwatchTmr *time.Timer
+	lastPubAt  time.Time
+}
+
+type wsAccountFill struct {
+	TxHash    string
+	MarketID  int
+	Price     float64
+	SizeBase  float64
+	UsdAmount float64
+}
+
 // LighterStream maintains a single shared upstream WebSocket to Lighter Mainnet:
-// - Always subscribed to `market_stats/all` (live prices, OI, funding, 24h stats for all 260 markets)
-// - Ref-counted on-demand `order_book/{id}` + `trade/{id}` subscriptions activated instantly when any
-//   Web SSE client or Telegram card opens a market, and released after a grace window.
+// - Always subscribed to `market_stats/all` & `spot_market_stats/all`
+// - Ref-counted on-demand `order_book/{id}` + `trade/{id}` subscriptions
+// - Ref-counted on-demand `account_all/{accountIndex}` + `user_stats/{accountIndex}` subscriptions
+//   so connected wallets get instant push positions, balances, fills, and chart lines.
 type LighterStream struct {
 	wsURL   string
 	lighter *LighterClient
@@ -55,11 +71,14 @@ type LighterStream struct {
 
 	wakeCh chan struct{}
 
-	mu         sync.RWMutex
-	watched    map[int]*watchedMarket
-	books      map[int]*bookState
-	trades     map[int][]MarketTrade
-	dirtyStats map[int]bool
+	mu              sync.RWMutex
+	watched         map[int]*watchedMarket
+	watchedAccounts map[int64]*watchedAccount
+	acctWaiters     map[int64][]chan struct{}
+	onAccountUpdate func(address string, accountIndex int64, fills []wsAccountFill)
+	books           map[int]*bookState
+	trades          map[int][]MarketTrade
+	dirtyStats      map[int]bool
 }
 
 func NewLighterStream(wsURL string, lighter *LighterClient, candles *CandleStore, hub *EventHub) *LighterStream {
@@ -67,15 +86,139 @@ func NewLighterStream(wsURL string, lighter *LighterClient, candles *CandleStore
 		wsURL = "wss://mainnet.zklighter.elliot.ai/stream"
 	}
 	return &LighterStream{
-		wsURL:      wsURL,
-		lighter:    lighter,
-		candles:    candles,
-		hub:        hub,
-		wakeCh:     make(chan struct{}, 1),
-		watched:    make(map[int]*watchedMarket),
-		books:      make(map[int]*bookState),
-		trades:     make(map[int][]MarketTrade),
-		dirtyStats: make(map[int]bool),
+		wsURL:           wsURL,
+		lighter:         lighter,
+		candles:         candles,
+		hub:             hub,
+		wakeCh:          make(chan struct{}, 1),
+		watched:         make(map[int]*watchedMarket),
+		watchedAccounts: make(map[int64]*watchedAccount),
+		acctWaiters:     make(map[int64][]chan struct{}),
+		books:           make(map[int]*bookState),
+		trades:          make(map[int][]MarketTrade),
+		dirtyStats:      make(map[int]bool),
+	}
+}
+
+func (s *LighterStream) SetAccountUpdateHook(fn func(address string, accountIndex int64, fills []wsAccountFill)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onAccountUpdate = fn
+	s.mu.Unlock()
+}
+
+func (s *LighterStream) IsAccountWatched(accountIndex int64) bool {
+	if s == nil || accountIndex <= 0 {
+		return false
+	}
+	s.mu.RLock()
+	_, ok := s.watchedAccounts[accountIndex]
+	s.mu.RUnlock()
+	return ok
+}
+
+// WatchAccount increments the ref-count for an account's live account_all + user_stats WS channels.
+func (s *LighterStream) WatchAccount(address string, accountIndex int64) func() {
+	if s == nil || accountIndex <= 0 || !evmAddrRe.MatchString(address) {
+		return func() {}
+	}
+	low := strings.ToLower(strings.TrimSpace(address))
+	if s.lighter != nil {
+		s.lighter.RegisterAccountAddress(low, accountIndex)
+	}
+
+	s.mu.Lock()
+	wa, ok := s.watchedAccounts[accountIndex]
+	if !ok {
+		wa = &watchedAccount{address: low}
+		s.watchedAccounts[accountIndex] = wa
+	} else if wa.address == "" {
+		wa.address = low
+	}
+	if wa.unwatchTmr != nil {
+		wa.unwatchTmr.Stop()
+		wa.unwatchTmr = nil
+	}
+	wa.refs++
+	needWake := wa.refs == 1
+	s.mu.Unlock()
+
+	if needWake {
+		s.signalWake()
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			cur, exists := s.watchedAccounts[accountIndex]
+			if !exists {
+				s.mu.Unlock()
+				return
+			}
+			cur.refs--
+			if cur.refs <= 0 {
+				cur.refs = 0
+				cur.unwatchTmr = time.AfterFunc(wsUnwatchGrace, func() {
+					s.mu.Lock()
+					w2, ok2 := s.watchedAccounts[accountIndex]
+					if ok2 && w2.refs <= 0 {
+						delete(s.watchedAccounts, accountIndex)
+						s.mu.Unlock()
+						s.signalWake()
+						return
+					}
+					s.mu.Unlock()
+				})
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+// SubscribeAccountSignal registers a temporary one-shot wakeup channel triggered as soon as
+// Lighter WS pushes any account_all or user_stats update for accountIndex.
+func (s *LighterStream) SubscribeAccountSignal(accountIndex int64) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 4)
+	if s == nil || accountIndex <= 0 {
+		return ch, func() {}
+	}
+	s.mu.Lock()
+	s.acctWaiters[accountIndex] = append(s.acctWaiters[accountIndex], ch)
+	s.mu.Unlock()
+
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			s.mu.Lock()
+			list := s.acctWaiters[accountIndex]
+			out := list[:0]
+			for _, c := range list {
+				if c != ch {
+					out = append(out, c)
+				}
+			}
+			if len(out) == 0 {
+				delete(s.acctWaiters, accountIndex)
+			} else {
+				s.acctWaiters[accountIndex] = out
+			}
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *LighterStream) notifyAccountWaiters(accountIndex int64) {
+	s.mu.RLock()
+	waiters := append([]chan struct{}(nil), s.acctWaiters[accountIndex]...)
+	s.mu.RUnlock()
+	for _, ch := range waiters {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -280,6 +423,7 @@ func (s *LighterStream) runConnection(ctx context.Context) error {
 	writeErrCh := make(chan error, 1)
 	go func() {
 		applied := make(map[int]bool)
+		appliedAccounts := make(map[int64]bool)
 		// Subscribe to global market_stats/all (perps) and spot_market_stats/all (spot) immediately on connect
 		if err := wsWriteJSON(conn, map[string]any{"type": "subscribe", "channel": "market_stats/all"}); err != nil {
 			writeErrCh <- err
@@ -289,7 +433,7 @@ func (s *LighterStream) runConnection(ctx context.Context) error {
 			writeErrCh <- err
 			return
 		}
-		if err := s.syncWatchedChannels(conn, applied); err != nil {
+		if err := s.syncWatchedChannels(conn, applied, appliedAccounts); err != nil {
 			writeErrCh <- err
 			return
 		}
@@ -301,7 +445,7 @@ func (s *LighterStream) runConnection(ctx context.Context) error {
 			case <-connCtx.Done():
 				return
 			case <-s.wakeCh:
-				if err := s.syncWatchedChannels(conn, applied); err != nil {
+				if err := s.syncWatchedChannels(conn, applied, appliedAccounts); err != nil {
 					writeErrCh <- err
 					return
 				}
@@ -341,11 +485,15 @@ func (s *LighterStream) runConnection(ctx context.Context) error {
 	}
 }
 
-func (s *LighterStream) syncWatchedChannels(conn *websocket.Conn, applied map[int]bool) error {
+func (s *LighterStream) syncWatchedChannels(conn *websocket.Conn, applied map[int]bool, appliedAccounts map[int64]bool) error {
 	s.mu.RLock()
 	desired := make(map[int]bool, len(s.watched))
 	for mid := range s.watched {
 		desired[mid] = true
+	}
+	desiredAccts := make(map[int64]bool, len(s.watchedAccounts))
+	for accIdx := range s.watchedAccounts {
+		desiredAccts[accIdx] = true
 	}
 	s.mu.RUnlock()
 
@@ -365,6 +513,25 @@ func (s *LighterStream) syncWatchedChannels(conn *websocket.Conn, applied map[in
 				return err
 			}
 			applied[mid] = true
+		}
+	}
+
+	for accIdx := range appliedAccounts {
+		if !desiredAccts[accIdx] {
+			_ = wsWriteJSON(conn, map[string]any{"type": "unsubscribe", "channel": fmt.Sprintf("account_all/%d", accIdx)})
+			_ = wsWriteJSON(conn, map[string]any{"type": "unsubscribe", "channel": fmt.Sprintf("user_stats/%d", accIdx)})
+			delete(appliedAccounts, accIdx)
+		}
+	}
+	for accIdx := range desiredAccts {
+		if !appliedAccounts[accIdx] {
+			if err := wsWriteJSON(conn, map[string]any{"type": "subscribe", "channel": fmt.Sprintf("account_all/%d", accIdx)}); err != nil {
+				return err
+			}
+			if err := wsWriteJSON(conn, map[string]any{"type": "subscribe", "channel": fmt.Sprintf("user_stats/%d", accIdx)}); err != nil {
+				return err
+			}
+			appliedAccounts[accIdx] = true
 		}
 	}
 	return nil
@@ -403,6 +570,176 @@ func (s *LighterStream) handleFrame(payload []byte) {
 		if err == nil {
 			s.handleTrades(mid, payload)
 		}
+	case strings.HasPrefix(ch, "account_all:"):
+		accIdx, err := strconv.ParseInt(strings.TrimPrefix(ch, "account_all:"), 10, 64)
+		if err == nil && accIdx > 0 {
+			s.handleAccountAll(accIdx, env.Type, payload)
+		}
+	case strings.HasPrefix(ch, "user_stats:"):
+		accIdx, err := strconv.ParseInt(strings.TrimPrefix(ch, "user_stats:"), 10, 64)
+		if err == nil && accIdx > 0 {
+			s.handleUserStats(accIdx, env.Type, payload)
+		}
+	}
+}
+
+func (s *LighterStream) handleAccountAll(accountIndex int64, msgType string, payload []byte) {
+	var msg struct {
+		Positions map[string]struct {
+			MarketID              int       `json:"market_id"`
+			Symbol                string    `json:"symbol"`
+			InitialMarginFraction flexFloat `json:"initial_margin_fraction"`
+			Sign                  int       `json:"sign"`
+			Position              flexFloat `json:"position"`
+			AvgEntryPrice         flexFloat `json:"avg_entry_price"`
+			PositionValue         flexFloat `json:"position_value"`
+			UnrealizedPnl         flexFloat `json:"unrealized_pnl"`
+			RealizedPnl           flexFloat `json:"realized_pnl"`
+			LiquidationPrice      flexFloat `json:"liquidation_price"`
+			AllocatedMargin       flexFloat `json:"allocated_margin"`
+			MarginMode            int       `json:"margin_mode"`
+		} `json:"positions"`
+		Assets map[string]struct {
+			Symbol        string    `json:"symbol"`
+			AssetID       int       `json:"asset_id"`
+			Balance       flexFloat `json:"balance"`
+			LockedBalance flexFloat `json:"locked_balance"`
+			MarginBalance flexFloat `json:"margin_balance"`
+		} `json:"assets"`
+		Trades map[string][]struct {
+			TxHash    string    `json:"tx_hash"`
+			MarketID  int       `json:"market_id"`
+			Price     flexFloat `json:"price"`
+			Size      flexFloat `json:"size"`
+			UsdAmount flexFloat `json:"usd_amount"`
+		} `json:"trades"`
+	}
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return
+	}
+
+	positions := make([]CoreOnChainPosition, 0, len(msg.Positions))
+	for _, p := range msg.Positions {
+		sz := math.Abs(float64(p.Position))
+		if sz <= 1e-10 {
+			continue
+		}
+		side := "LONG"
+		if p.Sign < 0 || float64(p.Position) < 0 {
+			side = "SHORT"
+		}
+		imf := float64(p.InitialMarginFraction)
+		lev := 1.0
+		if imf > 0 {
+			lev = math.Round((100.0/imf)*10) / 10
+			if lev < 1 {
+				lev = 1
+			}
+		}
+		positions = append(positions, CoreOnChainPosition{
+			MarketID:          p.MarketID,
+			Symbol:            p.Symbol,
+			Side:              side,
+			SizeBase:          sz,
+			AvgEntryPrice:     float64(p.AvgEntryPrice),
+			PositionValueUsd:  math.Abs(float64(p.PositionValue)),
+			UnrealizedPnlUsd:  float64(p.UnrealizedPnl),
+			RealizedPnlUsd:    float64(p.RealizedPnl),
+			LiquidationPrice:  float64(p.LiquidationPrice),
+			AllocatedMargin:   float64(p.AllocatedMargin),
+			InitialMarginFrac: imf,
+			Leverage:          lev,
+			MarginMode:        p.MarginMode,
+		})
+	}
+	sort.Slice(positions, func(i, j int) bool { return positions[i].MarketID < positions[j].MarketID })
+
+	var assets []CoreSpotAsset
+	if msg.Assets != nil {
+		assets = make([]CoreSpotAsset, 0, len(msg.Assets))
+		for _, a := range msg.Assets {
+			if float64(a.Balance) > 0 || float64(a.MarginBalance) > 0 {
+				assets = append(assets, CoreSpotAsset{
+					Symbol:        a.Symbol,
+					AssetID:       a.AssetID,
+					Balance:       float64(a.Balance),
+					LockedBalance: float64(a.LockedBalance),
+					MarginBalance: float64(a.MarginBalance),
+				})
+			}
+		}
+	}
+
+	var fills []wsAccountFill
+	for _, list := range msg.Trades {
+		for _, tr := range list {
+			if strings.TrimSpace(tr.TxHash) != "" {
+				fills = append(fills, wsAccountFill{
+					TxHash:    tr.TxHash,
+					MarketID:  tr.MarketID,
+					Price:     float64(tr.Price),
+					SizeBase:  float64(tr.Size),
+					UsdAmount: float64(tr.UsdAmount),
+				})
+			}
+		}
+	}
+
+	addr, changed := s.lighter.ApplyWSAccountAll(accountIndex, positions, assets)
+	s.notifyAccountWaiters(accountIndex)
+	if addr != "" {
+		s.dispatchAccountUpdate(addr, accountIndex, fills, strings.HasPrefix(msgType, "subscribed/") || changed || len(fills) > 0)
+	}
+}
+
+func (s *LighterStream) handleUserStats(accountIndex int64, msgType string, payload []byte) {
+	var msg struct {
+		Stats struct {
+			Collateral         flexFloat `json:"collateral"`
+			PortfolioValue     flexFloat `json:"portfolio_value"`
+			AvailableBalance   flexFloat `json:"available_balance"`
+			AccountTradingMode *int      `json:"account_trading_mode"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(payload, &msg); err != nil {
+		return
+	}
+	mode := 0
+	hasMode := false
+	if msg.Stats.AccountTradingMode != nil {
+		mode = *msg.Stats.AccountTradingMode
+		hasMode = true
+	}
+	addr, changed := s.lighter.ApplyWSUserStats(
+		accountIndex,
+		float64(msg.Stats.AvailableBalance),
+		float64(msg.Stats.Collateral),
+		float64(msg.Stats.PortfolioValue),
+		mode,
+		hasMode,
+	)
+	s.notifyAccountWaiters(accountIndex)
+	if addr != "" {
+		s.dispatchAccountUpdate(addr, accountIndex, nil, strings.HasPrefix(msgType, "subscribed/") || changed)
+	}
+}
+
+func (s *LighterStream) dispatchAccountUpdate(address string, accountIndex int64, fills []wsAccountFill, immediate bool) {
+	now := time.Now()
+	s.mu.Lock()
+	hook := s.onAccountUpdate
+	wa := s.watchedAccounts[accountIndex]
+	shouldPub := immediate
+	if !shouldPub && wa != nil && now.Sub(wa.lastPubAt) >= 350*time.Millisecond {
+		shouldPub = true
+	}
+	if shouldPub && wa != nil {
+		wa.lastPubAt = now
+	}
+	s.mu.Unlock()
+
+	if shouldPub && hook != nil {
+		go hook(address, accountIndex, fills)
 	}
 }
 

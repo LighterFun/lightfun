@@ -781,8 +781,12 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             }
           }
         }
+      } else if (ev.type === "PORTFOLIO_UPDATE" && ev.payload) {
+        const nextPort = ev.payload as unknown as CorePortfolio;
+        if (nextPort && Array.isArray(nextPort.perpPositions)) {
+          setPortfolio(nextPort);
+        }
       } else if (
-        ev.type === "CORE_ORDER" ||
         ev.type === "WALLET_UPDATE" ||
         ev.type === "BRIDGE_COMPLETED"
       ) {
@@ -1207,6 +1211,15 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     return side === "SHORT" ? execPx * (1 + move) : execPx * Math.max(0, 1 - move);
   }, [isSpot, execPx, leverage, side]);
 
+  const minOrderNotional = useMemo(() => {
+    const minQ = isSpot ? spot?.minQuoteAmount ?? 0 : perp?.minQuoteAmount ?? 10;
+    const minB = (isSpot ? spot?.minBaseAmount ?? 0 : perp?.minBaseAmount ?? 0) * execPx;
+    return Math.max(minQ, minB);
+  }, [isSpot, spot, perp, execPx]);
+
+  const belowMinOrder =
+    !isSpotSell && amountNum > 0 && minOrderNotional > 0 && estNotional < minOrderNotional - 0.05;
+
   const handleSubmitOrder = async () => {
     if (!walletAddress) {
       onConnectWallet();
@@ -1238,6 +1251,12 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       }
       const res = await api.coreOrder(payload);
       if (res.portfolio) setPortfolio(res.portfolio);
+      if (!isSpot || side === "BUY") {
+        setBottomTab("positions");
+      }
+      if (res.order.status !== "FILLED") {
+        window.setTimeout(() => reloadPortfolio(), 1200);
+      }
       onToast(
         `${res.order.side} ${res.order.symbol} ${fmtUsd(res.order.notionalUsd, true)} @ ${fmtMarketPrice(res.order.price, priceDecimals)}`,
         res.order.side === "SHORT" || res.order.side === "SELL" ? "sell" : "buy",
@@ -1245,7 +1264,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Order failed";
       onToast(msg, "err");
-      if (msg.toLowerCase().includes("deposit") || msg.toLowerCase().includes("bridge")) {
+      const low = msg.toLowerCase();
+      if (low.includes("insufficient") || low.includes("not funded")) {
         onOpenBridge();
       }
     } finally {
@@ -1267,6 +1287,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         pct,
       });
       if (res.portfolio) setPortfolio(res.portfolio);
+      if (res.order.status !== "FILLED") {
+        window.setTimeout(() => reloadPortfolio(), 1200);
+      }
       onToast(`Closed ${pct}% ${res.order.symbol} (${fmtUsd(res.order.notionalUsd, true)})`, "ok");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Close failed", "err");
@@ -2495,6 +2518,15 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               <span className="text-[#3cffb2]">0.00%</span>
             </div>
           </div>
+
+          {belowMinOrder && (
+            <div className="px-2.5 py-1.5 rounded-[4px] bg-[#f5c95c]/10 border border-[#f5c95c]/25 font-mono text-[11px] text-[#f5c95c] tabular-nums">
+              Min order {fmtUsd(minOrderNotional)}
+              {!isSpot && leverage >= 1
+                ? ` (at ${leverage}x, margin ≥ ${fmtUsd(minOrderNotional / leverage)})`
+                : ""}
+            </div>
+          )}
 
           {/* Primary Machined Execution CTA */}
           <button

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	lighterclient "github.com/elliottech/lighter-go/client"
@@ -50,8 +51,8 @@ func computeCoreIOCLimitPrice(refPrice float64, isAsk uint8, maxSlippageBps int,
 	if bps <= 0 {
 		bps = DefaultSlippageBps
 	}
-	if bps < 100 {
-		bps = 100
+	if bps < 30 {
+		bps = 30
 	}
 	if bps > 5000 {
 		bps = 5000
@@ -62,6 +63,44 @@ func computeCoreIOCLimitPrice(refPrice float64, isAsk uint8, maxSlippageBps int,
 	}
 	minTick := math.Pow10(-priceDec)
 	return math.Max(refPrice*(1.0-slip), minTick)
+}
+
+// computeSafeScaledBase converts desired sizeBase into Lighter integer base units while ensuring
+// non-reduceOnly orders never round down below exchange min_base_amount or min_quote_amount
+// (e.g. $10 @ 1x on LIT must never round to 4.87 LIT = $9.996 < $10.00).
+func computeSafeScaledBase(
+	sizeBase, refPrice, checkPrice, minQuote, minBase, leverage, availableUsdc float64,
+	kind string,
+	reduceOnly bool,
+	sizeDec int,
+) int64 {
+	scale := math.Pow10(sizeDec)
+	scaledBase := int64(math.Round(sizeBase * scale))
+	if reduceOnly {
+		return scaledBase
+	}
+	if minBase > 0 {
+		minBaseScaled := int64(math.Ceil(minBase*scale - 1e-9))
+		if scaledBase < minBaseScaled {
+			scaledBase = minBaseScaled
+		}
+	}
+	if minQuote > 0 && checkPrice > 0 {
+		safeQuoteFloor := minQuote * 1.005 // +0.5% cushion ($10.05 on $10 min) against intra-second tick wiggle
+		if (float64(scaledBase)/scale)*checkPrice < safeQuoteFloor {
+			bumped := int64(math.Ceil((safeQuoteFloor / checkPrice) * scale))
+			bumpedMargin := ((float64(bumped) / scale) * refPrice) / math.Max(1, leverage)
+			if kind != "PERP" || availableUsdc <= 0 || bumpedMargin <= availableUsdc*0.998 {
+				scaledBase = bumped
+			} else {
+				exactMin := int64(math.Ceil((minQuote / checkPrice) * scale))
+				if exactMin > scaledBase {
+					scaledBase = exactMin
+				}
+			}
+		}
+	}
+	return scaledBase
 }
 
 type CoreOrderRecord struct {
@@ -351,7 +390,8 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 	}
 
 	var symbol string
-	var refPrice float64
+	var refPrice, checkPrice float64
+	var minQuote, minBase float64
 	var sizeDec, priceDec int
 	var maxLev float64 = 1
 	var isAsk uint8
@@ -361,6 +401,11 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 		sizeDec = perp.SizeDecimals
 		priceDec = perp.PriceDecimals
 		maxLev = float64(perp.MaxLeverage)
+		minQuote = perp.MinQuoteAmount
+		if minQuote <= 0 {
+			minQuote = 10
+		}
+		minBase = perp.MinBaseAmount
 		if side == "BUY" {
 			side = "LONG"
 		} else if side == "SELL" {
@@ -381,8 +426,15 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 		} else if side == "SHORT" && perp.BestBidPrice > 0 {
 			refPrice = perp.BestBidPrice
 		}
+		checkPrice = refPrice
+		if perp.MarkPrice > 0 && perp.MarkPrice < checkPrice {
+			checkPrice = perp.MarkPrice
+		}
+		if perp.BestBidPrice > 0 && perp.BestBidPrice < checkPrice {
+			checkPrice = perp.BestBidPrice
+		}
 		if in.Leverage <= 0 {
-			in.Leverage = math.Min(5, maxLev)
+			in.Leverage = 1
 		}
 		if in.Leverage > maxLev {
 			in.Leverage = maxLev
@@ -391,6 +443,8 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 		symbol = spot.Symbol
 		sizeDec = spot.SizeDecimals
 		priceDec = spot.PriceDecimals
+		minQuote = spot.MinQuoteAmount
+		minBase = spot.MinBaseAmount
 		if side == "LONG" {
 			side = "BUY"
 		} else if side == "SHORT" {
@@ -408,14 +462,22 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 		} else if side == "SELL" && spot.BestBidPrice > 0 {
 			refPrice = spot.BestBidPrice
 		}
+		checkPrice = refPrice
+		if spot.BestBidPrice > 0 && spot.BestBidPrice < checkPrice {
+			checkPrice = spot.BestBidPrice
+		}
 		in.Leverage = 1
 	}
 
 	if orderType == "LIMIT" && in.Price > 0 {
 		refPrice = in.Price
+		checkPrice = in.Price
 	}
 	if refPrice <= 0 {
 		return nil, errors.New("live market price unavailable")
+	}
+	if checkPrice <= 0 {
+		checkPrice = refPrice
 	}
 
 	var sizeBase, notionalUsd, marginUsd float64
@@ -441,6 +503,17 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 		return nil, errors.New("minimum order notional is $1")
 	}
 
+	// Enforce exchange minimum order size BEFORE signing/submitting so users get clear guidance
+	// (and allow tiny rounding tolerance when user enters exact minimum like $10 @ 1x).
+	minNotional := math.Max(minQuote, minBase*refPrice)
+	if !in.ReduceOnly && minNotional > 0 && notionalUsd < minNotional-0.05 {
+		if kind == "PERP" {
+			minMargin := minNotional / math.Max(1, in.Leverage)
+			return nil, fmt.Errorf("minimum order size for %s is $%.2f (at %.0fx leverage, margin must be at least $%.2f)", symbol, minNotional, in.Leverage, minMargin)
+		}
+		return nil, fmt.Errorf("minimum order size for %s is $%.2f", symbol, minNotional)
+	}
+
 	// Attempt real on-chain Lighter Core execution for either:
 	//  1. Verified Telegram managed wallet (API key #3), OR
 	//  2. Verified non-custodial Web browser session (API key #5 via X-LightFun-Session).
@@ -455,15 +528,31 @@ func (e *Engine) PlaceCoreOrder(ctx context.Context, in CoreOrderInput) (*CoreOr
 	hasLiveAuth := hasManagedKey || hasWebSession
 
 	snap := e.lighter.FetchCoreAccount(ctx, in.Address)
+	// If user selected 100% margin right as mark PnL ticked down by a fraction of a cent,
+	// gently fit within 99.5% of live available margin rather than failing with a $0.01 diff.
+	if kind == "PERP" && !in.ReduceOnly && snap.Found && snap.AvailableUsdc > 0 &&
+		marginUsd > snap.AvailableUsdc && marginUsd <= snap.AvailableUsdc*1.005 {
+		marginUsd = snap.AvailableUsdc * 0.995
+		notionalUsd = marginUsd * math.Max(1, in.Leverage)
+		sizeBase = notionalUsd / refPrice
+	}
+
 	canLiveExec := hasLiveAuth && snap.Found && snap.Source == "MAINNET_CORE" && snap.AccountIndex > 0 &&
 		((kind == "PERP" && (snap.AvailableUsdc >= marginUsd || in.ReduceOnly)) ||
 			(kind == "SPOT" && ((side == "BUY" && snap.TotalAssetValue >= notionalUsd) || (side == "SELL" && e.spotAssetBalance(snap, spot.BaseSymbol) >= sizeBase*0.99))))
 
 	if canLiveExec {
-		rec, err := e.executeLiveLighterOrder(ctx, in, snap, l1Priv, kind, symbol, side, orderType, isAsk, sizeBase, refPrice, notionalUsd, sizeDec, priceDec)
+		rec, err := e.executeLiveLighterOrder(ctx, in, snap, l1Priv, kind, symbol, side, orderType, isAsk, sizeBase, refPrice, checkPrice, notionalUsd, minQuote, minBase, maxLev, sizeDec, priceDec)
 		if err == nil {
-			e.lighter.InvalidateCoreAccountCache(in.Address)
+			if orderType == "MARKET" || in.ReduceOnly {
+				e.waitForCoreOrderSettlement(ctx, in.Address, snap, rec)
+			} else {
+				e.lighter.InvalidateCoreAccountCache(in.Address)
+			}
 			e.hub.PublishTopic("wallet:"+strings.ToLower(in.Address), "CORE_ORDER", rec)
+			if port, pErr := e.GetCorePortfolio(ctx, in.Address); pErr == nil && port != nil {
+				e.hub.PublishTopic("wallet:"+strings.ToLower(in.Address), "PORTFOLIO_UPDATE", port)
+			}
 			return rec, nil
 		}
 		// Surface live error clearly if user actually holds real L2 funds
@@ -510,18 +599,24 @@ func (e *Engine) executeLiveLighterOrder(
 	l1Priv string,
 	kind, symbol, side, orderType string,
 	isAsk uint8,
-	sizeBase, refPrice, notionalUsd float64,
+	sizeBase, refPrice, checkPrice, notionalUsd, minQuote, minBase, maxLev float64,
 	sizeDec, priceDec int,
 ) (*CoreOrderRecord, error) {
 	var txClient *lighterclient.TxClient
+	var apiKey *storedLighterKey
 	var err error
 	if l1Priv != "" {
-		txClient, _, err = e.buildTxClient(ctx, in.Address, l1Priv, snap.AccountIndex)
+		txClient, apiKey, err = e.buildTxClient(ctx, in.Address, l1Priv, snap.AccountIndex)
 	} else {
-		txClient, _, err = e.buildWebTxClient(ctx, in.Address, snap.AccountIndex)
+		txClient, apiKey, err = e.buildWebTxClient(ctx, in.Address, snap.AccountIndex)
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	// Ensure real-time account WS stream is watching this wallet so fills arrive immediately
+	if e.lighter != nil && e.lighter.stream != nil && snap.AccountIndex > 0 {
+		e.lighter.RegisterAccountAddress(in.Address, snap.AccountIndex)
 	}
 
 	// Auto-route USDC between Perps (0) and Spot (1) if trading Spot BUY using Perps collateral.
@@ -538,11 +633,20 @@ func (e *Engine) executeLiveLighterOrder(
 		}
 	}
 
-	// Set leverage on-chain for Perps before opening
+	// Fetch nextNonce ONCE so UpdateLeverage + CreateOrder never double-fetch or collide on nonces!
+	var curNonce int64 = -1
+	if apiKey != nil {
+		if n, nErr := txClient.HTTP().GetNextNonce(snap.AccountIndex, apiKey.APIKeyIndex); nErr == nil && n >= 0 {
+			curNonce = n
+		}
+	}
+
+	// Set leverage on-chain for Perps before opening, skipping redundant tx if already set identically
 	if kind == "PERP" && !in.ReduceOnly && in.Leverage >= 1 {
+		minMarketIMF := uint16(math.Max(200, math.Round(10000.0/math.Max(1, maxLev))))
 		imf := uint16(math.Round(10000.0 / in.Leverage))
-		if imf < 200 {
-			imf = 200
+		if imf < minMarketIMF {
+			imf = minMarketIMF
 		}
 		if imf > 10000 {
 			imf = 10000
@@ -551,14 +655,45 @@ func (e *Engine) executeLiveLighterOrder(
 		if strings.EqualFold(strings.TrimSpace(in.MarginMode), "ISOLATED") {
 			mMode = txtypes.IsolatedMargin
 		}
-		if levTx, lErr := txClient.GetUpdateLeverageTransaction(&lightertypes.UpdateLeverageTxReq{
-			MarketIndex:           int64(in.MarketID),
-			InitialMarginFraction: imf,
-			MarginMode:            mMode,
-		}, nil); lErr == nil {
-			_, _ = e.lighter.SendSignedTx(ctx, levTx)
+
+		alreadyMatches := false
+		for _, pos := range snap.Positions {
+			if pos.MarketID == in.MarketID && pos.InitialMarginFrac > 0 {
+				curIMF := math.Round(pos.InitialMarginFrac * 100.0) // e.g. 20.00% -> 2000 bps
+				if math.Abs(curIMF-float64(imf)) <= 15 && pos.MarginMode == int(mMode) {
+					alreadyMatches = true
+				}
+				break
+			}
+		}
+
+		if !alreadyMatches {
+			var levOpts *lightertypes.TransactOpts
+			if curNonce >= 0 {
+				n := curNonce
+				levOpts = &lightertypes.TransactOpts{Nonce: &n}
+			}
+			if levTx, lErr := txClient.GetUpdateLeverageTransaction(&lightertypes.UpdateLeverageTxReq{
+				MarketIndex:           int64(in.MarketID),
+				InitialMarginFraction: imf,
+				MarginMode:            mMode,
+			}, levOpts); lErr == nil {
+				if _, sendErr := e.lighter.SendSignedTx(ctx, levTx); sendErr == nil && curNonce >= 0 {
+					curNonce++
+				}
+			}
 		}
 	}
+
+	scale := math.Pow10(sizeDec)
+	scaledBase := computeSafeScaledBase(
+		sizeBase, refPrice, checkPrice, minQuote, minBase, in.Leverage, snap.AvailableUsdc, kind, in.ReduceOnly, sizeDec,
+	)
+	if scaledBase <= 0 {
+		return nil, errors.New("order size below market minimum precision")
+	}
+	sizeBase = float64(scaledBase) / scale
+	notionalUsd = sizeBase * refPrice
 
 	execPrice := refPrice
 	var oType uint8 = txtypes.MarketOrder
@@ -569,20 +704,25 @@ func (e *Engine) executeLiveLighterOrder(
 		tif = txtypes.GoodTillTime
 		expiry = time.Now().Add(28 * 24 * time.Hour).UnixMilli()
 	} else {
-		// Protective slippage band for IOC market orders using user's configured Lighter Core Max Slippage
+		// Protective slippage band for IOC market orders (2.5% default; tightened cleanly near 100% balance on 1x)
 		slipBps := in.MaxSlippageBps
 		if slipBps <= 0 && in.CallerTelegramID > 0 {
 			if u, uErr := e.GetTgUser(in.CallerTelegramID); uErr == nil && u != nil {
 				slipBps = u.ScopeSettings("core").SlippageBps
 			}
 		}
+		if slipBps <= 0 {
+			slipBps = 250
+		}
+		if kind == "PERP" && !in.ReduceOnly && snap.AvailableUsdc > 0 {
+			marginNeeded := notionalUsd / math.Max(1, in.Leverage)
+			if marginNeeded > snap.AvailableUsdc*0.92 && slipBps > 80 {
+				slipBps = 80
+			}
+		}
 		execPrice = computeCoreIOCLimitPrice(refPrice, isAsk, slipBps, priceDec)
 	}
 
-	scaledBase := int64(math.Round(sizeBase * math.Pow10(sizeDec)))
-	if scaledBase <= 0 {
-		return nil, errors.New("order size below market minimum precision")
-	}
 	scaledPrice := uint32(math.Round(execPrice * math.Pow10(priceDec)))
 	if scaledPrice == 0 {
 		scaledPrice = 1
@@ -604,15 +744,28 @@ func (e *Engine) executeLiveLighterOrder(
 		OrderExpiry:      expiry,
 	}
 	partnerOpts := buildZeroFeePartnerOpts(e.cfg.LighterIntegratorAccountIndex, snap.AccountIndex)
+	if curNonce >= 0 {
+		n := curNonce
+		if partnerOpts == nil {
+			partnerOpts = &lightertypes.TransactOpts{Nonce: &n}
+		} else {
+			partnerOpts.Nonce = &n
+		}
+	}
 	orderTx, err := txClient.GetCreateOrderTransaction(orderReq, partnerOpts)
 	if err != nil {
 		return nil, fmt.Errorf("sign order: %w", err)
 	}
 
 	txHash, err := e.lighter.SendSignedTx(ctx, orderTx)
-	if err != nil && partnerOpts != nil && isPartnerAttributionError(err) {
+	if err != nil && partnerOpts != nil && partnerOpts.TxAttributes != nil && isPartnerAttributionError(err) {
 		orderReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
-		if plainTx, pErr := txClient.GetCreateOrderTransaction(orderReq, nil); pErr == nil {
+		var fallbackOpts *lightertypes.TransactOpts
+		if curNonce >= 0 {
+			n := curNonce
+			fallbackOpts = &lightertypes.TransactOpts{Nonce: &n}
+		}
+		if plainTx, pErr := txClient.GetCreateOrderTransaction(orderReq, fallbackOpts); pErr == nil {
 			txHash, err = e.lighter.SendSignedTx(ctx, plainTx)
 		}
 	}
@@ -639,6 +792,137 @@ func (e *Engine) executeLiveLighterOrder(
 	}
 	e.saveCoreOrder(rec)
 	return rec, nil
+}
+
+// waitForCoreOrderSettlement awaits Lighter L2 fill commitment via live account_all WS push
+// (typically ~120-250ms) with a fast REST fallback so the response returns confirmed positions & balance.
+func (e *Engine) waitForCoreOrderSettlement(ctx context.Context, address string, before CoreAccountSnapshot, rec *CoreOrderRecord) {
+	if rec == nil || e.lighter == nil {
+		return
+	}
+	beforeSize := 0.0
+	for _, p := range before.Positions {
+		if p.MarketID == rec.MarketID {
+			beforeSize = p.SizeBase
+			break
+		}
+	}
+	beforeSpot := 0.0
+	if rec.MarketKind == "SPOT" {
+		baseSym := strings.SplitN(rec.Symbol, "/", 2)[0]
+		beforeSpot = e.spotAssetBalance(before, baseSym)
+	}
+
+	isSettled := func(cur CoreAccountSnapshot) bool {
+		if !cur.Found {
+			return false
+		}
+		if rec.MarketKind == "SPOT" {
+			baseSym := strings.SplitN(rec.Symbol, "/", 2)[0]
+			if math.Abs(e.spotAssetBalance(cur, baseSym)-beforeSpot) > 1e-6 {
+				return true
+			}
+		} else {
+			curSize := 0.0
+			for _, p := range cur.Positions {
+				if p.MarketID == rec.MarketID {
+					curSize = p.SizeBase
+					break
+				}
+			}
+			if math.Abs(curSize-beforeSize) > 1e-6 {
+				return true
+			}
+		}
+		if math.Abs(cur.AvailableUsdc-before.AvailableUsdc) > 0.01 {
+			return true
+		}
+		return false
+	}
+
+	var sigCh <-chan struct{}
+	var cancelSig func()
+	if e.lighter.stream != nil && before.AccountIndex > 0 {
+		releaseWatch := e.lighter.stream.WatchAccount(address, before.AccountIndex)
+		defer releaseWatch()
+		sigCh, cancelSig = e.lighter.stream.SubscribeAccountSignal(before.AccountIndex)
+		defer cancelSig()
+	}
+
+	deadline := time.NewTimer(1800 * time.Millisecond)
+	defer deadline.Stop()
+	poll := time.NewTicker(220 * time.Millisecond)
+	defer poll.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sigCh:
+			if cur, ok := e.lighter.GetCachedCoreAccount(address); ok && isSettled(cur) {
+				// Ensure user_stats available balance is also fresh right after account_all fill
+				if math.Abs(cur.AvailableUsdc-before.AvailableUsdc) < 0.005 {
+					_ = e.lighter.FetchCoreAccountFresh(ctx, address)
+				}
+				e.markCoreOrderFilled(rec)
+				return
+			}
+		case <-poll.C:
+			cur := e.lighter.FetchCoreAccountFresh(ctx, address)
+			if isSettled(cur) {
+				e.markCoreOrderFilled(rec)
+				return
+			}
+		case <-deadline.C:
+			// Final fresh check so cache is never stuck with a stale pre-fill snapshot
+			cur := e.lighter.FetchCoreAccountFresh(ctx, address)
+			if isSettled(cur) {
+				e.markCoreOrderFilled(rec)
+			}
+			return
+		}
+	}
+}
+
+func (e *Engine) markCoreOrderFilled(rec *CoreOrderRecord) {
+	if rec == nil || rec.Status == "FILLED" {
+		return
+	}
+	rec.Status = "FILLED"
+	if e.db != nil && rec.ID != "" {
+		_, _ = e.db.Exec(`UPDATE core_orders SET status='FILLED' WHERE id=?`, rec.ID)
+	}
+}
+
+// HandleWSAccountUpdate is invoked by LighterStream whenever Lighter pushes a real-time
+// account_all or user_stats frame; updates order statuses and pushes PORTFOLIO_UPDATE via SSE.
+func (e *Engine) HandleWSAccountUpdate(address string, accountIndex int64, fills []wsAccountFill) {
+	if e == nil || !evmAddrRe.MatchString(address) {
+		return
+	}
+	for _, f := range fills {
+		if f.TxHash != "" && e.db != nil {
+			if f.Price > 0 && f.SizeBase > 0 {
+				notional := f.UsdAmount
+				if notional <= 0 {
+					notional = f.Price * f.SizeBase
+				}
+				_, _ = e.db.Exec(`UPDATE core_orders SET status='FILLED', price=?, size_base=?, notional_usd=? WHERE tx_hash=? AND status!='FILLED'`,
+					f.Price, f.SizeBase, notional, f.TxHash)
+			} else {
+				_, _ = e.db.Exec(`UPDATE core_orders SET status='FILLED' WHERE tx_hash=? AND status!='FILLED'`, f.TxHash)
+			}
+		}
+	}
+	snap, ok := e.lighter.GetCachedCoreAccount(address)
+	if !ok || !snap.Found {
+		return
+	}
+	port, err := e.buildCorePortfolioFromSnap(address, snap, e.lighter.GetCachedEvmBalance(address))
+	if err != nil || port == nil {
+		return
+	}
+	e.hub.PublishTopic("wallet:"+strings.ToLower(address), "PORTFOLIO_UPDATE", port)
 }
 
 func (e *Engine) executeUnifiedSimCoreOrder(
@@ -1026,8 +1310,23 @@ func (e *Engine) GetCorePortfolio(ctx context.Context, address string) (*CorePor
 	if !evmAddrRe.MatchString(address) {
 		return nil, errors.New("valid 0x address required")
 	}
-	snap := e.lighter.FetchCoreAccount(ctx, address)
-	evmChain := e.lighter.FetchEvmOnChainBalances(ctx, address)
+	var snap CoreAccountSnapshot
+	var evmChain EvmOnChainBalance
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		snap = e.lighter.FetchCoreAccount(ctx, address)
+	}()
+	go func() {
+		defer wg.Done()
+		evmChain = e.lighter.FetchEvmOnChainBalances(ctx, address)
+	}()
+	wg.Wait()
+	return e.buildCorePortfolioFromSnap(address, snap, evmChain)
+}
+
+func (e *Engine) buildCorePortfolioFromSnap(address string, snap CoreAccountSnapshot, evmChain EvmOnChainBalance) (*CorePortfolio, error) {
 	coreBal := e.usableCoreUsdc(snap)
 	evmBal := evmChain.WUsdc
 	if e.cfg.AllowPaperTrading {

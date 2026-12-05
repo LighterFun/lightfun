@@ -1311,6 +1311,7 @@ export const App: React.FC = () => {
       <BridgeModal
         open={bridgeOpen}
         walletAddress={walletAddress}
+        initialSession={webSession}
         isLiveCore={isLiveCore}
         onClose={() => setBridgeOpen(false)}
         onConnectWallet={handleConnectWallet}
