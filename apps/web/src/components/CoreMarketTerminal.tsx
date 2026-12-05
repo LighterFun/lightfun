@@ -1147,8 +1147,16 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     const labels: ChartPositionLabel[] = [];
 
     if (activePosition) {
+      const isShort = activePosition.side === "SHORT";
+      const currentLinePrice =
+        latestCandle?.c && latestCandle.c > 0
+          ? latestCandle.c
+          : chartLivePrice > 0
+            ? chartLivePrice
+            : activePosition.markPrice;
+
+      // Entry line: labeled simply "Avg"
       if (activePosition.entryPrice > 0) {
-        const isShort = activePosition.side === "SHORT";
         posLinesRef.current.push(
           cs.createPriceLine({
             price: activePosition.entryPrice,
@@ -1156,12 +1164,25 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: isSpot ? "Avg Entry" : `${activePosition.side} ${activePosition.leverage}x`,
+            title: "Avg",
+          }),
+        );
+      }
+
+      // Current price line: "LONG 3x" / "SHORT 5x" on the right axis + pure PnL ("+$0.21 (+2%)") on the left
+      if (currentLinePrice > 0) {
+        posLinesRef.current.push(
+          cs.createPriceLine({
+            price: currentLinePrice,
+            color: isShort ? "#ff6678" : "#3cffb2",
+            lineVisible: false,
+            axisLabelVisible: true,
+            title: isSpot ? "SPOT" : `${activePosition.side} ${activePosition.leverage}x`,
           }),
         );
         labels.push({
-          price: activePosition.entryPrice,
-          label: isSpot ? "SPOT" : `${activePosition.side} ${activePosition.leverage}x`,
+          price: currentLinePrice,
+          label: "",
           value: `${activePosition.totalPnlUsd >= 0 ? "+" : ""}${fmtPanelUsd(activePosition.totalPnlUsd)} (${fmtPctInt(activePosition.totalPnlPct)})`,
           tone:
             activePosition.totalPnlUsd > 0
@@ -1287,6 +1308,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     posPrimitiveRef.current?.setLabels(labels);
   }, [
     activePosition,
+    latestCandle?.c,
+    chartLivePrice,
     activeTpOrder,
     activeSlOrder,
     tpDraftNum,
