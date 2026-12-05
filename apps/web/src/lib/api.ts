@@ -437,9 +437,33 @@ export const api = {
     sizeBase?: number;
     price?: number;
     leverage?: number;
+    marginMode?: "CROSS" | "ISOLATED";
     reduceOnly?: boolean;
   }) =>
     request<{ order: CoreOrderRecord; portfolio: CorePortfolio }>("/api/core/order", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  coreUpdateLeverage: (body: {
+    address: string;
+    marketId: number;
+    leverage: number;
+    marginMode: "CROSS" | "ISOLATED";
+  }) =>
+    request<{ ok: boolean; txHash: string; appliedOnChain: boolean }>("/api/core/leverage", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  coreUpdateAccountMode: (body: { address: string; mode: "UNIFIED" | "STANDARD" }) =>
+    request<{
+      ok: boolean;
+      txHash: string;
+      accountTradingMode: number;
+      appliedOnChain: boolean;
+      portfolio?: CorePortfolio;
+    }>("/api/core/account-mode", {
       method: "POST",
       body: JSON.stringify(body),
     }),

@@ -151,6 +151,7 @@ export interface CorePortfolio {
     availableUsdc: number;
     collateralUsdc: number;
     totalAssetValue: number;
+    accountTradingMode?: number; // 0 = Standard, 1 = Unified
     openPerpsCount: number;
     pendingOrders: number;
   };

@@ -484,6 +484,57 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		writeJSON(w, http.StatusOK, port)
 	})
 
+	mux.HandleFunc("POST /api/core/leverage", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Address    string  `json:"address"`
+			MarketID   int     `json:"marketId"`
+			Leverage   float64 `json:"leverage"`
+			MarginMode string  `json:"marginMode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		callerTgID := extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		txHash, applied, err := eng.UpdateCoreLeverageForCaller(r.Context(), callerTgID, verifiedWebAddr, body.Address, body.MarketID, body.Leverage, body.MarginMode)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"txHash":         txHash,
+			"appliedOnChain": applied,
+		})
+	})
+
+	mux.HandleFunc("POST /api/core/account-mode", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Address string `json:"address"`
+			Mode    string `json:"mode"` // UNIFIED | STANDARD
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		callerTgID := extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		verifiedWebAddr := extractVerifiedWebAddress(r, cfg.WalletEncKey)
+		txHash, tradingMode, applied, err := eng.UpdateCoreAccountModeForCaller(r.Context(), callerTgID, verifiedWebAddr, body.Address, body.Mode)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		port, _ := eng.GetCorePortfolio(r.Context(), body.Address)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                 true,
+			"txHash":             txHash,
+			"accountTradingMode": tradingMode,
+			"appliedOnChain":     applied,
+			"portfolio":          port,
+		})
+	})
+
 	// --- Real Cross-Chain Deposit Intents, Spot <-> Perps Route, and L1 Withdraw ---
 
 	mux.HandleFunc("GET /api/bridge/networks", func(w http.ResponseWriter, r *http.Request) {

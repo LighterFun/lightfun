@@ -37,8 +37,9 @@ type CoreOrderInput struct {
 	AmountUsd        float64 `json:"amountUsd"`  // Margin USD for PERP, Quote USD for SPOT BUY
 	SizeBase         float64 `json:"sizeBase"`   // Optional explicit base amount (e.g. SPOT SELL or Close)
 	Price            float64 `json:"price"`      // Optional limit price
-	Leverage         float64 `json:"leverage"`       // 1..maxLev for PERP
-	ReduceOnly         bool    `json:"reduceOnly"`
+	Leverage         float64 `json:"leverage"`   // 1..maxLev for PERP
+	MarginMode       string  `json:"marginMode"` // CROSS | ISOLATED
+	ReduceOnly       bool    `json:"reduceOnly"`
 	MaxSlippageBps     int     `json:"maxSlippageBps"` // 100..5000 bps (default 1000 = 10%)
 	CallerTelegramID   int64   `json:"-"`              // Set strictly by Telegram bot or HMAC-verified Mini App initData
 	VerifiedWebAddress string  `json:"-"`              // Set strictly by HMAC-verified X-LightFun-Session
@@ -546,10 +547,14 @@ func (e *Engine) executeLiveLighterOrder(
 		if imf > 10000 {
 			imf = 10000
 		}
+		var mMode uint8 = txtypes.CrossMargin
+		if strings.EqualFold(strings.TrimSpace(in.MarginMode), "ISOLATED") {
+			mMode = txtypes.IsolatedMargin
+		}
 		if levTx, lErr := txClient.GetUpdateLeverageTransaction(&lightertypes.UpdateLeverageTxReq{
 			MarketIndex:           int64(in.MarketID),
 			InitialMarginFraction: imf,
-			MarginMode:            txtypes.CrossMargin,
+			MarginMode:            mMode,
 		}, nil); lErr == nil {
 			_, _ = e.lighter.SendSignedTx(ctx, levTx)
 		}
@@ -825,6 +830,129 @@ func (e *Engine) executeUnifiedSimCoreOrder(
 		"evmUsdc":  evmBal,
 	})
 	return rec, nil
+}
+
+// UpdateCoreLeverageForCaller applies leverage and Cross/Isolated margin mode on Lighter Core when authorized.
+func (e *Engine) UpdateCoreLeverageForCaller(
+	ctx context.Context,
+	callerTgID int64,
+	verifiedWebAddr, address string,
+	marketID int,
+	leverage float64,
+	marginMode string,
+) (txHash string, appliedOnChain bool, err error) {
+	if !evmAddrRe.MatchString(address) {
+		return "", false, errors.New("valid 0x address required")
+	}
+	perp := e.lighter.FindPerpByID(marketID)
+	if perp == nil {
+		return "", false, errors.New("perp market not found")
+	}
+	if leverage < 1 {
+		leverage = 1
+	}
+	if perp.MaxLeverage > 0 && leverage > float64(perp.MaxLeverage) {
+		leverage = float64(perp.MaxLeverage)
+	}
+
+	l1Priv, keyErr := e.lookupManagedL1PrivateKeyForUser(callerTgID, address)
+	hasManaged := keyErr == nil && l1Priv != ""
+	hasWeb := !hasManaged && verifiedWebAddr != "" && strings.EqualFold(verifiedWebAddr, address) && e.hasRegisteredWebSessionKey(address)
+	if !hasManaged && !hasWeb {
+		return "", false, nil
+	}
+
+	snap := e.lighter.FetchCoreAccount(ctx, address)
+	if !snap.Found || snap.Source != "MAINNET_CORE" || snap.AccountIndex <= 0 {
+		return "", false, nil
+	}
+
+	var txClient *lighterclient.TxClient
+	if hasManaged {
+		txClient, _, err = e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
+	} else {
+		txClient, _, err = e.buildWebTxClient(ctx, address, snap.AccountIndex)
+	}
+	if err != nil {
+		return "", false, err
+	}
+
+	imf := uint16(math.Round(10000.0 / leverage))
+	if imf < 200 {
+		imf = 200
+	}
+	if imf > 10000 {
+		imf = 10000
+	}
+	var mMode uint8 = txtypes.CrossMargin
+	if strings.EqualFold(strings.TrimSpace(marginMode), "ISOLATED") {
+		mMode = txtypes.IsolatedMargin
+	}
+	levTx, err := txClient.GetUpdateLeverageTransaction(&lightertypes.UpdateLeverageTxReq{
+		MarketIndex:           int64(marketID),
+		InitialMarginFraction: imf,
+		MarginMode:            mMode,
+	}, nil)
+	if err != nil {
+		return "", false, fmt.Errorf("sign leverage update: %w", err)
+	}
+	txHash, err = e.lighter.SendSignedTx(ctx, levTx)
+	if err != nil {
+		return "", false, err
+	}
+	e.lighter.InvalidateCoreAccountCache(address)
+	return txHash, true, nil
+}
+
+// UpdateCoreAccountModeForCaller switches Lighter Core account mode between Unified (1) and Standard (0).
+func (e *Engine) UpdateCoreAccountModeForCaller(
+	ctx context.Context,
+	callerTgID int64,
+	verifiedWebAddr, address string,
+	mode string,
+) (txHash string, tradingMode int, appliedOnChain bool, err error) {
+	if !evmAddrRe.MatchString(address) {
+		return "", 0, false, errors.New("valid 0x address required")
+	}
+	var target uint8 = 0
+	if strings.EqualFold(strings.TrimSpace(mode), "UNIFIED") {
+		target = 1
+	}
+
+	l1Priv, keyErr := e.lookupManagedL1PrivateKeyForUser(callerTgID, address)
+	hasManaged := keyErr == nil && l1Priv != ""
+	hasWeb := !hasManaged && verifiedWebAddr != "" && strings.EqualFold(verifiedWebAddr, address) && e.hasRegisteredWebSessionKey(address)
+	if !hasManaged && !hasWeb {
+		return "", int(target), false, errors.New("enable trading first to switch account mode")
+	}
+
+	snap := e.lighter.FetchCoreAccount(ctx, address)
+	if !snap.Found || snap.Source != "MAINNET_CORE" || snap.AccountIndex <= 0 {
+		return "", int(target), false, errors.New("Lighter Core account not funded yet")
+	}
+
+	var txClient *lighterclient.TxClient
+	if hasManaged {
+		txClient, _, err = e.buildTxClient(ctx, address, l1Priv, snap.AccountIndex)
+	} else {
+		txClient, _, err = e.buildWebTxClient(ctx, address, snap.AccountIndex)
+	}
+	if err != nil {
+		return "", int(target), false, err
+	}
+
+	cfgTx, err := txClient.GetUpdateAccountConfigTransaction(&lightertypes.UpdateAccountConfigTxReq{
+		AccountTradingMode: target,
+	}, nil)
+	if err != nil {
+		return "", int(target), false, fmt.Errorf("sign account mode update: %w", err)
+	}
+	txHash, err = e.lighter.SendSignedTx(ctx, cfgTx)
+	if err != nil {
+		return "", int(target), false, err
+	}
+	e.lighter.InvalidateCoreAccountCache(address)
+	return txHash, int(target), true, nil
 }
 
 // CloseCorePosition closes a percentage (1..100) of an open Perp position or sells a Spot holding.

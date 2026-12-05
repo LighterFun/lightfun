@@ -65,6 +65,13 @@ import { AmountScrubInput, formatScrubAmount } from "./AmountScrubInput";
 import { DotMatrixIcon } from "./DotMatrixIcon";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { MarketAvatar } from "./MarketAvatar";
+import {
+  AccountModeModal,
+  LeverageModal,
+  MarginModeModal,
+  type CoreAccountMode,
+  type PerpMarginMode,
+} from "./PerpSettingsModals";
 import type { ToastKind } from "./ToastStack";
 import {
   TradeMarketsPanel,
@@ -80,7 +87,45 @@ const FAVORITES_STORAGE_KEY = "lightfun_trade_favorites_v1";
 const MARKETS_OPEN_STORAGE_KEY = "lightfun_trade_markets_open_v1";
 const BOOK_OPEN_STORAGE_KEY = "lightfun_trade_book_open_v1";
 const BOTTOM_HEIGHT_STORAGE_KEY = "lightfun_core_bottom_height_v1";
+const PERP_PREFS_STORAGE_KEY = "lightfun_perp_market_prefs_v1";
 const CHART_RIGHT_OFFSET_BARS = 15;
+
+interface PerpMarketPref {
+  leverage: number;
+  marginMode: PerpMarginMode;
+}
+
+function loadPerpMarketPref(marketId: number, maxLev: number): PerpMarketPref {
+  try {
+    const raw = localStorage.getItem(PERP_PREFS_STORAGE_KEY);
+    if (raw) {
+      const map = JSON.parse(raw) as Record<string, Partial<PerpMarketPref>>;
+      const hit = map[String(marketId)];
+      if (hit) {
+        const lev =
+          typeof hit.leverage === "number" && Number.isFinite(hit.leverage)
+            ? Math.min(Math.max(1, Math.round(maxLev)), Math.max(1, Math.round(hit.leverage)))
+            : 1;
+        const mm: PerpMarginMode = hit.marginMode === "ISOLATED" ? "ISOLATED" : "CROSS";
+        return { leverage: lev, marginMode: mm };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { leverage: 1, marginMode: "CROSS" };
+}
+
+function savePerpMarketPref(marketId: number, pref: PerpMarketPref): void {
+  try {
+    const raw = localStorage.getItem(PERP_PREFS_STORAGE_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, PerpMarketPref>) : {};
+    map[String(marketId)] = pref;
+    localStorage.setItem(PERP_PREFS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
 
 interface OhlcLegend {
   open: number;
@@ -231,13 +276,23 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
   const [bottomTab, setBottomTab] = useState<"positions" | "balances" | "orders">("positions");
 
-  // Execution ticket state
+  // Execution ticket state (default leverage is strictly 1x unless user saved a custom preference)
   const [side, setSide] = useState<"LONG" | "SHORT" | "BUY" | "SELL">(isSpot ? "BUY" : "LONG");
   const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
   const [amountInput, setAmountInput] = useState("100");
   const [amountPct, setAmountPct] = useState(0);
   const [limitPrice, setLimitPrice] = useState("");
-  const [leverage, setLeverage] = useState(Math.min(5, maxLev));
+  const [leverage, setLeverage] = useState<number>(() =>
+    isSpot ? 1 : loadPerpMarketPref(marketId, maxLev).leverage,
+  );
+  const [marginMode, setMarginMode] = useState<PerpMarginMode>(() =>
+    isSpot ? "CROSS" : loadPerpMarketPref(marketId, maxLev).marginMode,
+  );
+  const [accountMode, setAccountMode] = useState<CoreAccountMode>("UNIFIED");
+  const [levModalOpen, setLevModalOpen] = useState(false);
+  const [marginModalOpen, setMarginModalOpen] = useState(false);
+  const [accountModeModalOpen, setAccountModeModalOpen] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const mainPaneRef = useRef<HTMLDivElement | null>(null);
@@ -298,7 +353,14 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   // Reset ticket & transient state on market switch (hydrating cached detail instantly if warm)
   useEffect(() => {
     setSide(isSpot ? "BUY" : "LONG");
-    setLeverage(Math.min(5, maxLev));
+    if (isSpot) {
+      setLeverage(1);
+      setMarginMode("CROSS");
+    } else {
+      const pref = loadPerpMarketPref(marketId, maxLev);
+      setLeverage(pref.leverage);
+      setMarginMode(pref.marginMode);
+    }
     setLimitPrice("");
     setAmountPct(0);
     const cachedDetail = getCachedMarketDetail(marketId);
@@ -307,6 +369,13 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     setHoverOhlc(null);
     latestCandleRef.current = null;
   }, [marketId, isSpot, maxLev]);
+
+  // Sync Unified / Standard account mode from live Lighter Core account snapshot
+  useEffect(() => {
+    const mode = portfolio?.onChain?.accountTradingMode;
+    if (mode === 1) setAccountMode("UNIFIED");
+    else if (mode === 0 && portfolio?.onChain?.found) setAccountMode("STANDARD");
+  }, [portfolio?.onChain?.accountTradingMode, portfolio?.onChain?.found]);
 
   // 1. Instant initial read from backend RAM (zero polling!) + client cache update
   useEffect(() => {
@@ -1142,6 +1211,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         side,
         orderType,
         leverage: isSpot ? 1 : leverage,
+        marginMode: isSpot ? undefined : marginMode,
         price: orderType === "LIMIT" && Number(limitPrice) > 0 ? Number(limitPrice) : undefined,
       };
       if (isSpot && side === "SELL") {
@@ -1209,17 +1279,90 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         }
       : null;
 
+  const handleConfirmLeverage = async (nextLev: number) => {
+    const clamped = Math.min(Math.max(1, maxLev), Math.max(1, Math.round(nextLev)));
+    setLeverage(clamped);
+    savePerpMarketPref(marketId, { leverage: clamped, marginMode });
+    if (!walletAddress || isSpot) {
+      setLevModalOpen(false);
+      return;
+    }
+    setSettingsBusy(true);
+    try {
+      await api.coreUpdateLeverage({
+        address: walletAddress,
+        marketId,
+        leverage: clamped,
+        marginMode,
+      });
+      onToast(`${displayName} leverage set to ${clamped}x`, "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to update leverage", "err");
+    } finally {
+      setSettingsBusy(false);
+      setLevModalOpen(false);
+    }
+  };
+
+  const handleConfirmMarginMode = async (nextMode: PerpMarginMode) => {
+    setMarginMode(nextMode);
+    savePerpMarketPref(marketId, { leverage, marginMode: nextMode });
+    if (!walletAddress || isSpot) {
+      setMarginModalOpen(false);
+      return;
+    }
+    setSettingsBusy(true);
+    try {
+      await api.coreUpdateLeverage({
+        address: walletAddress,
+        marketId,
+        leverage,
+        marginMode: nextMode,
+      });
+      onToast(`${displayName} margin mode set to ${nextMode === "ISOLATED" ? "Isolated" : "Cross"}`, "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to update margin mode", "err");
+    } finally {
+      setSettingsBusy(false);
+      setMarginModalOpen(false);
+    }
+  };
+
+  const handleConfirmAccountMode = async (nextMode: CoreAccountMode) => {
+    if (!walletAddress) {
+      setAccountMode(nextMode);
+      setAccountModeModalOpen(false);
+      onConnectWallet();
+      return;
+    }
+    if (needsEnableTrading) {
+      setAccountModeModalOpen(false);
+      onToast("Enable Trading first to switch account mode", "err");
+      return;
+    }
+    setSettingsBusy(true);
+    try {
+      const res = await api.coreUpdateAccountMode({
+        address: walletAddress,
+        mode: nextMode,
+      });
+      setAccountMode(res.accountTradingMode === 1 ? "UNIFIED" : "STANDARD");
+      if (res.portfolio) setPortfolio(res.portfolio);
+      onToast(`Account mode switched to ${nextMode === "UNIFIED" ? "Unified" : "Standard"}`, "ok");
+      setAccountModeModalOpen(false);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed to switch account mode", "err");
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
   const handleHoverMarket = useCallback(
     (hoveredMarketId: number) => {
       prefetchMarketCandles(hoveredMarketId, tf, 500);
     },
     [tf],
   );
-
-  const leveragePresets = useMemo(() => {
-    const raw = [1, Math.min(5, maxLev), Math.min(10, maxLev), Math.min(20, maxLev), maxLev];
-    return Array.from(new Set(raw)).sort((a, b) => a - b);
-  }, [maxLev]);
 
   const formattedLivePrice = fmtMarketPrice(livePrice, priceDecimals);
 
@@ -1978,6 +2121,36 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       {/* RIGHT EXECUTION RAIL (Chainzy CoreRightPanel × LightFun obsidian terminal) */}
       <aside className="w-full lg:w-[320px] xl:w-[340px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/[0.07] bg-[#090a10] flex flex-col min-h-0 overflow-hidden">
         <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex flex-col gap-3">
+          {/* Top 3-Button Perps Config Bar: Leverage | Cross/Isolated | Unified/Standard */}
+          {!isSpot && (
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setLevModalOpen(true)}
+                title="Set Leverage"
+                className="h-8 rounded-[4px] bg-[#13151f] hover:bg-[#1a1d2b] border border-white/[0.09] hover:border-white/[0.18] font-mono text-[12px] font-semibold text-[#eceef5] tabular-nums transition-[background-color,border-color,transform] active:scale-[0.97] cursor-pointer"
+              >
+                {leverage}x
+              </button>
+              <button
+                type="button"
+                onClick={() => setMarginModalOpen(true)}
+                title="Margin Mode"
+                className="h-8 rounded-[4px] bg-[#13151f] hover:bg-[#1a1d2b] border border-white/[0.09] hover:border-white/[0.18] font-mono text-[12px] font-semibold text-[#eceef5] transition-[background-color,border-color,transform] active:scale-[0.97] cursor-pointer"
+              >
+                {marginMode === "ISOLATED" ? "Isolated" : "Cross"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAccountModeModalOpen(true)}
+                title="Account Mode"
+                className="h-8 rounded-[4px] bg-[#13151f] hover:bg-[#1a1d2b] border border-white/[0.09] hover:border-white/[0.18] font-mono text-[12px] font-semibold text-[#eceef5] transition-[background-color,border-color,transform] active:scale-[0.97] cursor-pointer"
+              >
+                {accountMode === "STANDARD" ? "Standard" : "Unified"}
+              </button>
+            </div>
+          )}
+
           {/* Order Type Tabs + 0% Fee Pill */}
           <div className="flex items-center justify-between border-b border-white/[0.07] pb-2">
             <div className="flex items-center gap-3 font-mono text-[12.5px]">
@@ -2107,39 +2280,6 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             />
           </div>
 
-          {/* Leverage Slider (Perps only) */}
-          {!isSpot && (
-            <div className="space-y-1.5 pt-0.5">
-              <div className="flex items-center justify-between font-mono text-[11.5px]">
-                <span className="text-[#7e8192]">Leverage</span>
-                <span className="text-[#45f3ff] font-bold tabular-nums">{leverage}x</span>
-              </div>
-              <input
-                type="range"
-                min={1}
-                max={maxLev}
-                step={1}
-                value={leverage}
-                onChange={(e) => setLeverage(Number(e.target.value))}
-                className="w-full accent-[#45f3ff] cursor-pointer"
-              />
-              <div className="flex items-center justify-between font-mono text-[10.5px] text-[#666a7c]">
-                {leveragePresets.map((lv) => (
-                  <button
-                    key={lv}
-                    type="button"
-                    onClick={() => setLeverage(lv)}
-                    className={`px-1 py-0.5 rounded-[2px] cursor-pointer transition-colors ${
-                      leverage === lv ? "text-[#45f3ff] font-semibold" : "hover:text-white"
-                    }`}
-                  >
-                    {lv}x
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
           {/* Order Summary Card */}
           <div className="p-2.5 rounded-[4px] bg-[#06060c] border border-white/[0.07] font-mono text-[11.5px] space-y-1.5 text-[#8a8f9e] tabular-nums">
             <div className="flex justify-between">
@@ -2242,6 +2382,35 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           </button>
         </div>
       </aside>
+
+      {!isSpot && (
+        <>
+          <LeverageModal
+            open={levModalOpen}
+            symbol={displayName}
+            currentLeverage={leverage}
+            maxLeverage={maxLev}
+            busy={settingsBusy}
+            onClose={() => setLevModalOpen(false)}
+            onConfirm={(lv) => void handleConfirmLeverage(lv)}
+          />
+          <MarginModeModal
+            open={marginModalOpen}
+            symbol={displayName}
+            currentMode={marginMode}
+            busy={settingsBusy}
+            onClose={() => setMarginModalOpen(false)}
+            onConfirm={(mm) => void handleConfirmMarginMode(mm)}
+          />
+          <AccountModeModal
+            open={accountModeModalOpen}
+            currentMode={accountMode}
+            busy={settingsBusy}
+            onClose={() => setAccountModeModalOpen(false)}
+            onConfirm={(am) => void handleConfirmAccountMode(am)}
+          />
+        </>
+      )}
     </div>
   );
 };
