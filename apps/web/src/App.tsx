@@ -26,7 +26,11 @@ import { DotMatrixIcon } from "./components/DotMatrixIcon";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ToastStack";
 import { TokenTerminal } from "./components/TokenTerminal";
 import { api, type HealthResponse, type LaunchListItem, type WebSessionStatus } from "./lib/api";
-import { prefetchMarketBundle, prefetchMarketCandles } from "./lib/candleCache";
+import {
+  prefetchMarketBundle,
+  prefetchMarketCandles,
+  prefetchMarketDetail,
+} from "./lib/candleCache";
 import { fmtNum, fmtUsd, shortAddr } from "./lib/format";
 import { topicStream } from "./lib/stream";
 import {
@@ -387,10 +391,13 @@ export const App: React.FC = () => {
           preloadMarketAvatars(perpAvatars.slice(48), false);
         }
 
-        // Pre-warm candles for top flagship market if user is landing on /trade without explicit marketId
+        // Pre-warm candles for flagship market + order books for top 6 volume markets
         if (sortedPerps.length > 0) {
           const topId = sortedPerps[0].marketId;
           prefetchMarketCandles(topId, "15m", 500);
+          for (const p of sortedPerps.slice(0, 6)) {
+            prefetchMarketDetail(p.marketId);
+          }
         }
       })
       .catch(() => {});
@@ -423,9 +430,10 @@ export const App: React.FC = () => {
       );
     }
     if (initialCoreRoute?.marketId !== undefined) {
-      // Kick off 15m chart + all-TF bundle immediately on mount in parallel with /api/markets
+      // Kick off 15m chart, all-TF bundle & live order book immediately on mount in parallel
       prefetchMarketCandles(initialCoreRoute.marketId, "15m", 500);
       prefetchMarketBundle(initialCoreRoute.marketId, 400);
+      prefetchMarketDetail(initialCoreRoute.marketId);
     }
     void loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps

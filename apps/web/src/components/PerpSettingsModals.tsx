@@ -98,7 +98,8 @@ export const LeverageModal: React.FC<LeverageModalProps> = ({
   if (!open) return null;
 
   const pct = safeMax > 1 ? ((draft - 1) / (safeMax - 1)) * 100 : 100;
-  const frontierIdx = Math.min(LAST_IDX, Math.round((pct / 100) * LAST_IDX));
+  const frontierIdx = safeMax > 1 ? Math.min(LAST_IDX, Math.round((pct / 100) * LAST_IDX)) : LAST_IDX;
+  const frontierPct = (frontierIdx / LAST_IDX) * 100;
 
   return (
     <div
@@ -136,26 +137,38 @@ export const LeverageModal: React.FC<LeverageModalProps> = ({
               <Minus className="w-3.5 h-3.5" />
             </button>
 
-            <div className="flex-1 h-10 px-3 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus-within:border-white/30 flex items-center justify-center gap-0.5 transition-colors">
-              <input
-                type="number"
-                min={1}
-                max={safeMax}
-                step={1}
-                value={textVal}
-                onChange={(e) => {
-                  const v = e.target.value;
-                  setTextVal(v);
-                  const n = Number(v);
-                  if (Number.isFinite(n) && n >= 1) {
-                    setDraft(Math.min(safeMax, Math.round(n)));
-                  }
-                }}
-                onBlur={() => setTextVal(String(draft))}
-                className="w-16 bg-transparent text-center font-mono text-[17px] font-bold text-white outline-none tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-              />
-              <span className="font-mono text-[14px] font-semibold text-[#7e8192]">x</span>
-            </div>
+            <label className="flex-1 h-10 px-3 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus-within:border-white/30 flex items-center justify-center cursor-text transition-colors">
+              <span className="inline-flex items-baseline justify-center font-mono tabular-nums">
+                <span className="relative inline-block">
+                  <span
+                    aria-hidden="true"
+                    className="invisible whitespace-pre text-[17px] font-bold leading-none px-[1px]"
+                  >
+                    {textVal || "1"}
+                  </span>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    value={textVal}
+                    onChange={(e) => {
+                      const digits = e.target.value.replace(/[^0-9]/g, "").slice(0, 3);
+                      setTextVal(digits);
+                      const n = Number(digits);
+                      if (digits.length > 0 && Number.isFinite(n) && n >= 1) {
+                        setDraft(Math.min(safeMax, Math.round(n)));
+                      }
+                    }}
+                    onBlur={() => setTextVal(String(draft))}
+                    aria-label="Leverage value"
+                    className="absolute inset-0 w-full h-full bg-transparent text-center text-[17px] font-bold text-white leading-none outline-none p-0 m-0"
+                  />
+                </span>
+                <span className="text-[15px] font-semibold text-[#8a8f9e] leading-none select-none">
+                  x
+                </span>
+              </span>
+            </label>
 
             <button
               type="button"
@@ -168,8 +181,8 @@ export const LeverageModal: React.FC<LeverageModalProps> = ({
             </button>
           </div>
 
-          {/* Borderless Monochrome Vertical Tick Scrubber */}
-          <div className="space-y-2">
+          {/* Precision Vertical Tick-Bar Slider (clean progressive brightness fade + solid white active tick) */}
+          <div className="space-y-2 pt-0.5">
             <div
               ref={trackRef}
               role="slider"
@@ -204,40 +217,89 @@ export const LeverageModal: React.FC<LeverageModalProps> = ({
                 draggingRef.current = false;
                 setIsDragging(false);
               }}
-              className="h-8 px-0.5 flex items-center justify-between select-none touch-none cursor-ew-resize outline-none"
+              onKeyDown={(e) => {
+                if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setClamped(draft + 1);
+                } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setClamped(draft - 1);
+                }
+              }}
+              className="relative h-8 px-0.5 flex items-center select-none touch-none cursor-ew-resize outline-none"
             >
-              {Array.from({ length: TICK_COUNT }, (_, idx) => {
-                const tickPct = (idx / LAST_IDX) * 100;
-                const isHalf = idx === 14;
-                const isQuarter = idx === 7 || idx === 21;
-                const isFilled = tickPct <= pct + 0.35;
-                const isFrontier = idx === frontierIdx;
-                const heightPx = isHalf ? 18 : isQuarter ? 15 : 12;
-                const fillRatio = frontierIdx > 0 ? Math.min(1, idx / frontierIdx) : 1;
-                const litAlpha = isFrontier ? 0.98 : 0.7 + fillRatio * 0.24;
-
-                const bgColor = isFilled
-                  ? `rgba(240, 243, 250, ${litAlpha.toFixed(2)})`
-                  : isHalf
-                    ? "rgba(255, 255, 255, 0.36)"
-                    : isQuarter
-                      ? "rgba(255, 255, 255, 0.27)"
-                      : "rgba(255, 255, 255, 0.14)";
-
-                return (
+              <div className="relative w-full h-full flex items-center justify-between">
+                {/* Feathered atmospheric fade along the selected path (dissolves to 0% on left/top/bottom, ends flush behind active tick) */}
+                {frontierIdx > 0 && (
                   <span
-                    key={idx}
                     aria-hidden="true"
                     style={{
-                      width: "2px",
-                      height: `${heightPx}px`,
-                      backgroundColor: bgColor,
-                      transform: isFrontier && isDragging ? "scaleY(1.12)" : "scaleY(1)",
+                      width: `${frontierPct}%`,
+                      background:
+                        "linear-gradient(90deg, rgba(235, 240, 255, 0) 0%, rgba(236, 241, 255, 0.09) 28%, rgba(242, 246, 255, 0.20) 74%, rgba(250, 252, 255, 0.34) 100%)",
+                      maskImage:
+                        "linear-gradient(180deg, transparent 0%, rgba(0, 0, 0, 0.52) 26%, black 50%, rgba(0, 0, 0, 0.52) 74%, transparent 100%)",
+                      WebkitMaskImage:
+                        "linear-gradient(180deg, transparent 0%, rgba(0, 0, 0, 0.52) 26%, black 50%, rgba(0, 0, 0, 0.52) 74%, transparent 100%)",
                     }}
-                    className="block rounded-full transition-[background-color,transform] duration-75"
+                    className="pointer-events-none absolute left-0 top-1/2 -translate-y-1/2 h-[24px] z-0"
                   />
-                );
-              })}
+                )}
+
+                {Array.from({ length: TICK_COUNT }, (_, idx) => {
+                  const isHalf = idx === 14;
+                  const isQuarter = idx === 7 || idx === 21;
+                  const isFrontier = idx === frontierIdx;
+                  const isFilled = idx <= frontierIdx;
+                  const isNearLeft = idx === frontierIdx - 1;
+                  const isRightEcho = idx === frontierIdx + 1;
+
+                  const baseHeight = isHalf ? 16 : isQuarter ? 14 : 11;
+                  const heightPx = isFrontier
+                    ? 22
+                    : isNearLeft
+                      ? Math.max(baseHeight, 14)
+                      : baseHeight;
+                  const widthPx = isFrontier ? 3 : 2;
+
+                  const fillRatio = frontierIdx > 0 ? idx / frontierIdx : 1;
+                  const litAlpha = 0.28 + Math.pow(fillRatio, 1.55) * 0.64;
+
+                  let bgColor: string;
+                  if (isFrontier) {
+                    bgColor = "#ffffff";
+                  } else if (isFilled) {
+                    bgColor = `rgba(236, 240, 250, ${litAlpha.toFixed(2)})`;
+                  } else if (isRightEcho) {
+                    bgColor = isHalf
+                      ? "rgba(236, 240, 250, 0.38)"
+                      : isQuarter
+                        ? "rgba(236, 240, 250, 0.30)"
+                        : "rgba(236, 240, 250, 0.22)";
+                  } else if (isHalf) {
+                    bgColor = "rgba(255, 255, 255, 0.30)";
+                  } else if (isQuarter) {
+                    bgColor = "rgba(255, 255, 255, 0.22)";
+                  } else {
+                    bgColor = "rgba(255, 255, 255, 0.13)";
+                  }
+
+                  return (
+                    <span
+                      key={idx}
+                      aria-hidden="true"
+                      style={{
+                        width: `${widthPx}px`,
+                        height: `${heightPx}px`,
+                        backgroundColor: bgColor,
+                        boxShadow: isFrontier ? "0 0 12px rgba(255, 255, 255, 0.42)" : "none",
+                        transform: isFrontier && isDragging ? "scaleY(1.08)" : "scaleY(1)",
+                      }}
+                      className="relative z-10 block rounded-full transition-[background-color,height,width,box-shadow,transform] duration-75"
+                    />
+                  );
+                })}
+              </div>
             </div>
 
             <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">

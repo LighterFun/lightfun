@@ -26,11 +26,12 @@ export interface CachedMarketDetail {
 
 const MAX_CACHED_SERIES = 72; // up to 12 markets x 6 TFs warm in browser RAM
 const MAX_CACHED_BARS_PER_SERIES = 3000;
-const MAX_CACHED_DETAILS = 24;
+const MAX_CACHED_DETAILS = 48;
 
 const seriesCache = new Map<string, CachedCandleEntry>();
 const detailCache = new Map<number, CachedMarketDetail>();
 const inflightSeries = new Map<string, Promise<LighterCandle[]>>();
+const inflightDetails = new Map<number, Promise<CachedMarketDetail | null>>();
 const inflightBundles = new Map<number, Promise<void>>();
 const bundleWarmedAt = new Map<number, number>();
 
@@ -289,4 +290,68 @@ export function setCachedMarketDetail(
     const oldest = detailCache.keys().next().value;
     if (oldest !== undefined) detailCache.delete(oldest);
   }
+}
+
+export function updateCachedMarketOrderBook(
+  marketId: number,
+  orderBook: OrderBookSnapshot,
+): void {
+  const prev = detailCache.get(marketId);
+  setCachedMarketDetail(marketId, orderBook, prev?.trades ?? []);
+}
+
+export function updateCachedMarketTrades(
+  marketId: number,
+  trades: MarketTrade[],
+): void {
+  const prev = detailCache.get(marketId);
+  setCachedMarketDetail(marketId, prev?.orderBook ?? null, trades);
+}
+
+/**
+ * Single-flight market detail (order book + recent trades) loader shared by
+ * active views, sidebar hover prefetching, and startup top-market warming.
+ */
+export function fetchAndCacheMarketDetail(
+  marketId: number,
+): Promise<CachedMarketDetail | null> {
+  const existing = inflightDetails.get(marketId);
+  if (existing) return existing;
+
+  const task = api
+    .marketDetail(marketId)
+    .then((res) => {
+      const prev = detailCache.get(marketId);
+      const nextBook =
+        res.orderBook && (res.orderBook.asks.length > 0 || res.orderBook.bids.length > 0)
+          ? res.orderBook
+          : prev?.orderBook ?? res.orderBook ?? null;
+      const nextTrades =
+        Array.isArray(res.trades) && res.trades.length > 0
+          ? res.trades
+          : prev?.trades ?? [];
+      setCachedMarketDetail(marketId, nextBook, nextTrades);
+      return detailCache.get(marketId) ?? null;
+    })
+    .catch(() => detailCache.get(marketId) ?? null)
+    .finally(() => {
+      inflightDetails.delete(marketId);
+    });
+
+  inflightDetails.set(marketId, task);
+  return task;
+}
+
+/**
+ * Silently warms order book + recent trades for a market (e.g., on sidebar hover
+ * or initial top-market hydration) so switching tokens shows the book in 0ms.
+ */
+export function prefetchMarketDetail(marketId: number): void {
+  const cached = detailCache.get(marketId);
+  const hasLevels =
+    cached?.orderBook &&
+    (cached.orderBook.asks.length > 0 || cached.orderBook.bids.length > 0);
+  if (hasLevels && cached && Date.now() - cached.fetchedAt < 15_000) return;
+  if (inflightDetails.has(marketId)) return;
+  void fetchAndCacheMarketDetail(marketId);
 }

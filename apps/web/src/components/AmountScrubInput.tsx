@@ -143,6 +143,7 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
   const hudVisible = hudPct !== null;
   const hudLeftPct = hudPct !== null ? Math.max(12, Math.min(88, hudPct)) : 50;
   const frontierIdx = safePct > 0 ? Math.min(LAST_IDX, Math.round((safePct / 100) * LAST_IDX)) : -1;
+  const frontierPct = frontierIdx > 0 ? (frontierIdx / LAST_IDX) * 100 : 0;
 
   return (
     <div className="flex items-center gap-2.5">
@@ -174,15 +175,33 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
           {hudPct ?? 0}%
         </div>
 
-        {/* 29 Precision Vertical Ticks (|||||||||) — subtle height accents at 25% / 50% / 75%, zero dots, zero container */}
-        <div className="w-full h-full flex items-center justify-between">
+        {/* 29 Precision Vertical Ticks (|||||||||) with feathered atmospheric path fade + solid white active tick */}
+        <div className="relative w-full h-full flex items-center justify-between">
+          {frontierIdx > 0 && (
+            <span
+              aria-hidden="true"
+              style={{
+                width: `${frontierPct}%`,
+                background:
+                  "linear-gradient(90deg, rgba(235, 240, 255, 0) 0%, rgba(236, 241, 255, 0.09) 28%, rgba(242, 246, 255, 0.20) 74%, rgba(250, 252, 255, 0.34) 100%)",
+                maskImage:
+                  "linear-gradient(180deg, transparent 0%, rgba(0, 0, 0, 0.52) 26%, black 50%, rgba(0, 0, 0, 0.52) 74%, transparent 100%)",
+                WebkitMaskImage:
+                  "linear-gradient(180deg, transparent 0%, rgba(0, 0, 0, 0.52) 26%, black 50%, rgba(0, 0, 0, 0.52) 74%, transparent 100%)",
+              }}
+              className="pointer-events-none absolute left-0 top-1/2 -translate-y-1/2 h-[22px] z-0"
+            />
+          )}
+
           {Array.from({ length: TICK_COUNT }, (_, idx) => {
             const tickPct = (idx / LAST_IDX) * 100;
             const isHalf = idx === 14;
             const isQuarter = idx === 7 || idx === 21;
 
-            const isFilled = safePct > 0 && tickPct <= safePct + 0.35;
-            const isFrontier = idx === frontierIdx;
+            const isFrontier = frontierIdx >= 0 && idx === frontierIdx;
+            const isFilled = frontierIdx >= 0 && idx <= frontierIdx;
+            const isNearLeft = frontierIdx > 0 && idx === frontierIdx - 1;
+            const isRightEcho = frontierIdx >= 0 && idx === frontierIdx + 1;
             const isHoverPreview =
               !isDragging &&
               hoverPct !== null &&
@@ -190,27 +209,41 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
               !isFilled &&
               tickPct <= hoverPct + 0.35;
 
-            const heightPx = isHalf ? 17 : isQuarter ? 15 : 12;
+            const baseHeight = isHalf ? 16 : isQuarter ? 14 : 11;
+            const heightPx = isFrontier
+              ? 21
+              : isNearLeft
+                ? Math.max(baseHeight, 14)
+                : baseHeight;
+            const widthPx = isFrontier ? 3 : 2;
 
-            // Fill strictly inside the bars themselves with a sleek whitish gradient (zero outside glow)
-            const fillRatio = frontierIdx > 0 ? Math.min(1, idx / frontierIdx) : 1;
-            const litAlpha = isFrontier ? 0.98 : 0.72 + fillRatio * 0.22;
+            // Smooth progressive brightness fade strictly inside the ticks themselves
+            const fillRatio = frontierIdx > 0 ? idx / frontierIdx : 1;
+            const litAlpha = 0.28 + Math.pow(fillRatio, 1.55) * 0.64;
 
             let bgColor: string;
-            if (isFilled) {
-              bgColor = `rgba(240, 243, 250, ${litAlpha.toFixed(2)})`;
+            if (isFrontier) {
+              bgColor = "#ffffff";
+            } else if (isFilled) {
+              bgColor = `rgba(236, 240, 250, ${litAlpha.toFixed(2)})`;
             } else if (isHoverPreview) {
               bgColor = isHalf
-                ? "rgba(240, 243, 250, 0.46)"
+                ? "rgba(236, 240, 250, 0.42)"
                 : isQuarter
-                  ? "rgba(240, 243, 250, 0.38)"
-                  : "rgba(240, 243, 250, 0.28)";
+                  ? "rgba(236, 240, 250, 0.34)"
+                  : "rgba(236, 240, 250, 0.24)";
+            } else if (isRightEcho) {
+              bgColor = isHalf
+                ? "rgba(236, 240, 250, 0.38)"
+                : isQuarter
+                  ? "rgba(236, 240, 250, 0.30)"
+                  : "rgba(236, 240, 250, 0.22)";
             } else if (isHalf) {
-              bgColor = "rgba(255, 255, 255, 0.36)";
+              bgColor = "rgba(255, 255, 255, 0.30)";
             } else if (isQuarter) {
-              bgColor = "rgba(255, 255, 255, 0.27)";
+              bgColor = "rgba(255, 255, 255, 0.22)";
             } else {
-              bgColor = "rgba(255, 255, 255, 0.14)";
+              bgColor = "rgba(255, 255, 255, 0.13)";
             }
 
             return (
@@ -218,12 +251,13 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
                 key={idx}
                 aria-hidden="true"
                 style={{
-                  width: "2px",
+                  width: `${widthPx}px`,
                   height: `${heightPx}px`,
                   backgroundColor: bgColor,
-                  transform: isFrontier && isDragging ? "scaleY(1.1)" : "scaleY(1)",
+                  boxShadow: isFrontier ? "0 0 12px rgba(255, 255, 255, 0.42)" : "none",
+                  transform: isFrontier && isDragging ? "scaleY(1.08)" : "scaleY(1)",
                 }}
-                className="block rounded-full transition-[background-color,transform] duration-75"
+                className="relative z-10 block rounded-full transition-[background-color,height,width,box-shadow,transform] duration-75"
               />
             );
           })}

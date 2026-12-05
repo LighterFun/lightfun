@@ -714,3 +714,18 @@
   animation-fill-mode: forwards;
   will-change: transform;
 }
+
+/* Order Book cold-switch shimmer (subtle dark-terminal wave) */
+@keyframes obShimmer {
+  0%,
+  100% {
+    opacity: 0.38;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+.ob-skel-bar {
+  animation: obShimmer 1.35s ease-in-out infinite;
+}

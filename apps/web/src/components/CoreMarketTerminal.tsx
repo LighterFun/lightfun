@@ -32,14 +32,17 @@ import {
   CORE_TF_SECONDS,
   applyLiveCandleToCache,
   fetchAndCacheCandles,
+  fetchAndCacheMarketDetail,
   getCachedCandles,
   getCachedMarketDetail,
   markCachedSeriesHasMore,
   normalizeClientCandles,
   prefetchMarketBundle,
   prefetchMarketCandles,
+  prefetchMarketDetail,
   setCachedCandles,
-  setCachedMarketDetail,
+  updateCachedMarketOrderBook,
+  updateCachedMarketTrades,
   type CoreCandleTF,
 } from "../lib/candleCache";
 import {
@@ -269,8 +272,16 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const [historyLoading, setHistoryLoading] = useState(false);
   const [latestCandle, setLatestCandle] = useState<LighterCandle | null>(null);
   const [hoverOhlc, setHoverOhlc] = useState<OhlcLegend | null>(null);
-  const [book, setBook] = useState<OrderBookSnapshot | null>(null);
-  const [trades, setTrades] = useState<MarketTrade[]>([]);
+  const [book, setBook] = useState<OrderBookSnapshot | null>(
+    () => getCachedMarketDetail(marketId)?.orderBook ?? null,
+  );
+  const [trades, setTrades] = useState<MarketTrade[]>(
+    () => getCachedMarketDetail(marketId)?.trades ?? [],
+  );
+  const [bookLoading, setBookLoading] = useState<boolean>(() => {
+    const cached = getCachedMarketDetail(marketId)?.orderBook;
+    return !(cached && (cached.asks.length > 0 || cached.bids.length > 0));
+  });
   const [freshTradeIds, setFreshTradeIds] = useState<Set<number>>(new Set());
   const [portfolio, setPortfolio] = useState<CorePortfolio | null>(null);
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
@@ -364,8 +375,12 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     setLimitPrice("");
     setAmountPct(0);
     const cachedDetail = getCachedMarketDetail(marketId);
-    setBook(cachedDetail?.orderBook ?? null);
+    const cachedBook = cachedDetail?.orderBook ?? null;
+    setBook(cachedBook);
     setTrades(cachedDetail?.trades ?? []);
+    setBookLoading(
+      !(cachedBook && (cachedBook.asks.length > 0 || cachedBook.bids.length > 0)),
+    );
     setHoverOhlc(null);
     latestCandleRef.current = null;
   }, [marketId, isSpot, maxLev]);
@@ -377,20 +392,18 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     else if (mode === 0 && portfolio?.onChain?.found) setAccountMode("STANDARD");
   }, [portfolio?.onChain?.accountTradingMode, portfolio?.onChain?.found]);
 
-  // 1. Instant initial read from backend RAM (zero polling!) + client cache update
+  // 1. Instant single-flight read (reuses hover/startup prefetch if already in-flight)
   useEffect(() => {
     let cancelled = false;
-    api
-      .marketDetail(marketId)
-      .then((res) => {
-        if (cancelled) return;
-        const nextBook = res.orderBook ?? null;
-        const nextTrades = Array.isArray(res.trades) ? res.trades : [];
-        if (nextBook) setBook(nextBook);
-        setTrades(nextTrades);
-        setCachedMarketDetail(marketId, nextBook, nextTrades);
+    fetchAndCacheMarketDetail(marketId)
+      .then((detail) => {
+        if (cancelled || !detail) return;
+        if (detail.orderBook) setBook(detail.orderBook);
+        setTrades(detail.trades);
       })
-      .catch(() => {});
+      .finally(() => {
+        if (!cancelled) setBookLoading(false);
+      });
     return () => {
       cancelled = true;
     };
@@ -664,6 +677,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         const snap = ev.payload as unknown as OrderBookSnapshot;
         if (snap.marketId === marketId) {
           setBook(snap);
+          setBookLoading(false);
+          updateCachedMarketOrderBook(marketId, snap);
         }
       } else if (ev.type === "MARKET_TRADE" && ev.payload) {
         const p = ev.payload as { marketId?: number; trades?: MarketTrade[] };
@@ -674,7 +689,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             const fresh = p.trades!.filter((t) => !seen.has(t.tradeId));
             if (fresh.length === 0) return prev;
             for (const f of fresh) incomingIds.push(f.tradeId);
-            return [...fresh, ...prev].slice(0, 60);
+            const merged = [...fresh, ...prev].slice(0, 60);
+            updateCachedMarketTrades(marketId, merged);
+            return merged;
           });
           if (incomingIds.length > 0) {
             setFreshTradeIds((prev) => {
@@ -1258,13 +1275,34 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     }
   };
 
-  const asksDisplay = (book?.asks ?? []).slice(0, 13).reverse();
-  const bidsDisplay = (book?.bids ?? []).slice(0, 13);
+  const asksDisplay = (book?.asks ?? []).slice(0, 18).reverse();
+  const bidsDisplay = (book?.bids ?? []).slice(0, 18);
+  const hasBookLevels = asksDisplay.length > 0 || bidsDisplay.length > 0;
   const maxBookTotal = Math.max(
     1e-9,
     ...asksDisplay.map((a) => a.total),
     ...bidsDisplay.map((b) => b.total),
   );
+  const bestAskPrice =
+    book?.bestAsk && book.bestAsk > 0
+      ? book.bestAsk
+      : asksDisplay[asksDisplay.length - 1]?.price ?? 0;
+  const bestBidPrice =
+    book?.bestBid && book.bestBid > 0 ? book.bestBid : bidsDisplay[0]?.price ?? 0;
+  const bookSpreadPct =
+    bestAskPrice > 0 && bestBidPrice > 0 && bestAskPrice >= bestBidPrice
+      ? ((bestAskPrice - bestBidPrice) / ((bestAskPrice + bestBidPrice) / 2)) * 100
+      : book && Number.isFinite(book.spreadBps) && book.spreadBps > 0
+        ? book.spreadBps / 100
+        : null;
+  const totalAskDepth = asksDisplay.length > 0 ? asksDisplay[0].total : 0;
+  const totalBidDepth =
+    bidsDisplay.length > 0 ? bidsDisplay[bidsDisplay.length - 1].total : 0;
+  const totalVisibleDepth = totalAskDepth + totalBidDepth;
+  const bidPressurePct =
+    totalVisibleDepth > 0
+      ? Math.max(8, Math.min(92, Math.round((totalBidDepth / totalVisibleDepth) * 100)))
+      : 50;
 
   const favKey = makeMarketFavKey(isSpot ? "SPOT" : "PERP", marketId);
   const isCurrentFav = favorites.has(favKey);
@@ -1360,6 +1398,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const handleHoverMarket = useCallback(
     (hoveredMarketId: number) => {
       prefetchMarketCandles(hoveredMarketId, tf, 500);
+      prefetchMarketDetail(hoveredMarketId);
     },
     [tf],
   );
@@ -1686,77 +1725,201 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
 
                   {bookTab === "book" ? (
                     <div className="flex-1 min-h-0 flex flex-col font-mono text-[11px] tabular-nums overflow-hidden">
-                      <div className="grid grid-cols-2 px-2.5 py-1 text-[10px] text-[#666a7c] border-b border-white/[0.04]">
-                        <span>Price (USDC)</span>
+                      <div className="shrink-0 grid grid-cols-2 px-2.5 py-1.5 text-[10px] tracking-[0.02em] text-[#6d7184] border-b border-white/[0.05] bg-[#07080d]">
+                        <span>Price ({quoteSymbol})</span>
                         <span className="text-right">Size ({baseSymbol})</span>
                       </div>
 
                       {/* Asks */}
-                      <div className="flex-1 flex flex-col justify-end overflow-hidden py-0.5">
-                        {asksDisplay.map((lvl, idx) => (
-                          <button
-                            key={`a-${idx}`}
-                            type="button"
-                            onClick={() => {
-                              setOrderType("LIMIT");
-                              setLimitPrice(String(lvl.price));
-                            }}
-                            className="relative w-full grid grid-cols-2 px-2.5 py-[2.5px] hover:bg-white/[0.05] text-left cursor-pointer"
-                          >
-                            <div
-                              className="absolute right-0 top-0 bottom-0 bg-[#ff6678]/16 pointer-events-none"
-                              style={{
-                                width: `${Math.min(100, (lvl.total / maxBookTotal) * 100)}%`,
-                              }}
-                            />
-                            <span className="relative text-[#ff6678]">
-                              {fmtBookPrice(lvl.price, priceDecimals)}
-                            </span>
-                            <span className="relative text-right text-[#c7cbd6]">
-                              {fmtNum(lvl.size, 4)}
-                            </span>
-                          </button>
-                        ))}
+                      <div className="flex-1 min-h-0 flex flex-col justify-end overflow-hidden py-0.5">
+                        {asksDisplay.length > 0 ? (
+                          asksDisplay.map((lvl, idx) => {
+                            const depthPct = Math.min(100, (lvl.total / maxBookTotal) * 100);
+                            return (
+                              <button
+                                key={`a-${idx}`}
+                                type="button"
+                                onClick={() => {
+                                  setOrderType("LIMIT");
+                                  setLimitPrice(String(lvl.price));
+                                }}
+                                className="group relative w-full grid grid-cols-2 items-center px-2.5 h-[22px] shrink-0 hover:bg-white/[0.055] text-left cursor-pointer transition-colors"
+                              >
+                                <div
+                                  className="absolute right-0 top-[1px] bottom-[1px] pointer-events-none transition-[width] duration-150 ease-out"
+                                  style={{
+                                    width: `${depthPct}%`,
+                                    background:
+                                      "linear-gradient(270deg, rgba(255, 102, 120, 0.22) 0%, rgba(255, 102, 120, 0.05) 100%)",
+                                  }}
+                                />
+                                <span className="relative text-[#ff6678] font-medium group-hover:text-[#ff8392] transition-colors">
+                                  {fmtBookPrice(lvl.price, priceDecimals)}
+                                </span>
+                                <span className="relative text-right text-[#c9cdd9] group-hover:text-white transition-colors">
+                                  {fmtNum(lvl.size, 4)}
+                                </span>
+                              </button>
+                            );
+                          })
+                        ) : bookLoading ? (
+                          Array.from({ length: 16 }, (_, i) => {
+                            const depthW = Math.max(12, Math.round(88 - i * 4.8));
+                            const sizeW = 34 + ((i * 19) % 28);
+                            return (
+                              <div
+                                key={`ask-sk-${i}`}
+                                className="relative w-full grid grid-cols-2 items-center px-2.5 h-[22px] shrink-0"
+                              >
+                                <div
+                                  className="absolute right-0 top-[1px] bottom-[1px] ob-skel-bar"
+                                  style={{
+                                    width: `${depthW}%`,
+                                    animationDelay: `${(15 - i) * 35}ms`,
+                                    background:
+                                      "linear-gradient(270deg, rgba(255, 102, 120, 0.10) 0%, rgba(255, 102, 120, 0.02) 100%)",
+                                  }}
+                                />
+                                <span
+                                  className="relative h-[9px] w-[58px] rounded-[2px] bg-[#ff6678]/[0.16] ob-skel-bar"
+                                  style={{ animationDelay: `${(15 - i) * 35}ms` }}
+                                />
+                                <span
+                                  className="relative justify-self-end h-[9px] rounded-[2px] bg-white/[0.065] ob-skel-bar"
+                                  style={{
+                                    width: `${sizeW}px`,
+                                    animationDelay: `${(15 - i) * 35 + 90}ms`,
+                                  }}
+                                />
+                              </div>
+                            );
+                          })
+                        ) : (
+                          <div className="my-auto text-center text-[11px] text-[#5c6072]">
+                            No active asks
+                          </div>
+                        )}
                       </div>
 
-                      {/* Mid Price Divider */}
-                      <div className="shrink-0 px-2.5 py-1.5 border-y border-white/[0.07] bg-[#0b0d15] flex items-center">
-                        <span className="text-[13px] font-bold text-white">
+                      {/* Mid Price & Live Spread Divider */}
+                      <div className="shrink-0 px-2.5 py-2 border-y border-white/[0.07] bg-[#0b0d16] flex items-center justify-between gap-2">
+                        <span className="text-[13.5px] font-bold tracking-[-0.02em] text-white leading-none">
                           {fmtMarketPrice(livePrice, priceDecimals)}
                         </span>
+                        {bookSpreadPct !== null ? (
+                          <span className="text-[10px] text-[#7e8192] leading-none whitespace-nowrap">
+                            Spread{" "}
+                            <span className="text-[#b8bdcc] font-medium">
+                              {bookSpreadPct < 0.01
+                                ? bookSpreadPct.toFixed(3)
+                                : bookSpreadPct.toFixed(2)}
+                              %
+                            </span>
+                          </span>
+                        ) : bookLoading ? (
+                          <span className="h-[9px] w-[62px] rounded-[2px] bg-white/[0.07] ob-skel-bar" />
+                        ) : null}
                       </div>
 
                       {/* Bids */}
-                      <div className="flex-1 flex flex-col overflow-hidden py-0.5">
-                        {bidsDisplay.map((lvl, idx) => (
-                          <button
-                            key={`b-${idx}`}
-                            type="button"
-                            onClick={() => {
-                              setOrderType("LIMIT");
-                              setLimitPrice(String(lvl.price));
-                            }}
-                            className="relative w-full grid grid-cols-2 px-2.5 py-[2.5px] hover:bg-white/[0.05] text-left cursor-pointer"
-                          >
-                            <div
-                              className="absolute right-0 top-0 bottom-0 bg-[#3cffb2]/14 pointer-events-none"
-                              style={{
-                                width: `${Math.min(100, (lvl.total / maxBookTotal) * 100)}%`,
-                              }}
-                            />
-                            <span className="relative text-[#3cffb2]">
-                              {fmtBookPrice(lvl.price, priceDecimals)}
-                            </span>
-                            <span className="relative text-right text-[#c7cbd6]">
-                              {fmtNum(lvl.size, 4)}
-                            </span>
-                          </button>
-                        ))}
+                      <div className="flex-1 min-h-0 flex flex-col justify-start overflow-hidden py-0.5">
+                        {bidsDisplay.length > 0 ? (
+                          bidsDisplay.map((lvl, idx) => {
+                            const depthPct = Math.min(100, (lvl.total / maxBookTotal) * 100);
+                            return (
+                              <button
+                                key={`b-${idx}`}
+                                type="button"
+                                onClick={() => {
+                                  setOrderType("LIMIT");
+                                  setLimitPrice(String(lvl.price));
+                                }}
+                                className="group relative w-full grid grid-cols-2 items-center px-2.5 h-[22px] shrink-0 hover:bg-white/[0.055] text-left cursor-pointer transition-colors"
+                              >
+                                <div
+                                  className="absolute right-0 top-[1px] bottom-[1px] pointer-events-none transition-[width] duration-150 ease-out"
+                                  style={{
+                                    width: `${depthPct}%`,
+                                    background:
+                                      "linear-gradient(270deg, rgba(60, 255, 178, 0.19) 0%, rgba(60, 255, 178, 0.04) 100%)",
+                                  }}
+                                />
+                                <span className="relative text-[#3cffb2] font-medium group-hover:text-[#6fffc8] transition-colors">
+                                  {fmtBookPrice(lvl.price, priceDecimals)}
+                                </span>
+                                <span className="relative text-right text-[#c9cdd9] group-hover:text-white transition-colors">
+                                  {fmtNum(lvl.size, 4)}
+                                </span>
+                              </button>
+                            );
+                          })
+                        ) : bookLoading ? (
+                          Array.from({ length: 16 }, (_, i) => {
+                            const depthW = Math.min(88, Math.round(14 + i * 4.8));
+                            const sizeW = 36 + ((i * 23) % 26);
+                            return (
+                              <div
+                                key={`bid-sk-${i}`}
+                                className="relative w-full grid grid-cols-2 items-center px-2.5 h-[22px] shrink-0"
+                              >
+                                <div
+                                  className="absolute right-0 top-[1px] bottom-[1px] ob-skel-bar"
+                                  style={{
+                                    width: `${depthW}%`,
+                                    animationDelay: `${i * 35}ms`,
+                                    background:
+                                      "linear-gradient(270deg, rgba(60, 255, 178, 0.09) 0%, rgba(60, 255, 178, 0.02) 100%)",
+                                  }}
+                                />
+                                <span
+                                  className="relative h-[9px] w-[58px] rounded-[2px] bg-[#3cffb2]/[0.15] ob-skel-bar"
+                                  style={{ animationDelay: `${i * 35}ms` }}
+                                />
+                                <span
+                                  className="relative justify-self-end h-[9px] rounded-[2px] bg-white/[0.065] ob-skel-bar"
+                                  style={{
+                                    width: `${sizeW}px`,
+                                    animationDelay: `${i * 35 + 90}ms`,
+                                  }}
+                                />
+                              </div>
+                            );
+                          })
+                        ) : (
+                          <div className="my-auto text-center text-[11px] text-[#5c6072]">
+                            No active bids
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Sleek Bid / Ask Depth Ratio Footer */}
+                      <div className="shrink-0 px-2.5 py-1.5 border-t border-white/[0.06] bg-[#07080d] space-y-1">
+                        <div className="flex items-center justify-between text-[9.5px] leading-none">
+                          <span className={hasBookLevels ? "text-[#3cffb2]/90 font-medium" : "text-[#585c6e]"}>
+                            B {hasBookLevels ? `${bidPressurePct}%` : "—"}
+                          </span>
+                          <span className={hasBookLevels ? "text-[#ff6678]/90 font-medium" : "text-[#585c6e]"}>
+                            {hasBookLevels ? `${100 - bidPressurePct}%` : "—"} S
+                          </span>
+                        </div>
+                        <div className="h-[3px] w-full rounded-full overflow-hidden bg-white/[0.06] flex gap-[2px]">
+                          <div
+                            className={`h-full rounded-l-full transition-[width] duration-300 ease-out ${
+                              hasBookLevels ? "bg-[#3cffb2]/75" : "bg-white/[0.1] ob-skel-bar"
+                            }`}
+                            style={{ width: `${hasBookLevels ? bidPressurePct : 50}%` }}
+                          />
+                          <div
+                            className={`h-full flex-1 rounded-r-full transition-colors ${
+                              hasBookLevels ? "bg-[#ff6678]/75" : "bg-white/[0.07] ob-skel-bar"
+                            }`}
+                          />
+                        </div>
                       </div>
                     </div>
                   ) : (
                     <div className="flex-1 overflow-y-auto font-mono text-[11px] tabular-nums">
-                      <div className="grid grid-cols-[1fr_0.95fr_0.65fr] px-2.5 py-1 text-[10px] text-[#666a7c] border-b border-white/[0.04]">
+                      <div className="grid grid-cols-[1fr_0.95fr_0.65fr] px-2.5 py-1.5 text-[10px] tracking-[0.02em] text-[#6d7184] border-b border-white/[0.05] bg-[#07080d]">
                         <span>Price</span>
                         <span className="text-right">{isSpot ? "Value" : "Size"}</span>
                         <span className="text-right">Time</span>
@@ -1791,9 +1954,34 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                           </div>
                         );
                       })}
-                      {trades.length === 0 && (
+                      {trades.length === 0 && bookLoading && (
+                        <div>
+                          {Array.from({ length: 18 }, (_, i) => (
+                            <div
+                              key={`tr-sk-${i}`}
+                              className="grid grid-cols-[1fr_0.95fr_0.65fr] items-center px-2.5 h-[24px] border-b border-white/[0.03]"
+                            >
+                              <span
+                                className={`h-[9px] w-[54px] rounded-[2px] ob-skel-bar ${
+                                  i % 2 === 0 ? "bg-[#3cffb2]/[0.14]" : "bg-[#ff6678]/[0.15]"
+                                }`}
+                                style={{ animationDelay: `${i * 35}ms` }}
+                              />
+                              <span
+                                className="justify-self-end h-[9px] w-[38px] rounded-[2px] bg-white/[0.065] ob-skel-bar"
+                                style={{ animationDelay: `${i * 35 + 80}ms` }}
+                              />
+                              <span
+                                className="justify-self-end h-[9px] w-[24px] rounded-[2px] bg-white/[0.05] ob-skel-bar"
+                                style={{ animationDelay: `${i * 35 + 140}ms` }}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {trades.length === 0 && !bookLoading && (
                         <div className="py-8 text-center text-[11.5px] text-[#666a7c]">
-                          Waiting for live fills...
+                          No recent trades yet
                         </div>
                       )}
                     </div>
