@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 
 const TICK_COUNT = 29; // Indices 0..28 => exact quarters at 7 (25%), 14 (50%), 21 (75%), 28 (100%)
 const LAST_IDX = TICK_COUNT - 1;
-const MILESTONES = new Set([7, 14, 21]);
 
 export function formatScrubAmount(raw: number, isUsd = true): string {
   if (!Number.isFinite(raw) || raw <= 0) return "0";
@@ -34,8 +33,8 @@ export interface AmountScrubInputProps {
   onPercentChange: (pct: number) => void;
   /** Unit label rendered inside the right end of the amount box (e.g. "USDC", "LIT", "TKA"). */
   unit: string;
-  /** Color theme matching the active order side. */
-  tone: "buy" | "sell";
+  /** Reserved for semantic side context. */
+  tone?: "buy" | "sell";
   placeholder?: string;
 }
 
@@ -45,7 +44,6 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
   percent,
   onPercentChange,
   unit,
-  tone,
   placeholder = "0.00",
 }) => {
   const trackRef = useRef<HTMLDivElement | null>(null);
@@ -62,7 +60,7 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
     const el = trackRef.current;
     if (!el) return 0;
     const rect = el.getBoundingClientRect();
-    const padX = 10;
+    const padX = 2;
     const usable = Math.max(1, rect.width - padX * 2);
     const ratio = (clientX - rect.left - padX) / usable;
     return snapPercent(ratio * 100);
@@ -141,20 +139,14 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
     }
   };
 
-  const isBuy = tone === "buy";
-  const accentHex = isBuy ? "#3cffb2" : "#ff6678";
-  const accentRgb = isBuy ? "60, 255, 178" : "255, 102, 120";
   const hudPct = isDragging ? safePct : hoverPct;
   const hudVisible = hudPct !== null;
-  const hudIsMilestone = hudPct === 25 || hudPct === 50 || hudPct === 75 || hudPct === 100;
-  const hudLeftPct = hudPct !== null ? Math.max(15, Math.min(85, hudPct)) : 50;
-
-  // Closest active frontier tick index when > 0%
+  const hudLeftPct = hudPct !== null ? Math.max(12, Math.min(88, hudPct)) : 50;
   const frontierIdx = safePct > 0 ? Math.min(LAST_IDX, Math.round((safePct / 100) * LAST_IDX)) : -1;
 
   return (
-    <div className="flex items-stretch gap-2">
-      {/* LEFT: Futuristic OLED Vertical Tick-Meter Horizontal Scrubber */}
+    <div className="flex items-center gap-2.5">
+      {/* LEFT: Containerless Vertical Tick-Bar Horizontal Scrubber (fills strictly inside the ticks in crisp off-white) */}
       <div
         ref={trackRef}
         role="slider"
@@ -169,53 +161,25 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
         onPointerCancel={handlePointerUp}
         onPointerLeave={handlePointerLeave}
         onKeyDown={handleKeyDown}
-        className={`relative flex-1 min-w-0 h-11 px-2.5 rounded-[4px] bg-[#06060c] border flex items-center select-none touch-none cursor-ew-resize outline-none focus-visible:border-[#45f3ff]/60 transition-[border-color,box-shadow] duration-150 ${
-          isDragging
-            ? isBuy
-              ? "border-[#3cffb2]/50 shadow-[inset_0_0_16px_rgba(60,255,178,0.08)]"
-              : "border-[#ff6678]/50 shadow-[inset_0_0_16px_rgba(255,102,120,0.09)]"
-            : "border-white/[0.1] hover:border-white/[0.19]"
-        }`}
+        className="relative flex-1 min-w-0 h-9 px-0.5 flex items-center select-none touch-none cursor-ew-resize outline-none focus-visible:ring-1 focus-visible:ring-white/30 rounded-[3px]"
       >
-        {/* Subtle ambient OLED under-glow clipped strictly to the active fill width */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-[1px] rounded-[3px] overflow-hidden"
-        >
-          <div
-            className="h-full"
-            style={{
-              width: `${safePct}%`,
-              background: `linear-gradient(90deg, rgba(${accentRgb}, 0.03) 0%, rgba(${accentRgb}, 0.14) 100%)`,
-            }}
-          />
-        </div>
-
-        {/* Floating HUD % readout pill (appears strictly while hovering or dragging) */}
+        {/* Floating HUD % readout pill (visible strictly while hovering or dragging) */}
         <div
           aria-hidden="true"
           style={{ left: `${hudLeftPct}%` }}
-          className={`pointer-events-none absolute -top-7 -translate-x-1/2 z-30 px-1.5 h-5 rounded-[3px] bg-[#10131e]/95 border border-white/[0.14] shadow-[0_4px_12px_rgba(0,0,0,0.7)] font-mono text-[10.5px] font-semibold tabular-nums flex items-center justify-center transition-[opacity,transform] duration-100 ${
+          className={`pointer-events-none absolute -top-6 -translate-x-1/2 z-30 px-1.5 h-[19px] rounded-[3px] bg-[#131622]/95 border border-white/[0.12] shadow-[0_4px_10px_rgba(0,0,0,0.65)] font-mono text-[10px] font-semibold tabular-nums text-[#f2f4fa] flex items-center justify-center transition-[opacity,transform] duration-100 ${
             hudVisible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-1"
-          } ${
-            hudIsMilestone
-              ? isBuy
-                ? "text-[#3cffb2]"
-                : "text-[#ff6678]"
-              : "text-white"
           }`}
         >
           {hudPct ?? 0}%
         </div>
 
-        {/* 29 Precision Vertical Ticks (|||||||||) with tall, brighter milestones at 25% / 50% / 75% */}
-        <div className="relative z-10 w-full h-full flex items-center justify-between">
+        {/* 29 Precision Vertical Ticks (|||||||||) — subtle height accents at 25% / 50% / 75%, zero dots, zero container */}
+        <div className="w-full h-full flex items-center justify-between">
           {Array.from({ length: TICK_COUNT }, (_, idx) => {
             const tickPct = (idx / LAST_IDX) * 100;
             const isHalf = idx === 14;
             const isQuarter = idx === 7 || idx === 21;
-            const isMilestone = MILESTONES.has(idx);
-            const isEdge = idx === 0 || idx === LAST_IDX;
 
             const isFilled = safePct > 0 && tickPct <= safePct + 0.35;
             const isFrontier = idx === frontierIdx;
@@ -226,75 +190,48 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
               !isFilled &&
               tickPct <= hoverPct + 0.35;
 
-            const heightPx = isHalf ? 24 : isQuarter ? 19 : isEdge ? 14 : 11;
-            const widthPx = isHalf ? 2.5 : 2;
+            const heightPx = isHalf ? 17 : isQuarter ? 15 : 12;
 
-            // Graduated OLED intensity across the filled range (0.68 -> 1.0)
+            // Fill strictly inside the bars themselves with a sleek whitish gradient (zero outside glow)
             const fillRatio = frontierIdx > 0 ? Math.min(1, idx / frontierIdx) : 1;
-            const litAlpha = isFrontier ? 1 : 0.62 + fillRatio * 0.34;
+            const litAlpha = isFrontier ? 0.98 : 0.72 + fillRatio * 0.22;
 
             let bgColor: string;
-            let glow = "none";
-
             if (isFilled) {
-              bgColor = isFrontier ? accentHex : `rgba(${accentRgb}, ${litAlpha.toFixed(2)})`;
-              if (isFrontier) {
-                glow = `0 0 8px rgba(${accentRgb}, 0.85)`;
-              } else if (isMilestone) {
-                glow = `0 0 5px rgba(${accentRgb}, 0.5)`;
-              }
+              bgColor = `rgba(240, 243, 250, ${litAlpha.toFixed(2)})`;
             } else if (isHoverPreview) {
-              bgColor = isMilestone
-                ? `rgba(${accentRgb}, 0.52)`
-                : `rgba(${accentRgb}, 0.28)`;
+              bgColor = isHalf
+                ? "rgba(240, 243, 250, 0.46)"
+                : isQuarter
+                  ? "rgba(240, 243, 250, 0.38)"
+                  : "rgba(240, 243, 250, 0.28)";
             } else if (isHalf) {
-              bgColor = "rgba(255, 255, 255, 0.44)";
+              bgColor = "rgba(255, 255, 255, 0.36)";
             } else if (isQuarter) {
-              bgColor = "rgba(255, 255, 255, 0.32)";
-            } else if (isEdge) {
-              bgColor = "rgba(255, 255, 255, 0.2)";
+              bgColor = "rgba(255, 255, 255, 0.27)";
             } else {
-              bgColor = "rgba(255, 255, 255, 0.13)";
+              bgColor = "rgba(255, 255, 255, 0.14)";
             }
 
             return (
               <span
                 key={idx}
                 aria-hidden="true"
-                className="relative flex flex-col items-center justify-center h-full"
-              >
-                <span
-                  style={{
-                    width: `${widthPx}px`,
-                    height: `${heightPx}px`,
-                    backgroundColor: bgColor,
-                    boxShadow: glow,
-                    transform: isFrontier && isDragging ? "scaleY(1.12)" : "scaleY(1)",
-                  }}
-                  className="block rounded-full transition-[background-color,box-shadow,transform] duration-75"
-                />
-                {isMilestone && (
-                  <span
-                    style={{
-                      backgroundColor: isFilled
-                        ? accentHex
-                        : isHoverPreview
-                          ? `rgba(${accentRgb}, 0.55)`
-                          : isHalf
-                            ? "rgba(255, 255, 255, 0.4)"
-                            : "rgba(255, 255, 255, 0.26)",
-                    }}
-                    className="absolute bottom-[3px] w-[2px] h-[2px] rounded-full transition-colors duration-75"
-                  />
-                )}
-              </span>
+                style={{
+                  width: "2px",
+                  height: `${heightPx}px`,
+                  backgroundColor: bgColor,
+                  transform: isFrontier && isDragging ? "scaleY(1.1)" : "scaleY(1)",
+                }}
+                className="block rounded-full transition-[background-color,transform] duration-75"
+              />
             );
           })}
         </div>
       </div>
 
-      {/* RIGHT: Compact Numeric Amount Box (100 USDC) */}
-      <div className="w-[126px] shrink-0 h-11 px-2.5 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus-within:border-[#45f3ff]/55 flex items-center gap-1.5 transition-colors">
+      {/* RIGHT: Compact Numeric Amount Box */}
+      <div className="w-[104px] shrink-0 h-9 px-2 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus-within:border-white/30 flex items-center gap-1 transition-colors">
         <input
           type="number"
           step="any"
@@ -302,9 +239,9 @@ export const AmountScrubInput: React.FC<AmountScrubInputProps> = ({
           value={value}
           onChange={(e) => onValueChange(e.target.value)}
           placeholder={placeholder}
-          className="w-full min-w-0 bg-transparent outline-none font-mono text-[14.5px] font-semibold text-white tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+          className="w-full min-w-0 bg-transparent outline-none font-mono text-[13px] font-semibold text-white tabular-nums [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
         />
-        <span className="shrink-0 font-mono text-[11px] text-[#7e8192] select-none max-w-[46px] truncate">
+        <span className="shrink-0 font-mono text-[10px] text-[#7e8192] select-none max-w-[38px] truncate">
           {unit}
         </span>
       </div>

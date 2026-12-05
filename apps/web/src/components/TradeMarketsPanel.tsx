@@ -604,121 +604,116 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
           : "w-[min(calc(100vw-1.5rem),700px)] h-[min(calc(100dvh-140px),560px)] rounded-[6px] border border-white/[0.11] shadow-[0_24px_64px_rgba(0,0,0,0.78)] overflow-hidden"
       }`}
     >
-      {/* Top Tabs Bar (★ | Perps | Spot | EVM Devnet) */}
-      <div className="shrink-0 h-10 px-3 border-b border-white/[0.07] flex items-center gap-1 bg-[#090a12]">
-        <button
-          type="button"
-          onClick={() => setFavOnly((v) => !v)}
-          aria-pressed={favOnly}
-          aria-label="Favorite markets"
-          title="Favorites"
-          className={`h-7 w-6 -ml-[5.5px] inline-flex items-center justify-center rounded-[3px] transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
-            favOnly
-              ? "bg-[#f5c95c]/15 text-[#f5c95c]"
-              : "text-[#6d7184] hover:text-[#f5c95c] hover:bg-white/[0.04]"
-          }`}
-        >
-          <Star className="w-3.5 h-3.5" fill={favOnly ? "currentColor" : "none"} />
-        </button>
+      {/* Top Tabs Bar (★ | Perps | Spot | EVM Devnet  +  Explorer / Faucet when EVM active) */}
+      <div className="shrink-0 h-10 px-3 border-b border-white/[0.07] flex items-center justify-between gap-1 bg-[#090a12]">
+        <div className="flex items-center gap-0.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => setFavOnly((v) => !v)}
+            aria-pressed={favOnly}
+            aria-label="Favorite markets"
+            title="Favorites"
+            className={`h-7 w-6 -ml-[5.5px] inline-flex items-center justify-center rounded-[3px] transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
+              favOnly
+                ? "bg-[#f5c95c]/15 text-[#f5c95c]"
+                : "text-[#6d7184] hover:text-[#f5c95c] hover:bg-white/[0.04]"
+            }`}
+          >
+            <Star className="w-3.5 h-3.5" fill={favOnly ? "currentColor" : "none"} />
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setFavOnly(false);
-            onActiveTabChange("PERP");
-          }}
-          aria-pressed={!favOnly && activeTab === "PERP"}
-          className={`h-7 px-2 rounded-[3px] text-[12.5px] inline-flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
-            !favOnly && activeTab === "PERP"
-              ? "bg-white/[0.1] text-white font-semibold"
-              : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
-          }`}
-        >
-          <span>Perps</span>
-          <span className="font-mono text-[10.5px] text-[#6d7184] tabular-nums">
-            {perps.length}
-          </span>
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFavOnly(false);
+              onActiveTabChange("PERP");
+            }}
+            aria-pressed={!favOnly && activeTab === "PERP"}
+            className={`h-7 px-1.5 rounded-[3px] text-[12.5px] inline-flex items-center gap-1 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
+              !favOnly && activeTab === "PERP"
+                ? "bg-white/[0.1] text-white font-semibold"
+                : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
+            }`}
+          >
+            <span>Perps</span>
+            <span className="font-mono text-[10.5px] text-[#6d7184] tabular-nums">
+              {perps.length}
+            </span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setFavOnly(false);
-            onActiveTabChange("SPOT");
-          }}
-          aria-pressed={!favOnly && activeTab === "SPOT"}
-          className={`h-7 px-2 rounded-[3px] text-[12.5px] inline-flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
-            !favOnly && activeTab === "SPOT"
-              ? "bg-white/[0.1] text-white font-semibold"
-              : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
-          }`}
-        >
-          <span>Spot</span>
-          <span className="font-mono text-[10.5px] text-[#6d7184] tabular-nums">
-            {spots.length}
-          </span>
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              setFavOnly(false);
+              onActiveTabChange("SPOT");
+            }}
+            aria-pressed={!favOnly && activeTab === "SPOT"}
+            className={`h-7 px-1.5 rounded-[3px] text-[12.5px] inline-flex items-center gap-1 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
+              !favOnly && activeTab === "SPOT"
+                ? "bg-white/[0.1] text-white font-semibold"
+                : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
+            }`}
+          >
+            <span>Spot</span>
+            <span className="font-mono text-[10.5px] text-[#6d7184] tabular-nums">
+              {spots.length}
+            </span>
+          </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setFavOnly(false);
-            onActiveTabChange("EVM");
-          }}
-          aria-pressed={!favOnly && activeTab === "EVM"}
-          className={`h-7 px-2 rounded-[3px] text-[12.5px] inline-flex items-center gap-1.5 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
+          <button
+            type="button"
+            onClick={() => {
+              setFavOnly(false);
+              onActiveTabChange("EVM");
+            }}
+            aria-pressed={!favOnly && activeTab === "EVM"}
+            className={`h-7 px-1.5 rounded-[3px] text-[12.5px] inline-flex items-center gap-1 transition-colors cursor-pointer active:scale-[0.96] shrink-0 ${
+              !favOnly && activeTab === "EVM"
+                ? "bg-white/[0.1] text-white font-semibold"
+                : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
+            }`}
+          >
+            <span>EVM</span>
+            <span className="font-mono text-[10.5px] text-[#7e8192] leading-none">
+              Devnet
+            </span>
+          </button>
+        </div>
+
+        {/* Explorer & Faucet smoothly reveal on the right of the tab bar when EVM Devnet is active */}
+        <div
+          aria-hidden={favOnly || activeTab !== "EVM"}
+          className={`flex items-center gap-1.5 font-mono text-[10px] shrink-0 transition-[opacity,transform] duration-150 ${
             !favOnly && activeTab === "EVM"
-              ? "bg-white/[0.1] text-white font-semibold"
-              : "text-[#8a8f9e] hover:text-white hover:bg-white/[0.04]"
+              ? "opacity-100 translate-x-0"
+              : "opacity-0 translate-x-1.5 pointer-events-none"
           }`}
         >
-          <span>EVM</span>
-          <span className="font-mono text-[9.5px] uppercase tracking-[0.04em] px-1 py-[2px] rounded-[2px] bg-[#45f3ff]/12 text-[#45f3ff] border border-[#45f3ff]/25 leading-none">
-            Devnet
-          </span>
-        </button>
+          <a
+            href={devnetInfo?.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz"}
+            target="_blank"
+            rel="noopener noreferrer"
+            tabIndex={!favOnly && activeTab === "EVM" ? 0 : -1}
+            className="text-[#7e8192] hover:text-white inline-flex items-center gap-0.5 transition-colors"
+          >
+            <span>Explorer</span>
+            <ExternalLink className="w-2.5 h-2.5" />
+          </a>
+          <a
+            href={devnetInfo?.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz"}
+            target="_blank"
+            rel="noopener noreferrer"
+            tabIndex={!favOnly && activeTab === "EVM" ? 0 : -1}
+            className="text-[#45f3ff]/85 hover:text-[#45f3ff] inline-flex items-center gap-0.5 transition-colors"
+          >
+            <span>Faucet</span>
+            <ExternalLink className="w-2.5 h-2.5" />
+          </a>
+        </div>
       </div>
 
       {!favOnly && activeTab === "EVM" ? (
         <div className="flex-1 min-h-0 flex flex-col bg-[#080910]">
-          {/* Live EVM Devnet WSS Status Bar */}
-          <div className="shrink-0 px-3 py-1.5 border-b border-white/[0.06] bg-[#080910] flex items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  devnetInfo?.wsConnected || devnetInfo?.reachable ? "bg-[#3cffb2]" : "bg-[#45f3ff]"
-                }`}
-              />
-              <span className="text-[#a9aec0] truncate">
-                {devnetInfo?.latestBlock
-                  ? `#${devnetInfo.latestBlock.toLocaleString("en-US")}`
-                  : "Devnet"}
-              </span>
-              <span className="text-[#585c6e]">·</span>
-              <span className="text-[#7e8192]">{evmTokens.length} tokens</span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <a
-                href={devnetInfo?.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz"}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[#7e8192] hover:text-white inline-flex items-center gap-0.5 transition-colors"
-              >
-                <span>Explorer</span>
-                <ExternalLink className="w-2.5 h-2.5" />
-              </a>
-              <a
-                href={devnetInfo?.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz"}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[#45f3ff]/85 hover:text-[#45f3ff] inline-flex items-center gap-0.5 transition-colors"
-              >
-                <span>Faucet</span>
-                <ExternalLink className="w-2.5 h-2.5" />
-              </a>
-            </div>
-          </div>
-
           {/* Search Bar aligned to 10.5px rail */}
           <div className="shrink-0 px-3 py-2 border-b border-white/[0.06] bg-[#090a12]">
             <div className="flex items-center gap-2 h-8 px-2.5 rounded-[4px] bg-[#06060c] border border-white/[0.09] focus-within:border-[#45f3ff]/45">
@@ -753,7 +748,7 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
           <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-white/[0.035]">
             {evmLoading && filteredEvmTokens.length === 0 ? (
               <div className="py-10 text-center font-mono text-[11.5px] text-[#6d7184]">
-                Syncing EVM Devnet index...
+                Loading tokens...
               </div>
             ) : filteredEvmTokens.length === 0 ? (
               <div className="py-10 text-center font-mono text-[11.5px] text-[#6d7184]">

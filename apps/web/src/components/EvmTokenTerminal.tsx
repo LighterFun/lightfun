@@ -1167,11 +1167,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
               <div className="flex items-center gap-1.5">
                 <span>{tradeSide === "BUY" ? "Amount (USDC)" : `Amount (${sym})`}</span>
                 {amountPct > 0 && (
-                  <span
-                    className={`tabular-nums font-semibold ${
-                      tradeSide === "SELL" ? "text-[#ff6678]" : "text-[#3cffb2]"
-                    }`}
-                  >
+                  <span className="tabular-nums font-semibold text-[#e6e9f2]">
                     {amountPct}%
                   </span>
                 )}

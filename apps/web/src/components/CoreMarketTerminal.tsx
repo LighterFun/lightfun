@@ -2069,11 +2069,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                       : "Margin (USDC)"}
                 </span>
                 {amountPct > 0 && (
-                  <span
-                    className={`tabular-nums font-semibold ${
-                      side === "SHORT" || side === "SELL" ? "text-[#ff6678]" : "text-[#3cffb2]"
-                    }`}
-                  >
+                  <span className="tabular-nums font-semibold text-[#e6e9f2]">
                     {amountPct}%
                   </span>
                 )}

@@ -1609,11 +1609,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                   {myHolder ? fmtNum(myHolder.balance) : "0"}
                 </span>
                 {sliderPct > 0 && (
-                  <span
-                    className={`font-semibold ${
-                      side === "SELL" ? "text-[#ff6678]" : "text-[#3cffb2]"
-                    }`}
-                  >
+                  <span className="font-semibold text-[#e6e9f2]">
                     · {sliderPct}%
                   </span>
                 )}
