@@ -442,8 +442,8 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Back", CallbackData: fmt.Sprintf("cm:%d:%s:%d", mid, tf, lev)}}}, nil, "")
 			return
 		}
-		note := fmt.Sprintf("%s <b>%s %s</b> %s @ <b>%s</b> (<code>%s</code>)",
-			emojiTag(emojiConfirm), rec.Side, htmlEsc(rec.Symbol), fmtWholeMoney(rec.NotionalUsd), fmtPriceShort(rec.Price), rec.ExecutionMode)
+		note := fmt.Sprintf("%s <b>%s %s</b> %s @ <b>%s</b>",
+			emojiTag(emojiConfirm), rec.Side, htmlEsc(rec.Symbol), fmtWholeMoney(rec.NotionalUsd), fmtPriceShort(rec.Price))
 		b.sendCoreTradeCard(ctx, chatID, 0, u, w, mid, tf, lev, note, false)
 
 	case inCoreCustomSell:
@@ -493,7 +493,7 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Back", CallbackData: "wbr:" + target.ID}}}, nil, "")
 			return
 		}
-		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, fmt.Sprintf("Moved %s %s → %s (%s)", fmtMoney(res.AmountUsdc), fromR, toR, res.ExecutionMode))
+		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, fmt.Sprintf("Moved %s %s → %s", fmtMoney(res.AmountUsdc), fromR, toR))
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	case inCoreLeverage:
@@ -515,6 +515,78 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 		applied := b.eng.SetUserPerpLeverage(u.TelegramID, perp.MarketID, int(math.Round(lvFloat)), perp.MaxLeverage)
 		note := fmt.Sprintf("%s Leverage set to <b>%dX</b>", emojiTag(emojiConfirm), applied)
 		b.renderCoreCardDirect(ctx, chatID, 0, u, w, perp.MarketID, tf, note, false, true)
+
+	case inCoreSetTP, inCoreSetSL:
+		kind := "TP"
+		label := "Take Profit"
+		if sess.Kind == inCoreSetSL {
+			kind = "SL"
+			label = "Stop Loss"
+		}
+		p := strings.Split(sess.Extra, ":")
+		if len(p) < 2 {
+			return
+		}
+		mid, _ := strconv.Atoi(p[0])
+		tf := p[1]
+		var menuMsgID int64
+		if len(p) >= 3 {
+			menuMsgID, _ = strconv.ParseInt(p[2], 10, 64)
+		}
+		perp := b.lighter.FindPerpByID(mid)
+		if perp == nil {
+			return
+		}
+		pos := b.eng.GetCorePositionForMarket(ctx, w.Address, mid, "PERP")
+		if pos == nil || pos.SizeBase <= 1e-10 {
+			_, _ = b.tg.sendRich(ctx, chatID, fmt.Sprintf("No open <b>%s</b> position.", htmlEsc(perp.Symbol)),
+				nil, [][]tgButton{{{Text: "Back", CallbackData: fmt.Sprintf("mc:%d:%s", mid, tf)}}}, nil, "")
+			return
+		}
+
+		raw := strings.TrimSpace(text)
+		var targetPx float64
+		if strings.HasSuffix(raw, "%") {
+			pctStr := strings.TrimSpace(strings.TrimSuffix(raw, "%"))
+			pctStr = strings.TrimLeft(pctStr, "+-")
+			roeVal, err := parsePositiveNum(pctStr)
+			if err != nil {
+				_, _ = b.tg.sendRich(ctx, chatID, "Enter a valid price in USDC (e.g. <code>2.35</code>) or ROE % (e.g. <code>50%</code>).", nil, nil, nil, "")
+				return
+			}
+			targetPx = calcCoreTpSlTargetFromRoe(pos, kind, roeVal, perp.PriceDecimals)
+		} else {
+			cleanPx := strings.TrimSpace(strings.TrimPrefix(raw, "$"))
+			pxVal, err := parsePositiveNum(cleanPx)
+			if err != nil {
+				_, _ = b.tg.sendRich(ctx, chatID, "Enter a valid price in USDC (e.g. <code>2.35</code>) or ROE % (e.g. <code>50%</code>).", nil, nil, nil, "")
+				return
+			}
+			targetPx = pxVal
+		}
+
+		var tpPx, slPx float64
+		if kind == "TP" {
+			tpPx = targetPx
+		} else {
+			slPx = targetPx
+		}
+		if _, err := b.eng.SetCoreTpSlForCaller(ctx, u.TelegramID, "", w.Address, mid, tpPx, slPx); err != nil {
+			_, _ = b.tg.sendRich(ctx, chatID, emojiTag(emojiCancel)+" "+htmlEsc(err.Error()),
+				nil, [][]tgButton{{{Text: "Back to TP / SL", CallbackData: fmt.Sprintf("ptpsl:%d:%s", mid, tf)}}}, nil, "")
+			return
+		}
+
+		b.tg.deleteMessage(ctx, chatID, userMsgID)
+		usd, pct := calcCoreTpSlProjection(pos, targetPx)
+		note := fmt.Sprintf("%s %s set at <b>%s</b> (%s / %s)",
+			emojiTag(emojiConfirm), label, htmlEsc(fmtCoreCardPrice(targetPx)), htmlEsc(fmtSignedMoney(usd)), htmlEsc(fmtSignedPct(pct)))
+		body, kb := b.renderPerpTpSlMenu(ctx, w, perp, tf, note)
+		if menuMsgID > 0 {
+			b.renderTo(ctx, chatID, menuMsgID, body, kb)
+		} else {
+			_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
+		}
 
 	case inCoreSearch:
 		if !b.trySendCoreChart(ctx, chatID, 0, u, w, text, "15m", false) {

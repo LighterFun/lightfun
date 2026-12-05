@@ -722,7 +722,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		body, kb := b.renderHome(ctx, u, w, "")
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
-	case "cm", "co", "cox", "cc", "ccx", "brd", "brr", "plv", "pls", "plx", "po", "so", "pcp", "cpp", "cw", "prsearch":
+	case "cm", "co", "cox", "cc", "ccx", "brd", "brr", "plv", "pls", "plx", "po", "so", "pcp", "cpp", "cw", "prsearch", "ptpsl", "ptps", "ptpx", "ptpc":
 		b.handleCoreCallback(ctx, cb, u, w, parts)
 
 	case "lc": // Lighter Core: ONLY open Perps & held Spot positions across user's wallets

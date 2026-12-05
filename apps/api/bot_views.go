@@ -378,6 +378,8 @@ func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *T
 		isActive bool
 		kind     string // "PERP" | "SPOT"
 		pos      CorePositionView
+		tpOrd    *CoreTpSlOrder
+		slOrd    *CoreTpSlOrder
 	}
 	var items []corePosItem
 	for i, wl := range wallets {
@@ -404,8 +406,10 @@ func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *T
 				if p.SizeBase <= 1e-10 {
 					continue
 				}
-				totalUnrealized += p.UnrealizedPnlUsd
-				items = append(items, corePosItem{wallet: wl, isActive: isActive, kind: "PERP", pos: p})
+				pTot, _ := calcCorePosTotalPnl(&p)
+				totalUnrealized += pTot
+				tpOrd, slOrd := findActiveTpSlForMarket(cp.TpSlOrders, p.MarketID)
+				items = append(items, corePosItem{wallet: wl, isActive: isActive, kind: "PERP", pos: p, tpOrd: tpOrd, slOrd: slOrd})
 			}
 		}
 		if filterKind == "ALL" || filterKind == "SPOT" {
@@ -487,19 +491,32 @@ func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *T
 				if !it.isActive {
 					openCB = fmt.Sprintf("cw:%s:P:%d:15m", it.wallet.ID, cp.MarketID)
 				}
+				pTotUsd, pTotPct := calcCorePosTotalPnl(&cp)
+				subLine := fmt.Sprintf("<b>└</b> Entry %s · Liq %s",
+					fmtCoreCardPrice(cp.EntryPrice), fmtCoreCardPrice(cp.LiquidationPrice))
+				if it.tpOrd != nil {
+					subLine += " · TP " + fmtCoreCardPrice(it.tpOrd.TriggerPrice)
+				}
+				if it.slOrd != nil {
+					subLine += " · SL " + fmtCoreCardPrice(it.slOrd.TriggerPrice)
+				}
 				lines = append(lines,
 					fmt.Sprintf("%s<b>%s %s %.0fX</b>%s · %s (%s %s)",
 						pfx, linkBtnHTML(cp.Symbol, openCB),
 						cp.Side, math.Max(1, cp.Leverage), wTag,
-						fmtCompactUSD(cp.NotionalUsd), fmtSignedMoney(cp.UnrealizedPnlUsd), fmtSignedPct(cp.UnrealizedPnlPct)),
-					fmt.Sprintf("<b>└</b> Entry %s · Mark %s · Liq %s",
-						fmtCoreCardPrice(cp.EntryPrice), fmtCoreCardPrice(cp.MarkPrice), fmtCoreCardPrice(cp.LiquidationPrice)),
+						fmtCompactUSD(cp.NotionalUsd), fmtSignedMoney(pTotUsd), fmtSignedPct(pTotPct)),
+					subLine,
 				)
 				if it.isActive {
+					tpSlBtn := tgButton{Text: "TP / SL", CallbackData: fmt.Sprintf("ptpsl:%d:15m", cp.MarketID)}
+					if it.tpOrd != nil || it.slOrd != nil {
+						tpSlBtn.Style = "primary"
+					}
 					kb = append(kb, []tgButton{
 						{Text: cp.Symbol, IconID: eid, CallbackData: openCB},
-						{Text: "PNL Card", CallbackData: fmt.Sprintf("cpp:P:%d", cp.MarketID)},
-						{Text: "Close Position", Style: "danger", CallbackData: fmt.Sprintf("pcp:%d:15m", cp.MarketID)},
+						tpSlBtn,
+						{Text: "PNL", CallbackData: fmt.Sprintf("cpp:P:%d", cp.MarketID)},
+						{Text: "Close", Style: "danger", CallbackData: fmt.Sprintf("pcp:%d:15m", cp.MarketID)},
 					})
 				} else {
 					kb = append(kb, []tgButton{

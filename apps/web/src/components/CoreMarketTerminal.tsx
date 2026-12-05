@@ -52,6 +52,7 @@ import {
 import {
   PositionLineLabelsPrimitive,
   type ChartPositionLabel,
+  type ChartRightAxisTag,
 } from "../lib/chartPositionPrimitive";
 import {
   fmtAgo,
@@ -293,10 +294,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
 
   // Execution ticket state (default leverage is strictly 1x unless user saved a custom preference)
   const [side, setSide] = useState<"LONG" | "SHORT" | "BUY" | "SELL">(isSpot ? "BUY" : "LONG");
-  const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
   const [amountInput, setAmountInput] = useState("100");
   const [amountPct, setAmountPct] = useState(0);
-  const [limitPrice, setLimitPrice] = useState("");
   const [leverage, setLeverage] = useState<number>(() =>
     isSpot ? 1 : loadPerpMarketPref(marketId, maxLev).leverage,
   );
@@ -381,7 +380,6 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       setLeverage(pref.leverage);
       setMarginMode(pref.marginMode);
     }
-    setLimitPrice("");
     setAmountPct(0);
     setTpInput("");
     setSlInput("");
@@ -815,7 +813,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       layout: {
         background: { type: ColorType.Solid, color: "#06060c" },
         textColor: "#8a8f9e",
-        fontFamily: "'Space Grotesk', 'Chainzy', sans-serif",
+        fontFamily: "ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace",
         fontSize: 11,
       },
       grid: {
@@ -1132,7 +1130,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     return fmtMarketPrice(px, 5);
   }, []);
 
-  // Draw Entry, reddish Liquidation, active TP/SL, and real-time draft TP/SL preview lines directly on chart
+  // Draw color-coded Entry (Avg), current position (LONG/SHORT), deep crimson Liq, cyan TP, and red SL
   useEffect(() => {
     const cs = candleSeriesRef.current;
     if (!cs) return;
@@ -1145,6 +1143,14 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     }
     posLinesRef.current = [];
     const labels: ChartPositionLabel[] = [];
+    const rightTags: ChartRightAxisTag[] = [];
+
+    // Hide Lightweight Charts' default last-value box while a position is open so live price doesn't duplicate
+    try {
+      cs.applyOptions({ lastValueVisible: !activePosition });
+    } catch {
+      // ignore
+    }
 
     if (activePosition) {
       const isShort = activePosition.side === "SHORT";
@@ -1155,31 +1161,52 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             ? chartLivePrice
             : activePosition.markPrice;
 
-      // Entry line: labeled simply "Avg"
+      // Entry line: obsidian black badge with pure white digits ("Avg")
       if (activePosition.entryPrice > 0) {
         posLinesRef.current.push(
           cs.createPriceLine({
             price: activePosition.entryPrice,
-            color: isShort ? "#ff6678" : "#3cffb2",
+            color: "rgba(220, 226, 242, 0.45)",
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: "Avg",
+            axisLabelColor: "#141722",
+            axisLabelTextColor: "#ffffff",
+            title: "",
           }),
         );
+        rightTags.push({
+          price: activePosition.entryPrice,
+          text: "Avg",
+          bg: "#141722",
+          textColor: "#ffffff",
+          borderColor: "rgba(255, 255, 255, 0.24)",
+          priority: 3,
+        });
       }
 
-      // Current price line: "LONG 3x" / "SHORT 5x" on the right axis + pure PnL ("+$0.21 (+2%)") on the left
+      // Current live price line: emerald LONG / rose SHORT tag on Y-axis + pure PnL badge on left
       if (currentLinePrice > 0) {
+        const posBg = isShort ? "#f0526b" : "#22e59b";
+        const posInk = isShort ? "#ffffff" : "#04160e";
         posLinesRef.current.push(
           cs.createPriceLine({
             price: currentLinePrice,
-            color: isShort ? "#ff6678" : "#3cffb2",
+            color: posBg,
             lineVisible: false,
             axisLabelVisible: true,
-            title: isSpot ? "SPOT" : `${activePosition.side} ${activePosition.leverage}x`,
+            axisLabelColor: posBg,
+            axisLabelTextColor: posInk,
+            title: "",
           }),
         );
+        rightTags.push({
+          price: currentLinePrice,
+          text: isSpot ? "SPOT" : `${activePosition.side} ${activePosition.leverage}x`,
+          bg: posBg,
+          textColor: posInk,
+          priority: 5,
+        });
         labels.push({
           price: currentLinePrice,
           label: "",
@@ -1192,58 +1219,87 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 : "neutral",
         });
       }
+
+      // Liquidation line: deep blood crimson (visibly deeper red than SL), line-only on left
       if (!isSpot && activePosition.liquidationPrice > 0) {
         posLinesRef.current.push(
           cs.createPriceLine({
             price: activePosition.liquidationPrice,
-            color: "#f2556a",
+            color: "#b81229",
             lineWidth: 1,
             lineStyle: LineStyle.Dotted,
             axisLabelVisible: true,
-            title: "Liq",
+            axisLabelColor: "#990a1e",
+            axisLabelTextColor: "#ffffff",
+            title: "",
           }),
         );
+        rightTags.push({
+          price: activePosition.liquidationPrice,
+          text: "Liq",
+          bg: "#990a1e",
+          textColor: "#ffffff",
+          priority: 2,
+        });
       }
 
-      // Confirmed on-chain TP line
+      // Confirmed on-chain TP line: electric cyan (distinct from emerald LONG and black Avg)
       if (!isSpot && activeTpOrder && activeTpOrder.triggerPrice > 0) {
         const proj = calcProjectedPnl(activeTpOrder.triggerPrice);
         posLinesRef.current.push(
           cs.createPriceLine({
             price: activeTpOrder.triggerPrice,
-            color: "#3cffb2",
+            color: "#38e8ff",
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: "TP",
+            axisLabelColor: "#38e8ff",
+            axisLabelTextColor: "#03161d",
+            title: "",
           }),
         );
+        rightTags.push({
+          price: activeTpOrder.triggerPrice,
+          text: "TP",
+          bg: "#38e8ff",
+          textColor: "#03161d",
+          priority: 4,
+        });
         labels.push({
           price: activeTpOrder.triggerPrice,
-          label: "TP",
+          label: "",
           value: proj
             ? `${proj.usd >= 0 ? "+" : ""}${fmtPanelUsd(proj.usd)} (${fmtPctInt(proj.pct)})`
             : fmtPosEntry(activeTpOrder.triggerPrice),
-          tone: "positive",
+          tone: "tp",
         });
       }
 
-      // Confirmed on-chain SL line
+      // Confirmed on-chain SL line: alert red
       if (!isSpot && activeSlOrder && activeSlOrder.triggerPrice > 0) {
         const proj = calcProjectedPnl(activeSlOrder.triggerPrice);
         posLinesRef.current.push(
           cs.createPriceLine({
             price: activeSlOrder.triggerPrice,
-            color: "#ff6678",
+            color: "#ef4760",
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: "SL",
+            axisLabelColor: "#ef4760",
+            axisLabelTextColor: "#ffffff",
+            title: "",
           }),
         );
+        rightTags.push({
+          price: activeSlOrder.triggerPrice,
+          text: "SL",
+          bg: "#ef4760",
+          textColor: "#ffffff",
+          priority: 4,
+        });
         labels.push({
           price: activeSlOrder.triggerPrice,
-          label: "SL",
+          label: "",
           value: proj
             ? `${proj.usd >= 0 ? "+" : ""}${fmtPanelUsd(proj.usd)} (${fmtPctInt(proj.pct)})`
             : fmtPosEntry(activeSlOrder.triggerPrice),
@@ -1251,7 +1307,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         });
       }
 
-      // Real-time draft TP preview line while typing or tapping ROE presets
+      // Real-time draft TP line while typing or tapping ROE presets
       if (
         !isSpot &&
         tpDraftNum > 0 &&
@@ -1260,25 +1316,34 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         posLinesRef.current.push(
           cs.createPriceLine({
             price: tpDraftNum,
-            color: "rgba(60, 255, 178, 0.72)",
+            color: "rgba(56, 232, 255, 0.75)",
             lineWidth: 1,
             lineStyle: LineStyle.LargeDashed,
             axisLabelVisible: true,
-            title: "TP Preview",
+            axisLabelColor: "#38e8ff",
+            axisLabelTextColor: "#03161d",
+            title: "",
           }),
         );
+        rightTags.push({
+          price: tpDraftNum,
+          text: "TP",
+          bg: "#38e8ff",
+          textColor: "#03161d",
+          priority: 4,
+        });
         labels.push({
           price: tpDraftNum,
-          label: "TP Preview",
+          label: "",
           value: tpDraftProj
             ? `${tpDraftProj.usd >= 0 ? "+" : ""}${fmtPanelUsd(tpDraftProj.usd)} (${fmtPctInt(tpDraftProj.pct)})`
             : fmtPosEntry(tpDraftNum),
-          tone: "positive",
+          tone: "tp",
           dashed: true,
         });
       }
 
-      // Real-time draft SL preview line while typing or tapping ROE presets
+      // Real-time draft SL line while typing or tapping ROE presets
       if (
         !isSpot &&
         slDraftNum > 0 &&
@@ -1287,16 +1352,25 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         posLinesRef.current.push(
           cs.createPriceLine({
             price: slDraftNum,
-            color: "rgba(255, 102, 120, 0.75)",
+            color: "rgba(239, 71, 96, 0.78)",
             lineWidth: 1,
             lineStyle: LineStyle.LargeDashed,
             axisLabelVisible: true,
-            title: "SL Preview",
+            axisLabelColor: "#ef4760",
+            axisLabelTextColor: "#ffffff",
+            title: "",
           }),
         );
+        rightTags.push({
+          price: slDraftNum,
+          text: "SL",
+          bg: "#ef4760",
+          textColor: "#ffffff",
+          priority: 4,
+        });
         labels.push({
           price: slDraftNum,
-          label: "SL Preview",
+          label: "",
           value: slDraftProj
             ? `${slDraftProj.usd >= 0 ? "+" : ""}${fmtPanelUsd(slDraftProj.usd)} (${fmtPctInt(slDraftProj.pct)})`
             : fmtPosEntry(slDraftNum),
@@ -1305,7 +1379,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         });
       }
     }
-    posPrimitiveRef.current?.setLabels(labels);
+    posPrimitiveRef.current?.setLabels(labels, rightTags);
   }, [
     activePosition,
     latestCandle?.c,
@@ -1390,7 +1464,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   );
 
   const amountNum = Number(amountInput) || 0;
-  const execPx = orderType === "LIMIT" && Number(limitPrice) > 0 ? Number(limitPrice) : livePrice;
+  const execPx = livePrice;
   const estNotional = isSpot
     ? side === "SELL"
       ? amountNum * execPx
@@ -1439,10 +1513,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         marketId,
         marketKind: isSpot ? "SPOT" : "PERP",
         side,
-        orderType,
+        orderType: "MARKET",
         leverage: isSpot ? 1 : leverage,
         marginMode: isSpot ? undefined : marginMode,
-        price: orderType === "LIMIT" && Number(limitPrice) > 0 ? Number(limitPrice) : undefined,
       };
       if (isSpot && side === "SELL") {
         payload.sizeBase = amountNum;
@@ -2041,8 +2114,15 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                                 key={`a-${idx}`}
                                 type="button"
                                 onClick={() => {
-                                  setOrderType("LIMIT");
-                                  setLimitPrice(String(lvl.price));
+                                  if (!isSpot && activePosition && lvl.price > 0) {
+                                    setTpSlOpen(true);
+                                    const isProfitSide =
+                                      activePosition.side === "SHORT"
+                                        ? lvl.price < livePrice
+                                        : lvl.price > livePrice;
+                                    if (isProfitSide) setTpInput(String(lvl.price));
+                                    else setSlInput(String(lvl.price));
+                                  }
                                 }}
                                 className="group relative w-full grid grid-cols-2 items-center px-2.5 h-[22px] shrink-0 hover:bg-white/[0.055] text-left cursor-pointer transition-colors"
                               >
@@ -2132,8 +2212,15 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                                 key={`b-${idx}`}
                                 type="button"
                                 onClick={() => {
-                                  setOrderType("LIMIT");
-                                  setLimitPrice(String(lvl.price));
+                                  if (!isSpot && activePosition && lvl.price > 0) {
+                                    setTpSlOpen(true);
+                                    const isProfitSide =
+                                      activePosition.side === "SHORT"
+                                        ? lvl.price < livePrice
+                                        : lvl.price > livePrice;
+                                    if (isProfitSide) setTpInput(String(lvl.price));
+                                    else setSlInput(String(lvl.price));
+                                  }
                                 }}
                                 className="group relative w-full grid grid-cols-2 items-center px-2.5 h-[22px] shrink-0 hover:bg-white/[0.055] text-left cursor-pointer transition-colors"
                               >
@@ -2436,7 +2523,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                             {(hasTp || hasSl) && (
                               <span className="inline-flex items-center gap-1 text-[9.5px] font-medium">
                                 {hasTp && (
-                                  <span className="px-1 py-[1px] rounded-[2px] bg-[#3cffb2]/12 text-[#3cffb2] border border-[#3cffb2]/25">
+                                  <span className="px-1 py-[1px] rounded-[2px] bg-[#38e8ff]/12 text-[#38e8ff] border border-[#38e8ff]/28">
                                     TP
                                   </span>
                                 )}
@@ -2566,7 +2653,6 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                     <th className="py-2 px-2 font-normal">Side</th>
                     <th className="py-2 px-2 font-normal">Price</th>
                     <th className="py-2 px-2 font-normal">Notional</th>
-                    <th className="py-2 px-2 font-normal">Mode</th>
                     <th className="py-2 pl-2 pr-3.5 font-normal text-right">Tx</th>
                   </tr>
                 </thead>
@@ -2586,16 +2672,13 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                               : "text-[#3cffb2]"
                           }`}
                         >
-                          {ord.side} {ord.orderType}
+                          {ord.side}
                         </td>
                         <td className="py-1.5 px-2 text-[#d5d8e2]">
                           {fmtMarketPrice(ord.price)}
                         </td>
                         <td className="py-1.5 px-2 text-[#d5d8e2]">
                           {fmtUsd(ord.notionalUsd, true)}
-                        </td>
-                        <td className="py-1.5 px-2 text-[10.5px] text-[#8a8f9e]">
-                          {ord.executionMode === "LIVE_LIGHTER_CORE" ? "LIVE L2" : "UNIFIED"}
                         </td>
                         <td className="py-1.5 pl-2 pr-3.5 text-right whitespace-nowrap">
                           {txUrl ? (
@@ -2618,7 +2701,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   })}
                   {(portfolio?.recentOrders.length ?? 0) === 0 && (
                     <tr>
-                      <td colSpan={7} className="py-7 text-center text-[#666a7c]">
+                      <td colSpan={6} className="py-7 text-center text-[#666a7c]">
                         No Core orders yet
                       </td>
                     </tr>
@@ -2663,33 +2746,6 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             </div>
           )}
 
-          {/* Order Type Tabs + 0% Fee Pill */}
-          <div className="flex items-center justify-between border-b border-white/[0.07] pb-2">
-            <div className="flex items-center gap-3 font-mono text-[12.5px]">
-              {(["MARKET", "LIMIT"] as const).map((t) => (
-                <button
-                  key={t}
-                  type="button"
-                  onClick={() => setOrderType(t)}
-                  className={`relative pb-1 cursor-pointer transition-colors ${
-                    orderType === t
-                      ? "text-white font-semibold"
-                      : "text-[#7e8192] hover:text-white"
-                  }`}
-                >
-                  {t === "MARKET" ? "Market" : "Limit"}
-                  {orderType === t && (
-                    <span className="absolute left-0 right-0 -bottom-[9px] h-[2px] bg-[#45f3ff]" />
-                  )}
-                </button>
-              ))}
-            </div>
-
-            <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded-[3px] bg-[#3cffb2]/10 text-[#3cffb2] border border-[#3cffb2]/25">
-              0% FEE
-            </span>
-          </div>
-
           {/* Side Segmented Toggle */}
           <div className="grid grid-cols-2 gap-1.5 bg-[#06060c] p-1 rounded-[4px] border border-white/[0.07]">
             <button
@@ -2721,32 +2777,6 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               {isSpot ? "Sell" : "Short"}
             </button>
           </div>
-
-          {/* Limit Price Input */}
-          {orderType === "LIMIT" && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] font-mono text-[#7e8192]">
-                <span>Limit Price (USDC)</span>
-                {livePrice > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setLimitPrice(String(livePrice))}
-                    className="text-[#45f3ff] hover:underline cursor-pointer"
-                  >
-                    Mid
-                  </button>
-                )}
-              </div>
-              <input
-                type="number"
-                step="any"
-                value={limitPrice}
-                onChange={(e) => setLimitPrice(e.target.value)}
-                placeholder={livePrice > 0 ? String(livePrice) : "0.00"}
-                className="w-full h-10 px-3 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus:border-[#45f3ff]/55 outline-none font-mono text-[13.5px] text-white tabular-nums"
-              />
-            </div>
-          )}
 
           {/* Amount / Margin Input + Left Futuristic Tick-Bar % Scrubber */}
           <div className="space-y-1.5">
@@ -2880,7 +2910,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   {activeTpOrder && (
-                    <span className="text-[10px] px-1.5 py-0.5 rounded-[2px] bg-[#3cffb2]/12 text-[#3cffb2]">
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-[2px] bg-[#38e8ff]/12 text-[#38e8ff]">
                       TP {fmtPosEntry(activeTpOrder.triggerPrice)}
                     </span>
                   )}
@@ -2912,8 +2942,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                             key={ord.id}
                             className={`inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-[3px] text-[10.5px] border ${
                               isTp
-                                ? "bg-[#3cffb2]/10 border-[#3cffb2]/25 text-[#3cffb2]"
-                                : "bg-[#ff6678]/10 border-[#ff6678]/25 text-[#ff6678]"
+                                ? "bg-[#38e8ff]/10 border-[#38e8ff]/28 text-[#38e8ff]"
+                                : "bg-[#ef4760]/10 border-[#ef4760]/28 text-[#ff6678]"
                             }`}
                           >
                             <span className="font-semibold">{ord.orderKind}</span>
@@ -2938,7 +2968,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                     <div className="flex items-center justify-between text-[10.5px]">
                       <span className="text-[#8a8f9e]">Take Profit</span>
                       {tpDraftProj ? (
-                        <span className="text-[#3cffb2] font-semibold">
+                        <span className="text-[#38e8ff] font-semibold">
                           {tpDraftProj.usd >= 0 ? "+" : ""}
                           {fmtPanelUsd(tpDraftProj.usd)} ({fmtPctInt(tpDraftProj.pct)})
                         </span>
@@ -2958,7 +2988,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                             ? String(activeTpOrder.triggerPrice)
                             : "TP price (USDC)"
                         }
-                        className="w-full h-8 pl-2.5 pr-7 rounded-[3px] bg-[#0b0c14] border border-white/[0.1] focus:border-[#3cffb2]/55 outline-none text-[12px] text-white"
+                        className="w-full h-8 pl-2.5 pr-7 rounded-[3px] bg-[#0b0c14] border border-white/[0.1] focus:border-[#38e8ff]/55 outline-none text-[12px] text-white"
                       />
                       {tpInput && (
                         <button
@@ -2977,7 +3007,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                           key={roe}
                           type="button"
                           onClick={() => applyTpSlRoePreset("TP", roe)}
-                          className="h-5 rounded-[2px] bg-[#3cffb2]/[0.07] hover:bg-[#3cffb2]/[0.16] text-[#3cffb2] text-[10px] font-medium transition-colors cursor-pointer"
+                          className="h-5 rounded-[2px] bg-[#38e8ff]/[0.08] hover:bg-[#38e8ff]/[0.18] text-[#38e8ff] text-[10px] font-medium transition-colors cursor-pointer"
                         >
                           +{roe}%
                         </button>

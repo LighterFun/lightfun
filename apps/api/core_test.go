@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -1077,5 +1078,60 @@ func TestMinQuote1xSafeRoundingAndWSAccountSync(t *testing.T) {
 	}
 	if cached.AvailableUsdc != 19.87 || cached.TotalAssetValue != 29.86 {
 		t.Fatalf("expected WS user_stats balances in RAM, got avail=%.2f total=%.2f", cached.AvailableUsdc, cached.TotalAssetValue)
+	}
+}
+
+func TestTelegramBotTpSlHelpers(t *testing.T) {
+	longPos := &CorePositionView{
+		MarketID:         120,
+		Symbol:           "LIT",
+		Side:             "LONG",
+		SizeBase:         15.0,
+		EntryPrice:       2.0,
+		MarginUsd:        10.0,
+		NotionalUsd:      30.0,
+		Leverage:         3,
+		UnrealizedPnlUsd: 0.75,
+		RealizedPnlUsd:   0.25,
+	}
+	totUsd, totPct := calcCorePosTotalPnl(longPos)
+	if math.Abs(totUsd-1.0) > 1e-6 || math.Abs(totPct-10.0) > 1e-6 {
+		t.Fatalf("expected total PnL $1.00 (+10%%), got %.4f (%.2f%%)", totUsd, totPct)
+	}
+
+	tpLong := calcCoreTpSlTargetFromRoe(longPos, "TP", 30, 4) // 30% ROE / 3x = +10% move => $2.20
+	slLong := calcCoreTpSlTargetFromRoe(longPos, "SL", 15, 4) // -15% ROE / 3x = -5% move => $1.90
+	if math.Abs(tpLong-2.20) > 1e-4 || math.Abs(slLong-1.90) > 1e-4 {
+		t.Fatalf("unexpected LONG TP/SL targets: tp=%.4f sl=%.4f", tpLong, slLong)
+	}
+	projUsd, projPct := calcCoreTpSlProjection(longPos, tpLong)
+	if math.Abs(projUsd-3.0) > 1e-4 || math.Abs(projPct-30.0) > 1e-4 {
+		t.Fatalf("unexpected LONG TP projection: usd=%.4f pct=%.2f", projUsd, projPct)
+	}
+
+	shortPos := &CorePositionView{
+		MarketID:    120,
+		Symbol:      "LIT",
+		Side:        "SHORT",
+		SizeBase:    15.0,
+		EntryPrice:  2.0,
+		MarginUsd:   10.0,
+		NotionalUsd: 30.0,
+		Leverage:    3,
+	}
+	tpShort := calcCoreTpSlTargetFromRoe(shortPos, "TP", 30, 4) // -10% move => $1.80
+	slShort := calcCoreTpSlTargetFromRoe(shortPos, "SL", 15, 4) // +5% move => $2.10
+	if math.Abs(tpShort-1.80) > 1e-4 || math.Abs(slShort-2.10) > 1e-4 {
+		t.Fatalf("unexpected SHORT TP/SL targets: tp=%.4f sl=%.4f", tpShort, slShort)
+	}
+
+	orders := []CoreTpSlOrder{
+		{ID: "ord_old", MarketID: 120, OrderKind: "TP", TriggerPrice: 2.15, Status: "CANCELLED"},
+		{ID: "ord_tp", MarketID: 120, OrderKind: "TP", TriggerPrice: 2.35, Status: "ACTIVE"},
+		{ID: "ord_sl", MarketID: 120, OrderKind: "SL", TriggerPrice: 1.85, Status: "ACTIVE"},
+	}
+	tp, sl := findActiveTpSlForMarket(orders, 120)
+	if tp == nil || tp.ID != "ord_tp" || sl == nil || sl.ID != "ord_sl" {
+		t.Fatalf("unexpected active TP/SL lookup: tp=%+v sl=%+v", tp, sl)
 	}
 }

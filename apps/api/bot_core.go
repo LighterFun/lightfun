@@ -25,6 +25,8 @@ const (
 	inCoreRouteCustom inputKind = "CORE_ROUTE_CUSTOM"
 	inCoreLeverage    inputKind = "CORE_LEVERAGE"
 	inCoreSearch      inputKind = "CORE_SEARCH"
+	inCoreSetTP       inputKind = "CORE_SET_TP"
+	inCoreSetSL       inputKind = "CORE_SET_SL"
 )
 
 type coreCardWatcher struct {
@@ -387,6 +389,7 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		port, _ := b.eng.GetCorePortfolio(ctx, w.Address)
 		var lighterBal float64
 		var pos *CorePositionView
+		var tpOrd, slOrd *CoreTpSlOrder
 		if port != nil {
 			lighterBal = port.CoreTradingUsdc
 			for i := range port.PerpPositions {
@@ -396,6 +399,7 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 					break
 				}
 			}
+			tpOrd, slOrd = findActiveTpSlForMarket(port.TpSlOrders, p.MarketID)
 		}
 
 		lines = append(lines,
@@ -410,11 +414,22 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 			if pos.Leverage > 0 {
 				sideTitle += fmt.Sprintf(" %.0fX", pos.Leverage)
 			}
+			totalPnlUsd, totalPnlPct := calcCorePosTotalPnl(pos)
 			lines = append(lines,
-				"Position: <b>"+htmlEsc(sideTitle)+"</b>",
-				"Value: <b>"+htmlEsc(fmtCompactUSD(pos.NotionalUsd))+"</b>",
-				fmt.Sprintf("PNL: <b>%s (%s)</b>", htmlEsc(fmtSignedMoney(pos.UnrealizedPnlUsd)), htmlEsc(fmtSignedPct(pos.UnrealizedPnlPct))),
+				fmt.Sprintf("Position: <b>%s</b> · Value: <b>%s</b>", htmlEsc(sideTitle), htmlEsc(fmtCompactUSD(pos.NotionalUsd))),
+				fmt.Sprintf("Entry: <b>%s</b> · Liq: <b>%s</b>", htmlEsc(fmtCoreCardPrice(pos.EntryPrice)), htmlEsc(fmtCoreCardPrice(pos.LiquidationPrice))),
+				fmt.Sprintf("PNL: <b>%s (%s)</b>", htmlEsc(fmtSignedMoney(totalPnlUsd)), htmlEsc(fmtSignedPct(totalPnlPct))),
 			)
+			if tpOrd != nil || slOrd != nil {
+				var tpslParts []string
+				if tpOrd != nil {
+					tpslParts = append(tpslParts, "TP: <b>"+htmlEsc(fmtCoreCardPrice(tpOrd.TriggerPrice))+"</b>")
+				}
+				if slOrd != nil {
+					tpslParts = append(tpslParts, "SL: <b>"+htmlEsc(fmtCoreCardPrice(slOrd.TriggerPrice))+"</b>")
+				}
+				lines = append(lines, strings.Join(tpslParts, " · "))
+			}
 		}
 		if strings.TrimSpace(note) != "" {
 			lines = append(lines, "", note)
@@ -445,28 +460,25 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		wallets, _ := b.eng.ListTgWallets(u.TelegramID)
 		rows = append(rows, buildCoreWalletRows(wallets, w.ID, "P", p.MarketID, tf)...)
 
-		var pageRow []tgButton
 		if hasPos {
-			pageRow = append(pageRow, tgButton{
-				Text:         "Close Position",
-				Style:        "danger",
-				CallbackData: fmt.Sprintf("pcp:%d:%s", p.MarketID, tf),
+			tpSlBtn := tgButton{
+				Text:         "TP / SL",
+				CallbackData: fmt.Sprintf("ptpsl:%d:%s", p.MarketID, tf),
+			}
+			if tpOrd != nil || slOrd != nil {
+				tpSlBtn.Style = "primary"
+			}
+			rows = append(rows, []tgButton{
+				tpSlBtn,
+				{Text: "PNL Card", CallbackData: fmt.Sprintf("cpp:P:%d", p.MarketID)},
+				{Text: "Market Close", Style: "danger", CallbackData: fmt.Sprintf("pcp:%d:%s", p.MarketID, tf)},
 			})
 		}
 		if pageURL := b.coreMarketPageURL("perp", p.Symbol, p.MarketID); pageURL != "" {
-			pageRow = append(pageRow, tgButton{
+			rows = append(rows, []tgButton{{
 				Text: "Market Page",
 				URL:  pageURL,
-			})
-		}
-		if hasPos {
-			pageRow = append(pageRow, tgButton{
-				Text:         "PNL Card",
-				CallbackData: fmt.Sprintf("cpp:P:%d", p.MarketID),
-			})
-		}
-		if len(pageRow) > 0 {
-			rows = append(rows, pageRow)
+			}})
 		}
 
 		rows = append(rows, []tgButton{
@@ -671,6 +683,200 @@ func (b *Bot) renderPerpLeveragePicker(u *TgUser, p *LighterPerpMarket, tf strin
 	kb = append(kb, []tgButton{
 		{Text: "Custom X", CallbackData: fmt.Sprintf("plx:%d:%s", p.MarketID, tf)},
 		{Text: "Back", CallbackData: fmt.Sprintf("mc:%d:%s", p.MarketID, tf)},
+	})
+	return strings.Join(lines, "\n"), kb
+}
+
+func calcCorePosTotalPnl(pos *CorePositionView) (float64, float64) {
+	if pos == nil {
+		return 0, 0
+	}
+	totalUsd := pos.UnrealizedPnlUsd + pos.RealizedPnlUsd
+	basis := pos.MarginUsd
+	if basis <= 1e-6 {
+		basis = pos.NotionalUsd / math.Max(1, pos.Leverage)
+	}
+	if basis <= 1e-6 {
+		return totalUsd, pos.UnrealizedPnlPct
+	}
+	return totalUsd, (totalUsd / basis) * 100
+}
+
+func calcCoreTpSlProjection(pos *CorePositionView, targetPrice float64) (float64, float64) {
+	if pos == nil || targetPrice <= 0 || pos.EntryPrice <= 0 {
+		return 0, 0
+	}
+	diff := targetPrice - pos.EntryPrice
+	if strings.EqualFold(pos.Side, "SHORT") {
+		diff = pos.EntryPrice - targetPrice
+	}
+	usd := diff * math.Abs(pos.SizeBase)
+	basis := pos.MarginUsd
+	if basis <= 1e-6 {
+		basis = pos.NotionalUsd / math.Max(1, pos.Leverage)
+	}
+	pct := 0.0
+	if basis > 1e-6 {
+		pct = (usd / basis) * 100
+	}
+	return usd, pct
+}
+
+func calcCoreTpSlTargetFromRoe(pos *CorePositionView, kind string, roePct float64, priceDec int) float64 {
+	if pos == nil || pos.EntryPrice <= 0 {
+		return 0
+	}
+	lev := math.Max(1, pos.Leverage)
+	move := math.Abs(roePct) / 100.0 / lev
+	isShort := strings.EqualFold(pos.Side, "SHORT")
+	isTp := strings.EqualFold(kind, "TP")
+	var target float64
+	if (!isShort && isTp) || (isShort && !isTp) {
+		target = pos.EntryPrice * (1 + move)
+	} else {
+		target = pos.EntryPrice * math.Max(0.0001, 1-move)
+	}
+	if priceDec < 1 {
+		priceDec = 4
+	}
+	pow := math.Pow10(priceDec)
+	return math.Round(target*pow) / pow
+}
+
+func findActiveTpSlForMarket(orders []CoreTpSlOrder, marketID int) (*CoreTpSlOrder, *CoreTpSlOrder) {
+	var tpOrd, slOrd *CoreTpSlOrder
+	for i := range orders {
+		o := orders[i]
+		if o.MarketID != marketID || !strings.EqualFold(o.Status, "ACTIVE") {
+			continue
+		}
+		cp := o
+		if strings.EqualFold(o.OrderKind, "TP") && tpOrd == nil {
+			tpOrd = &cp
+		} else if strings.EqualFold(o.OrderKind, "SL") && slOrd == nil {
+			slOrd = &cp
+		}
+	}
+	return tpOrd, slOrd
+}
+
+func (b *Bot) renderPerpTpSlMenu(ctx context.Context, w *TgWallet, p *LighterPerpMarket, tf, note string) (string, [][]tgButton) {
+	if tf == "" {
+		tf = "15m"
+	}
+	prefix := ""
+	if b.emojis != nil {
+		if id := b.emojis.PerpEmojiID(p.Symbol); id != "" {
+			prefix = customEmojiHTML(id, "🪙") + " "
+		}
+	}
+
+	port, _ := b.eng.GetCorePortfolio(ctx, w.Address)
+	var pos *CorePositionView
+	var tpOrd, slOrd *CoreTpSlOrder
+	if port != nil {
+		for i := range port.PerpPositions {
+			if port.PerpPositions[i].MarketID == p.MarketID && port.PerpPositions[i].SizeBase > 1e-10 {
+				cp := port.PerpPositions[i]
+				pos = &cp
+				break
+			}
+		}
+		tpOrd, slOrd = findActiveTpSlForMarket(port.TpSlOrders, p.MarketID)
+	}
+
+	if pos == nil {
+		lines := []string{
+			fmt.Sprintf("%s<b>%s · TP / SL</b>", prefix, htmlEsc(p.Symbol)),
+			"",
+			fmt.Sprintf("No open <b>%s</b> position.", htmlEsc(p.Symbol)),
+		}
+		if strings.TrimSpace(note) != "" {
+			lines = append(lines, "", note)
+		}
+		return strings.Join(lines, "\n"), [][]tgButton{{
+			{Text: "Back", CallbackData: fmt.Sprintf("mc:%d:%s", p.MarketID, tf)},
+			{Text: "Close", CallbackData: "del"},
+		}}
+	}
+
+	mark := p.MarkPrice
+	if mark <= 0 {
+		mark = pos.MarkPrice
+	}
+	totalPnlUsd, totalPnlPct := calcCorePosTotalPnl(pos)
+	sideTitle := fmt.Sprintf("%s %.0fX", strings.ToUpper(strings.TrimSpace(pos.Side)), math.Max(1, pos.Leverage))
+
+	tpLine := "Take Profit: <i>Not set</i>"
+	if tpOrd != nil && tpOrd.TriggerPrice > 0 {
+		usd, pct := calcCoreTpSlProjection(pos, tpOrd.TriggerPrice)
+		tpLine = fmt.Sprintf("Take Profit: <b>%s</b> (%s / %s)",
+			htmlEsc(fmtCoreCardPrice(tpOrd.TriggerPrice)), htmlEsc(fmtSignedMoney(usd)), htmlEsc(fmtSignedPct(pct)))
+	}
+	slLine := "Stop Loss: <i>Not set</i>"
+	if slOrd != nil && slOrd.TriggerPrice > 0 {
+		usd, pct := calcCoreTpSlProjection(pos, slOrd.TriggerPrice)
+		slLine = fmt.Sprintf("Stop Loss: <b>%s</b> (%s / %s)",
+			htmlEsc(fmtCoreCardPrice(slOrd.TriggerPrice)), htmlEsc(fmtSignedMoney(usd)), htmlEsc(fmtSignedPct(pct)))
+	}
+
+	lines := []string{
+		fmt.Sprintf("%s<b>%s · TP / SL</b>", prefix, htmlEsc(p.Symbol)),
+		fmt.Sprintf("<b>%s</b> · Margin: <b>%s</b> · Size: <b>%s</b>",
+			htmlEsc(sideTitle), htmlEsc(fmtMoney(pos.MarginUsd)), htmlEsc(fmtCompactUSD(pos.NotionalUsd))),
+		fmt.Sprintf("Entry: <b>%s</b> · Price: <b>%s</b> · Liq: <b>%s</b>",
+			htmlEsc(fmtCoreCardPrice(pos.EntryPrice)), htmlEsc(fmtCoreCardPrice(mark)), htmlEsc(fmtCoreCardPrice(pos.LiquidationPrice))),
+		fmt.Sprintf("PNL: <b>%s (%s)</b>", htmlEsc(fmtSignedMoney(totalPnlUsd)), htmlEsc(fmtSignedPct(totalPnlPct))),
+		"",
+		tpLine,
+		slLine,
+	}
+	if strings.TrimSpace(note) != "" {
+		lines = append(lines, "", note)
+	}
+
+	kb := [][]tgButton{
+		{
+			{Text: "TP +10%", Style: "success", CallbackData: fmt.Sprintf("ptps:%d:TP:10:%s", p.MarketID, tf)},
+			{Text: "TP +25%", Style: "success", CallbackData: fmt.Sprintf("ptps:%d:TP:25:%s", p.MarketID, tf)},
+			{Text: "TP +50%", Style: "success", CallbackData: fmt.Sprintf("ptps:%d:TP:50:%s", p.MarketID, tf)},
+			{Text: "TP +100%", Style: "success", CallbackData: fmt.Sprintf("ptps:%d:TP:100:%s", p.MarketID, tf)},
+		},
+		{
+			{Text: "SL -5%", Style: "danger", CallbackData: fmt.Sprintf("ptps:%d:SL:5:%s", p.MarketID, tf)},
+			{Text: "SL -10%", Style: "danger", CallbackData: fmt.Sprintf("ptps:%d:SL:10:%s", p.MarketID, tf)},
+			{Text: "SL -25%", Style: "danger", CallbackData: fmt.Sprintf("ptps:%d:SL:25:%s", p.MarketID, tf)},
+			{Text: "SL -50%", Style: "danger", CallbackData: fmt.Sprintf("ptps:%d:SL:50:%s", p.MarketID, tf)},
+		},
+		{
+			{Text: "Custom TP", CallbackData: fmt.Sprintf("ptpx:%d:TP:%s", p.MarketID, tf)},
+			{Text: "Custom SL", CallbackData: fmt.Sprintf("ptpx:%d:SL:%s", p.MarketID, tf)},
+		},
+	}
+
+	var cancelRow []tgButton
+	if tpOrd != nil {
+		cancelRow = append(cancelRow, tgButton{
+			Text:         "Cancel TP",
+			Style:        "danger",
+			CallbackData: fmt.Sprintf("ptpc:%s:%d:%s", tpOrd.ID, p.MarketID, tf),
+		})
+	}
+	if slOrd != nil {
+		cancelRow = append(cancelRow, tgButton{
+			Text:         "Cancel SL",
+			Style:        "danger",
+			CallbackData: fmt.Sprintf("ptpc:%s:%d:%s", slOrd.ID, p.MarketID, tf),
+		})
+	}
+	if len(cancelRow) > 0 {
+		kb = append(kb, cancelRow)
+	}
+
+	kb = append(kb, []tgButton{
+		{Text: "Back", CallbackData: fmt.Sprintf("mc:%d:%s", p.MarketID, tf)},
+		{Text: "Refresh", CallbackData: fmt.Sprintf("ptpsl:%d:%s", p.MarketID, tf)},
+		{Text: "Close", CallbackData: "del"},
 	})
 	return strings.Join(lines, "\n"), kb
 }
@@ -898,6 +1104,128 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 		}
 		b.execCoreSpotSellPctAndRender(ctx, cb.ID, chatID, msgID, u, w, mid, pct, tf)
 
+	case "ptpsl": // Open Perp TP / SL menu: ptpsl:<mid>:<tf>
+		if len(parts) < 2 {
+			return
+		}
+		mid, _ := strconv.Atoi(parts[1])
+		tf := "15m"
+		if len(parts) >= 3 && parts[2] != "" {
+			tf = parts[2]
+		}
+		p := b.lighter.FindPerpByID(mid)
+		if p == nil {
+			b.tg.answerCallback(ctx, cb.ID, "Perp market not found", true)
+			return
+		}
+		b.stopChatLiveWatcher(chatID)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderPerpTpSlMenu(ctx, w, p, tf, "")
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "ptps": // Quick ROE TP / SL preset: ptps:<mid>:<TP|SL>:<roe>:<tf>
+		if len(parts) < 5 {
+			return
+		}
+		mid, _ := strconv.Atoi(parts[1])
+		kind := strings.ToUpper(strings.TrimSpace(parts[2]))
+		roe, _ := strconv.ParseFloat(parts[3], 64)
+		tf := parts[4]
+		p := b.lighter.FindPerpByID(mid)
+		if p == nil || roe <= 0 {
+			b.tg.answerCallback(ctx, cb.ID, "Invalid TP / SL target", true)
+			return
+		}
+		pos := b.eng.GetCorePositionForMarket(ctx, w.Address, mid, "PERP")
+		if pos == nil || pos.SizeBase <= 1e-10 {
+			b.tg.answerCallback(ctx, cb.ID, "No open position", true)
+			body, kb := b.renderPerpTpSlMenu(ctx, w, p, tf, "")
+			b.renderTo(ctx, chatID, msgID, body, kb)
+			return
+		}
+		targetPx := calcCoreTpSlTargetFromRoe(pos, kind, roe, p.PriceDecimals)
+		var tpPx, slPx float64
+		if kind == "TP" {
+			tpPx = targetPx
+		} else {
+			slPx = targetPx
+		}
+		if _, err := b.eng.SetCoreTpSlForCaller(ctx, u.TelegramID, "", w.Address, mid, tpPx, slPx); err != nil {
+			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
+			return
+		}
+		label := "Take Profit"
+		if kind == "SL" {
+			label = "Stop Loss"
+		}
+		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("%s set @ %s", label, fmtCoreCardPrice(targetPx)), false)
+		usd, pct := calcCoreTpSlProjection(pos, targetPx)
+		note := fmt.Sprintf("%s %s set at <b>%s</b> (%s / %s)",
+			emojiTag(emojiConfirm), label, htmlEsc(fmtCoreCardPrice(targetPx)), htmlEsc(fmtSignedMoney(usd)), htmlEsc(fmtSignedPct(pct)))
+		body, kb := b.renderPerpTpSlMenu(ctx, w, p, tf, note)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
+	case "ptpx": // Custom TP / SL price or ROE % prompt: ptpx:<mid>:<TP|SL>:<tf>
+		if len(parts) < 4 {
+			return
+		}
+		mid, _ := strconv.Atoi(parts[1])
+		kind := strings.ToUpper(strings.TrimSpace(parts[2]))
+		tf := parts[3]
+		p := b.lighter.FindPerpByID(mid)
+		if p == nil {
+			b.tg.answerCallback(ctx, cb.ID, "Perp market not found", true)
+			return
+		}
+		pos := b.eng.GetCorePositionForMarket(ctx, w.Address, mid, "PERP")
+		if pos == nil || pos.SizeBase <= 1e-10 {
+			b.tg.answerCallback(ctx, cb.ID, "No open position", true)
+			return
+		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		mark := p.MarkPrice
+		if mark <= 0 {
+			mark = pos.MarkPrice
+		}
+		title := "Take Profit"
+		exPct := "+50%"
+		sessKind := inCoreSetTP
+		if kind == "SL" {
+			title = "Stop Loss"
+			exPct = "-15%"
+			sessKind = inCoreSetSL
+		}
+		exPx := fmtCoreCardPrice(calcCoreTpSlTargetFromRoe(pos, kind, 25, p.PriceDecimals))
+		prompt := fmt.Sprintf("<b>%s · %s</b>\n%s %.0fX · Entry <b>%s</b> · Price <b>%s</b>\n\nSend target price in USDC (e.g. <code>%s</code>) or ROE %% (e.g. <code>%s</code>):",
+			htmlEsc(p.Symbol), title, htmlEsc(pos.Side), math.Max(1, pos.Leverage),
+			htmlEsc(fmtCoreCardPrice(pos.EntryPrice)), htmlEsc(fmtCoreCardPrice(mark)),
+			htmlEsc(strings.TrimPrefix(exPx, "$")), exPct)
+		pID, _ := b.tg.sendRich(ctx, chatID, prompt, nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
+		b.setSession(u.TelegramID, &userSession{
+			Kind:      sessKind,
+			Extra:     fmt.Sprintf("%d:%s:%d", mid, tf, msgID),
+			PromptMsg: pID,
+		})
+
+	case "ptpc": // Cancel active TP or SL: ptpc:<orderID>:<mid>:<tf>
+		if len(parts) < 4 {
+			return
+		}
+		orderID := parts[1]
+		mid, _ := strconv.Atoi(parts[2])
+		tf := parts[3]
+		p := b.lighter.FindPerpByID(mid)
+		if err := b.eng.CancelCoreTpSlForCaller(ctx, u.TelegramID, "", w.Address, orderID); err != nil {
+			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
+			return
+		}
+		b.tg.answerCallback(ctx, cb.ID, "Cancelled", false)
+		if p != nil {
+			note := emojiTag(emojiConfirm) + " Target cancelled"
+			body, kb := b.renderPerpTpSlMenu(ctx, w, p, tf, note)
+			b.renderTo(ctx, chatID, msgID, body, kb)
+		}
+
 	case "pcp": // Close 100% Perp position: pcp:<mid>:<tf>
 		if len(parts) < 3 {
 			return
@@ -956,8 +1284,9 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, "", false)
+		totalPnlUsd, totalPnlPct := calcCorePosTotalPnl(pos)
 		caption := fmt.Sprintf("<b>%s PNL: %s (%s)</b>",
-			htmlEsc(pos.Symbol), fmtSignedMoney(pos.UnrealizedPnlUsd), fmtSignedPct(pos.UnrealizedPnlPct))
+			htmlEsc(pos.Symbol), fmtSignedMoney(totalPnlUsd), fmtSignedPct(totalPnlPct))
 		_, _ = b.tg.sendRich(ctx, chatID, caption, nil, [][]tgButton{{
 			{Text: "Trade " + pos.Symbol, IconID: emojiWallet, CallbackData: fmt.Sprintf("mc:%d:15m", pos.MarketID)},
 			{Text: "Close", CallbackData: "del"},
@@ -1096,7 +1425,7 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, "Moved "+fmtMoney(res.AmountUsdc), false)
-		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, fmt.Sprintf("Moved %s %s → %s (%s)", fmtMoney(res.AmountUsdc), fromR, toR, res.ExecutionMode))
+		body, kb := b.renderBridgeMenu(ctx, target, "wm:"+target.ID, "wbr:"+target.ID, fmt.Sprintf("Moved %s %s → %s", fmtMoney(res.AmountUsdc), fromR, toR))
 		b.renderTo(ctx, chatID, msgID, body, kb)
 	}
 }
