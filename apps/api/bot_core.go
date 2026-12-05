@@ -837,20 +837,16 @@ func (b *Bot) renderPerpTpSlMenu(ctx context.Context, w *TgWallet, p *LighterPer
 
 	kb := [][]tgButton{
 		{
-			{Text: "TP +10%", Style: "success", CallbackData: fmt.Sprintf("ptps:%d:TP:10:%s", p.MarketID, tf)},
 			{Text: "TP +25%", Style: "success", CallbackData: fmt.Sprintf("ptps:%d:TP:25:%s", p.MarketID, tf)},
 			{Text: "TP +50%", Style: "success", CallbackData: fmt.Sprintf("ptps:%d:TP:50:%s", p.MarketID, tf)},
 			{Text: "TP +100%", Style: "success", CallbackData: fmt.Sprintf("ptps:%d:TP:100:%s", p.MarketID, tf)},
+			{Text: "Custom TP", Style: "success", CallbackData: fmt.Sprintf("ptpx:%d:TP:%s", p.MarketID, tf)},
 		},
 		{
-			{Text: "SL -5%", Style: "danger", CallbackData: fmt.Sprintf("ptps:%d:SL:5:%s", p.MarketID, tf)},
 			{Text: "SL -10%", Style: "danger", CallbackData: fmt.Sprintf("ptps:%d:SL:10:%s", p.MarketID, tf)},
 			{Text: "SL -25%", Style: "danger", CallbackData: fmt.Sprintf("ptps:%d:SL:25:%s", p.MarketID, tf)},
 			{Text: "SL -50%", Style: "danger", CallbackData: fmt.Sprintf("ptps:%d:SL:50:%s", p.MarketID, tf)},
-		},
-		{
-			{Text: "Custom TP", CallbackData: fmt.Sprintf("ptpx:%d:TP:%s", p.MarketID, tf)},
-			{Text: "Custom SL", CallbackData: fmt.Sprintf("ptpx:%d:SL:%s", p.MarketID, tf)},
+			{Text: "Custom SL", Style: "danger", CallbackData: fmt.Sprintf("ptpx:%d:SL:%s", p.MarketID, tf)},
 		},
 	}
 
@@ -1160,10 +1156,11 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 		}
 		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("%s set @ %s", label, fmtCoreCardPrice(targetPx)), false)
 		usd, pct := calcCoreTpSlProjection(pos, targetPx)
-		note := fmt.Sprintf("%s %s set at <b>%s</b> (%s / %s)",
-			emojiTag(emojiConfirm), label, htmlEsc(fmtCoreCardPrice(targetPx)), htmlEsc(fmtSignedMoney(usd)), htmlEsc(fmtSignedPct(pct)))
-		body, kb := b.renderPerpTpSlMenu(ctx, w, p, tf, note)
+		body, kb := b.renderPerpTpSlMenu(ctx, w, p, tf, "")
 		b.renderTo(ctx, chatID, msgID, body, kb)
+		confirmMsg := fmt.Sprintf("%s <b>%s</b> %s set at <b>%s</b> (%s / %s)",
+			emojiTag(emojiConfirm), htmlEsc(p.Symbol), label, htmlEsc(fmtCoreCardPrice(targetPx)), htmlEsc(fmtSignedMoney(usd)), htmlEsc(fmtSignedPct(pct)))
+		_, _ = b.tg.sendRich(ctx, chatID, confirmMsg, nil, [][]tgButton{{{Text: "Close", CallbackData: "del"}}}, nil, "")
 
 	case "ptpx": // Custom TP / SL price or ROE % prompt: ptpx:<mid>:<TP|SL>:<tf>
 		if len(parts) < 4 {

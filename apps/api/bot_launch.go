@@ -579,14 +579,15 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 
 		b.tg.deleteMessage(ctx, chatID, userMsgID)
 		usd, pct := calcCoreTpSlProjection(pos, targetPx)
-		note := fmt.Sprintf("%s %s set at <b>%s</b> (%s / %s)",
-			emojiTag(emojiConfirm), label, htmlEsc(fmtCoreCardPrice(targetPx)), htmlEsc(fmtSignedMoney(usd)), htmlEsc(fmtSignedPct(pct)))
-		body, kb := b.renderPerpTpSlMenu(ctx, w, perp, tf, note)
+		body, kb := b.renderPerpTpSlMenu(ctx, w, perp, tf, "")
 		if menuMsgID > 0 {
 			b.renderTo(ctx, chatID, menuMsgID, body, kb)
 		} else {
 			_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 		}
+		confirmMsg := fmt.Sprintf("%s <b>%s</b> %s set at <b>%s</b> (%s / %s)",
+			emojiTag(emojiConfirm), htmlEsc(perp.Symbol), label, htmlEsc(fmtCoreCardPrice(targetPx)), htmlEsc(fmtSignedMoney(usd)), htmlEsc(fmtSignedPct(pct)))
+		_, _ = b.tg.sendRich(ctx, chatID, confirmMsg, nil, [][]tgButton{{{Text: "Close", CallbackData: "del"}}}, nil, "")
 
 	case inCoreSearch:
 		if !b.trySendCoreChart(ctx, chatID, 0, u, w, text, "15m", false) {

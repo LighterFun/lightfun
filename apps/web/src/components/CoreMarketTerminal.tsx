@@ -28,7 +28,6 @@ import {
   ChevronUp,
   ExternalLink,
   Star,
-  Target,
   X,
 } from "lucide-react";
 import { api } from "../lib/api";
@@ -290,7 +289,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const [freshTradeIds, setFreshTradeIds] = useState<Set<number>>(new Set());
   const [portfolio, setPortfolio] = useState<CorePortfolio | null>(null);
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
-  const [bottomTab, setBottomTab] = useState<"positions" | "balances" | "orders">("positions");
+  const [bottomTab, setBottomTab] = useState<"balances" | "positions" | "openOrders" | "history">(
+    "positions",
+  );
 
   // Execution ticket state (default leverage is strictly 1x unless user saved a custom preference)
   const [side, setSide] = useState<"LONG" | "SHORT" | "BUY" | "SELL">(isSpot ? "BUY" : "LONG");
@@ -1080,12 +1081,13 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     [livePositions, marketId, isSpot],
   );
 
+  const allOpenOrders = useMemo(
+    () => (portfolio?.tpSlOrders ?? []).filter((o) => o.status === "ACTIVE"),
+    [portfolio?.tpSlOrders],
+  );
   const activeTpSlOrders = useMemo(
-    () =>
-      (portfolio?.tpSlOrders ?? []).filter(
-        (o) => o.marketId === marketId && o.status === "ACTIVE",
-      ),
-    [portfolio?.tpSlOrders, marketId],
+    () => allOpenOrders.filter((o) => o.marketId === marketId),
+    [allOpenOrders, marketId],
   );
   const activeTpOrder = useMemo(
     () => activeTpSlOrders.find((o) => o.orderKind === "TP") ?? null,
@@ -2392,24 +2394,13 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           <span className="w-8 h-[2px] rounded-full bg-white/15" />
         </div>
 
-        {/* BOTTOM POSITIONS / BALANCES / ORDER HISTORY DOCK */}
+        {/* BOTTOM BALANCES / POSITIONS / OPEN ORDERS / TRADE HISTORY DOCK */}
         <div
           style={{ height: bottomHeight }}
           className="shrink-0 bg-[#08090e] flex flex-col min-h-[120px]"
         >
-          <div className="shrink-0 h-9 px-3 border-b border-white/[0.06] flex items-center justify-between font-mono text-[12px]">
+          <div className="shrink-0 h-9 px-3 border-b border-white/[0.06] flex items-center font-mono text-[12px]">
             <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setBottomTab("positions")}
-                className={`px-2.5 h-6 rounded-[3px] cursor-pointer transition-colors ${
-                  bottomTab === "positions"
-                    ? "bg-white/[0.1] text-white font-medium"
-                    : "text-[#7e8192] hover:text-white"
-                }`}
-              >
-                Positions ({livePositions.length})
-              </button>
               <button
                 type="button"
                 onClick={() => setBottomTab("balances")}
@@ -2423,38 +2414,38 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setBottomTab("orders")}
+                onClick={() => setBottomTab("positions")}
                 className={`px-2.5 h-6 rounded-[3px] cursor-pointer transition-colors ${
-                  bottomTab === "orders"
+                  bottomTab === "positions"
                     ? "bg-white/[0.1] text-white font-medium"
                     : "text-[#7e8192] hover:text-white"
                 }`}
               >
-                Order History ({portfolio?.recentOrders.length ?? 0})
+                Positions{livePositions.length > 0 ? ` (${livePositions.length})` : ""}
+              </button>
+              <button
+                type="button"
+                onClick={() => setBottomTab("openOrders")}
+                className={`px-2.5 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                  bottomTab === "openOrders"
+                    ? "bg-white/[0.1] text-white font-medium"
+                    : "text-[#7e8192] hover:text-white"
+                }`}
+              >
+                Open Orders{allOpenOrders.length > 0 ? ` (${allOpenOrders.length})` : ""}
+              </button>
+              <button
+                type="button"
+                onClick={() => setBottomTab("history")}
+                className={`px-2.5 h-6 rounded-[3px] cursor-pointer transition-colors ${
+                  bottomTab === "history"
+                    ? "bg-white/[0.1] text-white font-medium"
+                    : "text-[#7e8192] hover:text-white"
+                }`}
+              >
+                Trade History
               </button>
             </div>
-
-            {walletAddress && portfolio && (
-              <div className="hidden sm:flex items-center gap-4 text-[11.5px] text-[#8a8f9e] tabular-nums">
-                <span>
-                  Core USDC:{" "}
-                  <strong className="text-white">{fmtPanelUsd(availableUsdc)}</strong>
-                </span>
-                {livePositions.length > 0 && (
-                  <span>
-                    PnL:{" "}
-                    <strong
-                      className={
-                        totalLivePnl >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
-                      }
-                    >
-                      {totalLivePnl > 0 ? "+" : ""}
-                      {fmtPanelUsd(totalLivePnl)}
-                    </strong>
-                  </span>
-                )}
-              </div>
-            )}
           </div>
 
           <div className="flex-1 overflow-auto font-mono text-[12px] tabular-nums">
@@ -2643,6 +2634,122 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   </tr>
                 </tbody>
               </table>
+            ) : bottomTab === "openOrders" ? (
+              <table className="w-full min-w-[640px] text-left border-collapse">
+                <thead>
+                  <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
+                    <th className="py-2 pl-3 pr-2 font-normal">Time</th>
+                    <th className="py-2 px-2 font-normal">Market</th>
+                    <th className="py-2 px-2 font-normal">Order</th>
+                    <th className="py-2 px-2 font-normal">Trigger Price</th>
+                    <th className="py-2 px-2 font-normal">Est. PnL</th>
+                    <th className="py-2 px-2 font-normal">Tx</th>
+                    <th className="py-2 pl-2 pr-3.5 font-normal text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.04]">
+                  {allOpenOrders.map((ord) => {
+                    const isTp = ord.orderKind === "TP";
+                    const txUrl = lighterExplorerTxUrl(ord.txHash);
+                    const matchPos = livePositions.find(
+                      (p) => p.marketId === ord.marketId && p.marketKind === "PERP",
+                    );
+                    let estUsd: number | null = null;
+                    let estPct: number | null = null;
+                    if (matchPos && matchPos.entryPrice > 0 && ord.triggerPrice > 0) {
+                      const diff =
+                        matchPos.side === "SHORT"
+                          ? matchPos.entryPrice - ord.triggerPrice
+                          : ord.triggerPrice - matchPos.entryPrice;
+                      estUsd = diff * Math.abs(matchPos.sizeBase);
+                      estPct = matchPos.marginUsd > 0 ? (estUsd / matchPos.marginUsd) * 100 : 0;
+                    }
+                    return (
+                      <tr
+                        key={ord.id}
+                        onClick={() => focusTpSlForPosition(ord.marketId, "PERP")}
+                        className="hover:bg-white/[0.025] cursor-pointer transition-colors"
+                      >
+                        <td className="py-2 pl-3 pr-2 text-[#7e8192]">
+                          {fmtAgo(ord.createdAt)}
+                        </td>
+                        <td className="py-2 px-2">
+                          <div className="flex items-center gap-2">
+                            <MarketAvatar symbol={ord.symbol} kind="PERP" size={18} />
+                            <span className="text-white font-medium">{ord.symbol}</span>
+                          </div>
+                        </td>
+                        <td className="py-2 px-2">
+                          <span
+                            className={`px-1.5 py-0.5 rounded-[2px] text-[10.5px] font-semibold border ${
+                              isTp
+                                ? "bg-[#38e8ff]/12 text-[#38e8ff] border-[#38e8ff]/28"
+                                : "bg-[#ef4760]/12 text-[#ff6678] border-[#ef4760]/28"
+                            }`}
+                          >
+                            {isTp ? "Take Profit" : "Stop Loss"}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2 text-white font-medium">
+                          {fmtPosEntry(ord.triggerPrice)}
+                        </td>
+                        <td
+                          className={`py-2 px-2 font-semibold ${
+                            estUsd === null
+                              ? "text-[#666a7c]"
+                              : estUsd >= 0
+                                ? "text-[#38e8ff]"
+                                : "text-[#ff6678]"
+                          }`}
+                        >
+                          {estUsd !== null && estPct !== null
+                            ? `${estUsd >= 0 ? "+" : ""}${fmtPanelUsd(estUsd)} (${fmtPctInt(estPct)})`
+                            : "—"}
+                        </td>
+                        <td
+                          className="py-2 px-2 whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {txUrl ? (
+                            <a
+                              href={txUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label="View transaction on Lighter Explorer"
+                              title={`View on Lighter Explorer: ${ord.txHash}`}
+                              className="inline-flex items-center justify-center align-middle text-[#7e8192] hover:text-white transition-colors"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 shrink-0" strokeWidth={1.85} />
+                            </a>
+                          ) : (
+                            <span className="text-[#4c5064]">—</span>
+                          )}
+                        </td>
+                        <td
+                          className="py-2 pl-2 pr-3.5 text-right"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            disabled={tpSlBusy}
+                            onClick={() => void handleCancelTpSl(ord.id, ord.orderKind)}
+                            className="px-2.5 py-0.5 rounded-[3px] bg-[#ff6678]/14 hover:bg-[#ff6678]/26 text-[#ff6678] border border-[#ff6678]/32 cursor-pointer text-[11px] font-medium disabled:opacity-40 transition-colors"
+                          >
+                            Cancel
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {allOpenOrders.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-7 text-center text-[#666a7c]">
+                        No open orders yet
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
             ) : (
               <table className="w-full min-w-[580px] text-left border-collapse">
                 <thead>
@@ -2701,7 +2808,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   {(portfolio?.recentOrders.length ?? 0) === 0 && (
                     <tr>
                       <td colSpan={6} className="py-7 text-center text-[#666a7c]">
-                        No Core orders yet
+                        No trades yet
                       </td>
                     </tr>
                   )}
@@ -2901,7 +3008,6 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 className="w-full px-2.5 py-2 flex items-center justify-between gap-2 hover:bg-white/[0.03] transition-colors cursor-pointer"
               >
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Target className="w-3.5 h-3.5 text-[#8a8f9e] shrink-0" />
                   <span className="text-[11.5px] font-semibold text-white">TP / SL</span>
                   <span className="text-[10.5px] text-[#6d7184] truncate">
                     {activePosition.side} {activePosition.leverage}x
@@ -2966,13 +3072,11 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[10.5px]">
                       <span className="text-[#8a8f9e]">Take Profit</span>
-                      {tpDraftProj ? (
+                      {tpDraftProj && (
                         <span className="text-[#38e8ff] font-semibold">
                           {tpDraftProj.usd >= 0 ? "+" : ""}
                           {fmtPanelUsd(tpDraftProj.usd)} ({fmtPctInt(tpDraftProj.pct)})
                         </span>
-                      ) : (
-                        <span className="text-[#565a6e]">Live on chart</span>
                       )}
                     </div>
                     <div className="relative flex items-center">
@@ -3018,13 +3122,11 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[10.5px]">
                       <span className="text-[#8a8f9e]">Stop Loss</span>
-                      {slDraftProj ? (
+                      {slDraftProj && (
                         <span className="text-[#ff6678] font-semibold">
                           {slDraftProj.usd >= 0 ? "+" : ""}
                           {fmtPanelUsd(slDraftProj.usd)} ({fmtPctInt(slDraftProj.pct)})
                         </span>
-                      ) : (
-                        <span className="text-[#565a6e]">Live on chart</span>
                       )}
                     </div>
                     <div className="relative flex items-center">
