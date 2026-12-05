@@ -183,6 +183,99 @@ func (b *Bot) handleUpdate(ctx context.Context, upd tgUpdate) {
 	}
 }
 
+func dmSourceFromMessage(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return "message"
+	}
+	fields := strings.Fields(trimmed)
+	cmd := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
+	if at := strings.IndexByte(cmd, '@'); at > 0 {
+		cmd = cmd[:at]
+	}
+	if cmd == "" {
+		return "message"
+	}
+	if cmd == "start" && len(fields) > 1 {
+		arg := strings.TrimSpace(strings.Join(fields[1:], " "))
+		if arg != "" {
+			return "start " + arg
+		}
+	}
+	return cmd
+}
+
+func (b *Bot) formatNewUserTopicAlert(from *tgUser, chat tgChat, source string) string {
+	userStr := "—"
+	if from != nil && strings.TrimSpace(from.Username) != "" {
+		userStr = "@" + strings.TrimPrefix(strings.TrimSpace(from.Username), "@")
+	}
+	var nameParts []string
+	if from != nil {
+		if fn := strings.TrimSpace(from.FirstName); fn != "" {
+			nameParts = append(nameParts, fn)
+		}
+		if ln := strings.TrimSpace(from.LastName); ln != "" {
+			nameParts = append(nameParts, ln)
+		}
+	}
+	nameStr := strings.Join(nameParts, " ")
+	if nameStr == "" {
+		nameStr = "—"
+	}
+	chatType := strings.TrimSpace(chat.Type)
+	if chatType == "" {
+		chatType = "private"
+	}
+	src := strings.TrimSpace(source)
+	if src == "" {
+		src = "start"
+	}
+	var uid int64
+	if from != nil {
+		uid = from.ID
+	}
+	return strings.Join([]string{
+		"<b>New Telegram user</b>",
+		"User: " + htmlEsc(userStr),
+		fmt.Sprintf("ID: <code>%d</code>", uid),
+		"Name: " + htmlEsc(nameStr),
+		fmt.Sprintf("Chat: <code>%d</code> %s", chat.ID, htmlEsc(chatType)),
+		"Source: " + htmlEsc(src),
+	}, "\n")
+}
+
+func (b *Bot) maybeOnboardNewDMUser(ctx context.Context, chat tgChat, from *tgUser, w *TgWallet, source string) {
+	if b == nil || b.eng == nil || from == nil || isGroupChat(chat) {
+		return
+	}
+	claimed, err := b.eng.ClaimTgUserDMOnboarding(from.ID)
+	if err != nil || !claimed {
+		return
+	}
+
+	walletLabel := "W1"
+	if w != nil && strings.TrimSpace(w.Label) != "" {
+		walletLabel = strings.TrimSpace(w.Label)
+	}
+	if b.tg != nil && b.tg.token != "" {
+		_, _ = b.tg.sendMessage(ctx, chat.ID, fmt.Sprintf(`"%s" was created successfully`, htmlEsc(walletLabel)), nil)
+		if invite := strings.TrimSpace(b.cfg.TelegramChatInviteURL); invite != "" {
+			_, _ = b.tg.sendMessage(ctx, chat.ID, fmt.Sprintf(`Join our chat: <a href="%s">%s</a>`, htmlEsc(invite), htmlEsc(invite)), nil)
+		}
+		if b.cfg.TelegramNewUserChatID != 0 {
+			alertText := b.formatNewUserTopicAlert(from, chat, source)
+			go func(chatID, topicID int64, body string) {
+				notifyCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if _, err := b.tg.sendMessageThread(notifyCtx, chatID, topicID, body); err != nil {
+					log.Printf("telegram new-user topic notify failed (chat=%d topic=%d): %v", chatID, topicID, err)
+				}
+			}(b.cfg.TelegramNewUserChatID, b.cfg.TelegramNewUserTopicID, alertText)
+		}
+	}
+}
+
 func (b *Bot) handleMessage(ctx context.Context, msg *tgMessage) {
 	chatID := msg.Chat.ID
 	text := strings.TrimSpace(msg.Text)
@@ -198,6 +291,9 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgMessage) {
 			_, _ = b.tg.sendRich(ctx, chatID, "Account init error: "+htmlEsc(err.Error()), nil, nil, nil, "")
 		}
 		return
+	}
+	if !group {
+		b.maybeOnboardNewDMUser(ctx, msg.Chat, msg.From, w, dmSourceFromMessage(text))
 	}
 
 	if strings.HasPrefix(text, "/") {
@@ -712,6 +808,10 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 	}
 	if b.emojis != nil {
 		b.emojis.SetBotIdentity(b.botUsername, u.TelegramID)
+	}
+	if !group {
+		fromCopy := cb.From
+		b.maybeOnboardNewDMUser(ctx, cb.Message.Chat, &fromCopy, w, "callback")
 	}
 
 	switch op {

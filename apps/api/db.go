@@ -372,6 +372,7 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		{"tg_users", "vault_pin_salt", "TEXT NOT NULL DEFAULT ''"},
 		{"tg_users", "vault_pin_hash", "TEXT NOT NULL DEFAULT ''"},
 		{"tg_users", "trade_settings_json", "TEXT NOT NULL DEFAULT ''"},
+		{"tg_users", "dm_onboarded", "INTEGER NOT NULL DEFAULT 1"},
 		{"launches", "master_account_index", "INTEGER NOT NULL DEFAULT 0"},
 		{"launches", "subaccount_index", "INTEGER NOT NULL DEFAULT 0"},
 		{"launches", "core_master_address", "TEXT NOT NULL DEFAULT ''"},

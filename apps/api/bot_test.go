@@ -478,7 +478,7 @@ func TestRichMessageFormattingAndBotViews(t *testing.T) {
 	}
 	wlTxt, wlKb := bot.renderWallets(ctx, uAfterCreate, "")
 	if !strings.Contains(wlTxt, "Manage your wallets") ||
-		!strings.Contains(wlTxt, `data="wm:`+w.ID+`">&#34;Main&#34;</tg-button>`) ||
+		!strings.Contains(wlTxt, `data="wm:`+w.ID+`">&#34;W1&#34;</tg-button>`) ||
 		!strings.Contains(wlTxt, `data="wm:`+w2.ID+`">&#34;W2&#34;</tg-button>`) ||
 		!strings.Contains(wlTxt, `data="ws:`+w2.ID+`">Set active</tg-button>`) ||
 		strings.Contains(wlTxt, "HKDF") {
@@ -974,11 +974,11 @@ func TestSmartSendFlowAndUnifiedBalanceTx(t *testing.T) {
 
 	// 2. Send menu: Spot <-> Perps | To Another Wallet + wallet selector
 	menuTxt, menuKb := bot.renderWalletSend(ctx, u, w1, "")
-	if !strings.Contains(menuTxt, `Send USDC · "Main"`) || !strings.Contains(menuTxt, "Choose transfer type:") {
+	if !strings.Contains(menuTxt, `Send USDC · "W1"`) || !strings.Contains(menuTxt, "Choose transfer type:") {
 		t.Fatalf("send menu malformed:\n%s", menuTxt)
 	}
 	if len(menuKb) < 3 || menuKb[0][0].Text != "Spot ⇄ Perps" || menuKb[0][1].Text != "To Another Wallet" ||
-		menuKb[1][0].Text != "Main" || menuKb[1][0].Style != "success" || menuKb[1][1].Text != "W2" || menuKb[1][1].Style != "" {
+		menuKb[1][0].Text != "W1" || menuKb[1][0].Style != "success" || menuKb[1][1].Text != "W2" || menuKb[1][1].Style != "" {
 		t.Fatalf("send menu keyboard mismatch: %+v", menuKb)
 	}
 	assertCallbacksWithinLimit(t, "send_menu", menuKb)
@@ -1275,6 +1275,263 @@ func TestNewMarketAutoDiscoveryAndLaunchPagination(t *testing.T) {
 		t.Fatalf("spot reward picker page 2 missing NEWREWARD/Search: spot=%v search=%v kb=%+v", foundNewSpot, foundSpotSearch, r1Kb)
 	}
 	assertCallbacksWithinLimit(t, "launch_reward_p1", r1Kb)
+}
+
+func TestGroupChartButtonsPerpSpotAndLaunch(t *testing.T) {
+	eng := newTestEngine(t)
+	cfg := eng.cfg
+	cfg.TelegramBotUsername = "LightFun_Bot"
+	cfg.TelegramWebAppURL = "http://146.0.74.171"
+	bot := NewBot(cfg, eng, eng.lighter, eng.hub)
+
+	// Seed cached custom emoji IDs for LIT perp & spot-only XAUT
+	bot.emojis.mu.Lock()
+	bot.emojis.emojiIDs[emojiCacheKey(emojiNamespacePerps, perpEmojiKey("LIT"))] = "555111222333444"
+	bot.emojis.emojiIDs[emojiCacheKey(emojiNamespaceSpot, spotEmojiKey("LIT", "USDC"))] = "555999888777666"
+	bot.emojis.mu.Unlock()
+
+	// 1. Perps group card -> [ Open Long/Short ] [ Open Web ]
+	litPerp := &LighterPerpMarket{MarketID: 24, Symbol: "LIT", MaxLeverage: 5}
+	perpRows := bot.buildCorePerpGroupRows(litPerp)
+	if len(perpRows) != 1 || len(perpRows[0]) != 2 {
+		t.Fatalf("expected 1 row with 2 perp buttons, got: %+v", perpRows)
+	}
+	if perpRows[0][0].Text != "Open Long/Short" || perpRows[0][0].Style != "primary" ||
+		perpRows[0][0].URL != "https://t.me/LightFun_Bot?start=perp_24" {
+		t.Fatalf("perp button 1 mismatch: %+v", perpRows[0][0])
+	}
+	if perpRows[0][1].Text != "Open Web" || perpRows[0][1].IconID != emojiWebsite ||
+		perpRows[0][1].URL != "http://146.0.74.171/trade/LIT" {
+		t.Fatalf("perp button 2 mismatch: %+v", perpRows[0][1])
+	}
+	perpRM := buildRichMessage("<b>LIT</b>", nil, perpRows, "")
+	perpHTML, _ := perpRM["html"].(string)
+	if !strings.Contains(perpHTML, `url="https://t.me/LightFun_Bot?start=perp_24">Open Long/Short</tg-button>`) ||
+		!strings.Contains(perpHTML, `url="http://146.0.74.171/trade/LIT"><tg-emoji emoji-id="`+emojiWebsite+`">🔗</tg-emoji> Open Web</tg-button>`) {
+		t.Fatalf("perp rich html mismatch:\n%s", perpHTML)
+	}
+
+	// 2. Spot group card -> [ Buy <LIT logo> LIT ] [ Open Web ]
+	litSpot := &LighterSpotMarket{MarketID: 2048, Symbol: "LIT/USDC", BaseSymbol: "LIT", QuoteSymbol: "USDC"}
+	spotRows := bot.buildCoreSpotGroupRows(litSpot, "555999888777666")
+	if len(spotRows) != 1 || len(spotRows[0]) != 2 {
+		t.Fatalf("expected 1 row with 2 spot buttons, got: %+v", spotRows)
+	}
+	if spotRows[0][0].Text != "Buy LIT" || spotRows[0][0].Style != "primary" ||
+		spotRows[0][0].IconID != "555111222333444" ||
+		spotRows[0][0].URL != "https://t.me/LightFun_Bot?start=spot_2048" {
+		t.Fatalf("spot button 1 mismatch: %+v", spotRows[0][0])
+	}
+	if spotRows[0][1].Text != "Open Web" || spotRows[0][1].URL != "http://146.0.74.171/trade/LIT/USDC" {
+		t.Fatalf("spot button 2 mismatch: %+v", spotRows[0][1])
+	}
+	spotRM := buildRichMessage("<b>LIT/USDC</b>", nil, spotRows, "")
+	spotHTML, _ := spotRM["html"].(string)
+	wantSpotBtn := `url="https://t.me/LightFun_Bot?start=spot_2048">Buy <tg-emoji emoji-id="555111222333444">🪙</tg-emoji> LIT</tg-button>`
+	if !strings.Contains(spotHTML, wantSpotBtn) {
+		t.Fatalf("spot rich html missing inline token logo button:\nwant: %s\ngot:  %s", wantSpotBtn, spotHTML)
+	}
+	// Standard inline keyboard fallback preserves clean text + icon_custom_emoji_id
+	fallback := standardInlineMarkup(spotRows)["inline_keyboard"].([][]map[string]any)
+	if fallback[0][0]["text"] != "Buy LIT" || fallback[0][0]["icon_custom_emoji_id"] != "555111222333444" {
+		t.Fatalf("spot standard fallback mismatch: %+v", fallback[0][0])
+	}
+
+	// 3. Spot-only token falls back to spotEmojiID when no perp emoji exists
+	xautSpot := &LighterSpotMarket{MarketID: 2055, Symbol: "XAUT/USDC", BaseSymbol: "XAUT", QuoteSymbol: "USDC"}
+	xautRows := bot.buildCoreSpotGroupRows(xautSpot, "777000111222333")
+	if len(xautRows) != 1 || len(xautRows[0]) != 2 || !strings.Contains(xautRows[0][0].RichHTML, `emoji-id="777000111222333"`) {
+		t.Fatalf("spot-only emoji fallback mismatch: %+v", xautRows)
+	}
+
+	// 4. Domain URL works identically (e.g. https://lightfun.trade)
+	bot.cfg.TelegramWebAppURL = "https://lightfun.trade"
+	if got := bot.coreMarketPageURL("perp", "LIT", 24); got != "https://lightfun.trade/trade/LIT" {
+		t.Fatalf("expected domain perp URL, got %q", got)
+	}
+	if got := bot.coreMarketPageURL("spot", "LIT/USDC", 2048); got != "https://lightfun.trade/trade/LIT/USDC" {
+		t.Fatalf("expected domain spot URL, got %q", got)
+	}
+
+	// 5. Launchpad group card -> [ Buy <logo> SYM ] [ Open Web ]
+	launch := &LaunchDetail{
+		LaunchToken: LaunchToken{
+			ID:              "lnch_demo_1",
+			Symbol:          "LFUN",
+			Name:            "LightFun",
+			EvmTokenAddress: "0x1111111111111111111111111111111111111111",
+			PerpBacking:     &PerpBackingConfig{Symbol: "LIT", Direction: "LONG", Leverage: 5},
+		},
+	}
+	_, launchKb := bot.renderQuickPriceCard(context.Background(), launch, true)
+	if len(launchKb) != 1 || len(launchKb[0]) != 2 ||
+		launchKb[0][0].Text != "Buy LFUN" || launchKb[0][0].URL != "https://t.me/LightFun_Bot?start=tok_lnch_demo_1" ||
+		!strings.Contains(launchKb[0][0].RichHTML, `Buy <tg-emoji emoji-id="555111222333444">🪙</tg-emoji> LFUN`) ||
+		launchKb[0][1].Text != "Open Web" || launchKb[0][1].URL != "https://lightfun.trade/0x1111111111111111111111111111111111111111" {
+		t.Fatalf("launchpad group card buttons mismatch: %+v", launchKb)
+	}
+
+	// 6. Localhost / loopback web URL is suppressed cleanly
+	bot.cfg.TelegramWebAppURL = "http://127.0.0.1:4010"
+	localRows := bot.buildCorePerpGroupRows(litPerp)
+	if len(localRows) != 1 || len(localRows[0]) != 1 {
+		t.Fatalf("expected loopback Open Web button to be omitted, got: %+v", localRows)
+	}
+}
+
+func TestNewUserOnboardingAndTopicNotification(t *testing.T) {
+	type tgCall struct {
+		Method  string
+		Payload map[string]any
+	}
+	var mu sync.Mutex
+	var calls []tgCall
+	topicCh := make(chan tgCall, 4)
+
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		method := strings.TrimPrefix(r.URL.Path, "/")
+		rec := tgCall{Method: method, Payload: payload}
+		mu.Lock()
+		calls = append(calls, rec)
+		mu.Unlock()
+		if cid, ok := payload["chat_id"].(float64); ok && int64(cid) == -1003924523050 {
+			topicCh <- rec
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"result": map[string]any{"message_id": 100 + len(calls)},
+		})
+	}))
+	defer tgSrv.Close()
+
+	eng := newTestEngine(t)
+	cfg := eng.cfg
+	cfg.TelegramBotToken = "test-token"
+	cfg.TelegramBotUsername = "LightFun_Bot"
+	cfg.TelegramChatInviteURL = "https://t.me/+mKYIjFMQLPozMmFi"
+	cfg.TelegramNewUserChatID = -1003924523050
+	cfg.TelegramNewUserTopicID = 572
+	bot := NewBot(cfg, eng, eng.lighter, eng.hub)
+	bot.tg.baseURL = tgSrv.URL
+
+	user := &tgUser{
+		ID:        8741018465,
+		Username:  "mytraz9",
+		FirstName: "Denis",
+		LastName:  "Fedorov",
+	}
+
+	// 1. User first runs a command in a GROUP chat -> must NOT send onboarding or topic notification
+	bot.handleMessage(context.Background(), &tgMessage{
+		MessageID: 1,
+		From:      user,
+		Chat:      tgChat{ID: -100999888777, Type: "supergroup"},
+		Text:      "/perps",
+	})
+	mu.Lock()
+	for _, c := range calls {
+		if txt, _ := c.Payload["text"].(string); strings.Contains(txt, "was created successfully") || strings.Contains(txt, "Join our chat") {
+			mu.Unlock()
+			t.Fatalf("group message must not trigger DM onboarding: %+v", c)
+		}
+		if cid, ok := c.Payload["chat_id"].(float64); ok && int64(cid) == -1003924523050 {
+			mu.Unlock()
+			t.Fatalf("group message must not trigger new-user topic notification: %+v", c)
+		}
+	}
+	calls = nil
+	mu.Unlock()
+
+	// 2. Same user now enters @LightFun_Bot in private chat with /start -> must send:
+	//    (1) "W1" was created successfully
+	//    (2) Join our chat: https://t.me/+mKYIjFMQLPozMmFi
+	//    (3) Main /start home screen
+	//    AND notify topic -1003924523050 / 572
+	bot.handleMessage(context.Background(), &tgMessage{
+		MessageID: 2,
+		From:      user,
+		Chat:      tgChat{ID: user.ID, Type: "private"},
+		Text:      "/start",
+	})
+
+	var topicCall tgCall
+	select {
+	case topicCall = <-topicCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for new-user topic notification")
+	}
+
+	mu.Lock()
+	dmCalls := make([]tgCall, 0, len(calls))
+	for _, c := range calls {
+		if cid, ok := c.Payload["chat_id"].(float64); ok && int64(cid) == user.ID {
+			dmCalls = append(dmCalls, c)
+		}
+	}
+	mu.Unlock()
+
+	if len(dmCalls) != 3 {
+		t.Fatalf("expected 3 DM messages on first /start (W1 created, Join chat, Home), got %d: %+v", len(dmCalls), dmCalls)
+	}
+	if dmCalls[0].Method != "sendMessage" || dmCalls[0].Payload["text"] != `"W1" was created successfully` {
+		t.Fatalf("first onboarding message mismatch: %+v", dmCalls[0])
+	}
+	wantJoin := `Join our chat: <a href="https://t.me/+mKYIjFMQLPozMmFi">https://t.me/+mKYIjFMQLPozMmFi</a>`
+	if dmCalls[1].Method != "sendMessage" || dmCalls[1].Payload["text"] != wantJoin {
+		t.Fatalf("second onboarding message mismatch: %+v", dmCalls[1])
+	}
+	if dmCalls[2].Method != "sendRichMessage" {
+		t.Fatalf("third message should be rich home menu, got: %+v", dmCalls[2])
+	}
+
+	if tid, _ := topicCall.Payload["message_thread_id"].(float64); int64(tid) != 572 {
+		t.Fatalf("expected message_thread_id=572, got %+v", topicCall.Payload)
+	}
+	topicText, _ := topicCall.Payload["text"].(string)
+	wantTopic := strings.Join([]string{
+		"<b>New Telegram user</b>",
+		"User: @mytraz9",
+		"ID: <code>8741018465</code>",
+		"Name: Denis Fedorov",
+		"Chat: <code>8741018465</code> private",
+		"Source: start",
+	}, "\n")
+	if topicText != wantTopic {
+		t.Fatalf("topic notification text mismatch:\nwant:\n%s\ngot:\n%s", wantTopic, topicText)
+	}
+
+	// 3. Returning user sends /start again -> ONLY main screen, NO onboarding & NO duplicate topic alert
+	mu.Lock()
+	calls = nil
+	mu.Unlock()
+	bot.handleMessage(context.Background(), &tgMessage{
+		MessageID: 3,
+		From:      user,
+		Chat:      tgChat{ID: user.ID, Type: "private"},
+		Text:      "/start",
+	})
+	select {
+	case dup := <-topicCh:
+		t.Fatalf("returning user must not trigger duplicate topic alert: %+v", dup)
+	case <-time.After(150 * time.Millisecond):
+	}
+	mu.Lock()
+	if len(calls) != 1 || calls[0].Method != "sendRichMessage" {
+		mu.Unlock()
+		t.Fatalf("returning user /start should send only main home message, got %d calls: %+v", len(calls), calls)
+	}
+	mu.Unlock()
+
+	// 4. Verify dmSourceFromMessage extracts deep-link start args cleanly
+	if got := dmSourceFromMessage("/start perp_24"); got != "start perp_24" {
+		t.Fatalf("expected 'start perp_24', got %q", got)
+	}
+	if got := dmSourceFromMessage("/start@LightFun_Bot"); got != "start" {
+		t.Fatalf("expected 'start', got %q", got)
+	}
 }
 
 func assertCallbacksWithinLimit(t *testing.T, view string, kb [][]tgButton) {

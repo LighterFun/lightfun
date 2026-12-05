@@ -1183,6 +1183,9 @@ func (b *Bot) renderTokenCard(ctx context.Context, u *TgUser, w *TgWallet, launc
 	if hasPos {
 		utilRow = append(utilRow, tgButton{Text: "PNL Card", CallbackData: "pc:" + d.ID})
 	}
+	if pageURL := b.launchPageURL(d); pageURL != "" {
+		utilRow = append(utilRow, tgButton{Text: "Open Web", IconID: emojiWebsite, URL: pageURL})
+	}
 	rows = append(rows, utilRow)
 
 	if len(wallets) > 1 {
@@ -1253,9 +1256,25 @@ func (b *Bot) renderQuickPriceCard(ctx context.Context, d *LaunchDetail, isGroup
 
 	var kb [][]tgButton
 	if isGroup {
-		kb = [][]tgButton{{
-			{Text: "Trade " + d.Symbol, IconID: emojiWallet, Style: "primary", URL: fmt.Sprintf("https://t.me/%s?start=tok_%s", b.botUsername, d.ID)},
-		}}
+		tokenEmojiID := b.resolveLaunchHeaderEmojiID(d)
+		buyBtn := tgButton{
+			Text:   "Buy " + d.Symbol,
+			IconID: tokenEmojiID,
+			Style:  "primary",
+			URL:    fmt.Sprintf("https://t.me/%s?start=tok_%s", b.botUsername, d.ID),
+		}
+		if tokenEmojiID != "" {
+			buyBtn.RichHTML = fmt.Sprintf("Buy %s %s", customEmojiHTML(tokenEmojiID, "🪙"), htmlEsc(d.Symbol))
+		}
+		row := []tgButton{buyBtn}
+		if pageURL := b.launchPageURL(d); pageURL != "" {
+			row = append(row, tgButton{
+				Text:   "Open Web",
+				IconID: emojiWebsite,
+				URL:    pageURL,
+			})
+		}
+		kb = [][]tgButton{row}
 	} else {
 		kb = [][]tgButton{{
 			{Text: "Trade " + d.Symbol, IconID: emojiWallet, Style: "primary", CallbackData: "t:" + d.ID + ":5m"},

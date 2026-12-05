@@ -69,6 +69,7 @@ type tgUser struct {
 	ID        int64  `json:"id"`
 	Username  string `json:"username,omitempty"`
 	FirstName string `json:"first_name,omitempty"`
+	LastName  string `json:"last_name,omitempty"`
 	IsBot     bool   `json:"is_bot,omitempty"`
 }
 
@@ -327,6 +328,21 @@ func (c *tgClient) sendMessage(ctx context.Context, chatID int64, text string, k
 	}
 	if len(kb) > 0 {
 		p["reply_markup"] = standardInlineMarkup(kb)
+	}
+	var msg tgMessage
+	err := c.callJSON(ctx, "sendMessage", p, &msg)
+	return msg.MessageID, err
+}
+
+func (c *tgClient) sendMessageThread(ctx context.Context, chatID, threadID int64, text string) (int64, error) {
+	p := map[string]any{
+		"chat_id":                  chatID,
+		"text":                     text,
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": true,
+	}
+	if threadID > 0 {
+		p["message_thread_id"] = threadID
 	}
 	var msg tgMessage
 	err := c.callJSON(ctx, "sendMessage", p, &msg)

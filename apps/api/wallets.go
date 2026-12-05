@@ -274,14 +274,14 @@ func (e *Engine) EnsureTgUser(telegramID int64, username, firstName string) (*Tg
 		defer func() { _ = tx.Rollback() }()
 
 		_, err = tx.Exec(`INSERT INTO tg_wallets (id, telegram_id, label, address, enc_privkey, is_watch_only, created_at)
-			VALUES (?, ?, 'Main', ?, ?, 0, ?)`, wid, telegramID, addr, enc, now)
+			VALUES (?, ?, 'W1', ?, ?, 0, ?)`, wid, telegramID, addr, enc, now)
 		if err != nil {
 			return nil, nil, err
 		}
 		_, err = tx.Exec(`INSERT INTO tg_users (
 			telegram_id, username, first_name, active_wallet_id, slippage_bps, turbo_mode,
-			buy_presets_json, sell_presets_json, trade_settings_json, alerts_new_launches, alerts_rewards, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 0, ?, ?)`,
+			buy_presets_json, sell_presets_json, trade_settings_json, alerts_new_launches, alerts_rewards, dm_onboarded, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 0, 0, 0, ?, ?)`,
 			telegramID, username, firstName, wid, DefaultSlippageBps, string(buyJSON), string(sellJSON), string(tsJSON), now, now)
 		if err != nil {
 			return nil, nil, err
@@ -311,7 +311,7 @@ func (e *Engine) EnsureTgUser(telegramID int64, username, firstName string) (*Tg
 		return nil, nil, err
 	}
 	if w == nil {
-		w, err = e.CreateTgWallet(telegramID, "Main")
+		w, err = e.CreateTgWallet(telegramID, "W1")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -319,6 +319,20 @@ func (e *Engine) EnsureTgUser(telegramID int64, username, firstName string) (*Tg
 	}
 	_ = e.EnsureWalletBalanceRow(w.Address)
 	return u, w, nil
+}
+
+// ClaimTgUserDMOnboarding atomically marks a newly created user as DM-onboarded exactly once.
+func (e *Engine) ClaimTgUserDMOnboarding(telegramID int64) (bool, error) {
+	if telegramID <= 0 || e == nil || e.db == nil {
+		return false, nil
+	}
+	res, err := e.db.Exec(`UPDATE tg_users SET dm_onboarded=1, updated_at=? WHERE telegram_id=? AND dm_onboarded=0`,
+		time.Now().UnixMilli(), telegramID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 func (e *Engine) GetTgUser(telegramID int64) (*TgUser, error) {
@@ -458,7 +472,7 @@ func (e *Engine) resolveUserPinSecret(telegramID int64) ([]byte, error) {
 
 func nextShortWalletLabel(existing []TgWallet) string {
 	if len(existing) == 0 {
-		return "Main"
+		return "W1"
 	}
 	used := make(map[string]bool, len(existing))
 	for _, w := range existing {

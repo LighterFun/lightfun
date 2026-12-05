@@ -32,10 +32,13 @@ type Config struct {
 	WebDistDir            string
 	SyncInterval          time.Duration
 	EnableBackfill        bool
-	TelegramBotToken      string
-	TelegramBotUsername   string
-	TelegramWebAppURL     string
-	TelegramEmojiOwnerID  int64
+	TelegramBotToken       string
+	TelegramBotUsername    string
+	TelegramWebAppURL      string
+	TelegramChatInviteURL  string
+	TelegramNewUserChatID  int64
+	TelegramNewUserTopicID int64
+	TelegramEmojiOwnerID   int64
 	AvatarCacheDir        string
 	WalletEncKey          string
 	WalletEncKeyEphemeral bool
@@ -205,10 +208,13 @@ func LoadConfig() Config {
 		WebDistDir:            resolveWebDistDir(envStr("WEB_DIST_DIR", "")),
 		SyncInterval:          time.Duration(envInt("MARKET_REFRESH_MS", 60_000)) * time.Millisecond,
 		EnableBackfill:        envStr("ENABLE_CANDLE_BACKFILL", "true") != "false",
-		TelegramBotToken:      tgToken,
-		TelegramBotUsername:   strings.TrimPrefix(envStr("TELEGRAM_BOT_USERNAME", "LightFun_Bot"), "@"),
-		TelegramWebAppURL:     strings.TrimRight(envStr("TELEGRAM_WEB_APP_URL", "https://lightfun.trade"), "/"),
-		TelegramEmojiOwnerID:  envInt64("TELEGRAM_CUSTOM_EMOJI_OWNER_ID", 0),
+		TelegramBotToken:       tgToken,
+		TelegramBotUsername:    strings.TrimPrefix(envStr("TELEGRAM_BOT_USERNAME", "LightFun_Bot"), "@"),
+		TelegramWebAppURL:      strings.TrimRight(envStr("TELEGRAM_WEB_APP_URL", "https://lightfun.trade"), "/"),
+		TelegramChatInviteURL:  envStr("TELEGRAM_CHAT_INVITE_URL", "https://t.me/+mKYIjFMQLPozMmFi"),
+		TelegramNewUserChatID:  envInt64("TELEGRAM_NEW_USER_CHAT_ID", -1003924523050),
+		TelegramNewUserTopicID: envInt64("TELEGRAM_NEW_USER_TOPIC_ID", 572),
+		TelegramEmojiOwnerID:   envInt64("TELEGRAM_CUSTOM_EMOJI_OWNER_ID", 0),
 		AvatarCacheDir:        filepath.Join(filepath.Dir(dbPath), "avatars"),
 		WalletEncKey:          encKey,
 		WalletEncKeyEphemeral: ephemeralKey,

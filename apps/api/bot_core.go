@@ -178,15 +178,130 @@ func buildCoreWalletRows(wallets []TgWallet, activeWalletID, kindCode string, ma
 	return rows
 }
 
-func (b *Bot) coreMarketPageURL(kind, symbol string, marketID int) string {
+func (b *Bot) webBaseURL() string {
 	base := strings.TrimRight(strings.TrimSpace(b.cfg.TelegramWebAppURL), "/")
 	if base == "" {
 		return ""
 	}
-	if u, err := url.Parse(base); err != nil || u.Hostname() == "" || net.ParseIP(u.Hostname()) != nil {
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
-	return fmt.Sprintf("%s/?market=%d&kind=%s&sym=%s", base, marketID, strings.ToLower(kind), strings.ToUpper(strings.TrimSpace(symbol)))
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return ""
+	}
+	return base
+}
+
+func (b *Bot) coreMarketPageURL(kind, symbol string, marketID int) string {
+	base := b.webBaseURL()
+	if base == "" {
+		return ""
+	}
+	sym := strings.TrimSpace(symbol)
+	if strings.EqualFold(kind, "spot") {
+		baseSym, quoteSym := sym, "USDC"
+		if parts := strings.SplitN(sym, "/", 2); len(parts) == 2 {
+			if strings.TrimSpace(parts[0]) != "" {
+				baseSym = strings.TrimSpace(parts[0])
+			}
+			if strings.TrimSpace(parts[1]) != "" {
+				quoteSym = strings.TrimSpace(parts[1])
+			}
+		}
+		if baseSym == "" {
+			baseSym = strconv.Itoa(marketID)
+		}
+		return fmt.Sprintf("%s/trade/%s/%s", base, url.PathEscape(baseSym), url.PathEscape(quoteSym))
+	}
+	if sym == "" {
+		sym = strconv.Itoa(marketID)
+	}
+	return fmt.Sprintf("%s/trade/%s", base, url.PathEscape(sym))
+}
+
+func (b *Bot) launchPageURL(d *LaunchDetail) string {
+	if d == nil {
+		return ""
+	}
+	base := b.webBaseURL()
+	if base == "" {
+		return ""
+	}
+	tokenPath := strings.TrimSpace(d.EvmTokenAddress)
+	if tokenPath == "" {
+		tokenPath = strings.TrimSpace(d.ID)
+	}
+	if tokenPath == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s", base, url.PathEscape(tokenPath))
+}
+
+func (b *Bot) buildCorePerpGroupRows(p *LighterPerpMarket) [][]tgButton {
+	if p == nil {
+		return nil
+	}
+	row := []tgButton{{
+		Text:  "Open Long/Short",
+		Style: "primary",
+		URL:   fmt.Sprintf("https://t.me/%s?start=perp_%d", b.botUsername, p.MarketID),
+	}}
+	if pageURL := b.coreMarketPageURL("perp", p.Symbol, p.MarketID); pageURL != "" {
+		row = append(row, tgButton{
+			Text:   "Open Web",
+			IconID: emojiWebsite,
+			URL:    pageURL,
+		})
+	}
+	return [][]tgButton{row}
+}
+
+func (b *Bot) buildCoreSpotGroupRows(s *LighterSpotMarket, spotEmojiID string) [][]tgButton {
+	if s == nil {
+		return nil
+	}
+	baseSym := strings.TrimSpace(s.BaseSymbol)
+	if baseSym == "" {
+		baseSym = strings.SplitN(strings.TrimSpace(s.Symbol), "/", 2)[0]
+	}
+	tokenEmojiID := ""
+	if b.emojis != nil {
+		tokenEmojiID = b.emojis.PerpEmojiID(baseSym)
+	}
+	if tokenEmojiID == "" {
+		tokenEmojiID = strings.TrimSpace(spotEmojiID)
+	}
+	buyBtn := tgButton{
+		Text:   "Buy " + baseSym,
+		IconID: tokenEmojiID,
+		Style:  "primary",
+		URL:    fmt.Sprintf("https://t.me/%s?start=spot_%d", b.botUsername, s.MarketID),
+	}
+	if tokenEmojiID != "" {
+		buyBtn.RichHTML = fmt.Sprintf("Buy %s %s", customEmojiHTML(tokenEmojiID, "🪙"), htmlEsc(baseSym))
+	}
+	row := []tgButton{buyBtn}
+	pair := strings.TrimSpace(s.Symbol)
+	if !strings.Contains(pair, "/") {
+		quote := strings.TrimSpace(s.QuoteSymbol)
+		if quote == "" {
+			quote = "USDC"
+		}
+		pair = baseSym + "/" + quote
+	}
+	if pageURL := b.coreMarketPageURL("spot", pair, s.MarketID); pageURL != "" {
+		row = append(row, tgButton{
+			Text:   "Open Web",
+			IconID: emojiWebsite,
+			URL:    pageURL,
+		})
+	}
+	return [][]tgButton{row}
 }
 
 func fmtCoreCardPrice(p float64) string {
@@ -257,21 +372,26 @@ func (b *Bot) resolveLaunchChartAvatar(ctx context.Context, d *LaunchDetail) ima
 	return renderFallbackMonogramAvatar(d.Symbol, false)
 }
 
-func (b *Bot) resolveLaunchHeaderIcon(ctx context.Context, d *LaunchDetail) string {
-	if d == nil {
+func (b *Bot) resolveLaunchHeaderEmojiID(d *LaunchDetail) string {
+	if d == nil || b == nil || b.emojis == nil {
 		return ""
 	}
-	if b != nil && b.emojis != nil {
-		if d.PerpBacking != nil && strings.TrimSpace(d.PerpBacking.Symbol) != "" {
-			if eid := b.emojis.PerpEmojiID(d.PerpBacking.Symbol); eid != "" {
-				return customEmojiHTML(eid, "🪙")
-			}
+	if d.PerpBacking != nil && strings.TrimSpace(d.PerpBacking.Symbol) != "" {
+		if eid := b.emojis.PerpEmojiID(d.PerpBacking.Symbol); eid != "" {
+			return eid
 		}
-		if d.SpotRewards != nil && strings.TrimSpace(d.SpotRewards.RewardSymbol) != "" {
-			if eid := b.emojis.PerpEmojiID(d.SpotRewards.RewardSymbol); eid != "" {
-				return customEmojiHTML(eid, "🪙")
-			}
+	}
+	if d.SpotRewards != nil && strings.TrimSpace(d.SpotRewards.RewardSymbol) != "" {
+		if eid := b.emojis.PerpEmojiID(d.SpotRewards.RewardSymbol); eid != "" {
+			return eid
 		}
+	}
+	return ""
+}
+
+func (b *Bot) resolveLaunchHeaderIcon(ctx context.Context, d *LaunchDetail) string {
+	if eid := b.resolveLaunchHeaderEmojiID(d); eid != "" {
+		return customEmojiHTML(eid, "🪙")
 	}
 	return ""
 }
@@ -382,9 +502,7 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 	var rows [][]tgButton
 
 	if group || u == nil || w == nil {
-		rows = [][]tgButton{{
-			{Text: "Trade on @" + b.botUsername, IconID: emojiWebsite, Style: "primary", URL: fmt.Sprintf("https://t.me/%s?start=perp_%d", b.botUsername, p.MarketID)},
-		}}
+		rows = b.buildCorePerpGroupRows(p)
 	} else {
 		port, _ := b.eng.GetCorePortfolio(ctx, w.Address)
 		var lighterBal float64
@@ -476,8 +594,9 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		}
 		if pageURL := b.coreMarketPageURL("perp", p.Symbol, p.MarketID); pageURL != "" {
 			rows = append(rows, []tgButton{{
-				Text: "Market Page",
-				URL:  pageURL,
+				Text:   "Open Web",
+				IconID: emojiWebsite,
+				URL:    pageURL,
 			}})
 		}
 
@@ -539,9 +658,7 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 	var rows [][]tgButton
 
 	if group || u == nil || w == nil {
-		rows = [][]tgButton{{
-			{Text: "Trade on @" + b.botUsername, IconID: emojiWebsite, Style: "primary", URL: fmt.Sprintf("https://t.me/%s?start=spot_%d", b.botUsername, s.MarketID)},
-		}}
+		rows = b.buildCoreSpotGroupRows(s, emojiID)
 	} else {
 		port, _ := b.eng.GetCorePortfolio(ctx, w.Address)
 		var lighterBal float64
@@ -602,10 +719,11 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		rows = append(rows, buildCoreWalletRows(wallets, w.ID, "S", s.MarketID, tf)...)
 
 		var pageRow []tgButton
-		if pageURL := b.coreMarketPageURL("spot", s.BaseSymbol, s.MarketID); pageURL != "" {
+		if pageURL := b.coreMarketPageURL("spot", pairLabel, s.MarketID); pageURL != "" {
 			pageRow = append(pageRow, tgButton{
-				Text: "Market Page",
-				URL:  pageURL,
+				Text:   "Open Web",
+				IconID: emojiWebsite,
+				URL:    pageURL,
 			})
 		}
 		if hasPos {
