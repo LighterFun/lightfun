@@ -57,7 +57,9 @@ interface CornerRadii {
 
 const FONT_LABEL = "500 12px 'Space Grotesk', 'Chainzy', sans-serif";
 const FONT_VALUE = "600 12px 'Space Grotesk', 'Chainzy', sans-serif";
-const FONT_RIGHT_TAG = "600 11px 'Space Grotesk', 'Chainzy', sans-serif";
+// Matches Lightweight Charts layout.fontSize (11) & layout.fontFamily identically
+const RIGHT_TAG_FONT_SIZE = 11;
+const FONT_RIGHT_TAG = `${RIGHT_TAG_FONT_SIZE}px ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Menlo, Consolas, monospace`;
 
 function drawCornerRoundedRect(
   ctx: CanvasRenderingContext2D,
@@ -99,10 +101,13 @@ interface PlacedBadge {
 
 interface PlacedRightTag {
   item: ComputedRightTag;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
+  xCenterMedia: number;
+  yCenterMedia: number;
+  yTopBitmap: number;
+  hBitmap: number;
+  xBitmap: number;
+  wBitmap: number;
+  sepBitmap: number;
   dockedRight: boolean;
 }
 
@@ -133,15 +138,18 @@ class PositionLineLabelsRenderer implements IPrimitivePaneRenderer {
   draw(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
     if (this.items.length === 0 && this.rightTags.length === 0) return;
 
-    target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
-      ctx.save();
-      ctx.textBaseline = "middle";
+    if (this.items.length > 0) {
+      target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+        ctx.save();
+        ctx.textBaseline = "middle";
+        this.drawLeftBadges(ctx, mediaSize);
+        ctx.restore();
+      });
+    }
 
-      this.drawLeftBadges(ctx, mediaSize);
-      this.drawRightTags(ctx, mediaSize);
-
-      ctx.restore();
-    });
+    if (this.rightTags.length > 0) {
+      this.drawRightTags(target);
+    }
   }
 
   private drawLeftBadges(
@@ -317,83 +325,144 @@ class PositionLineLabelsRenderer implements IPrimitivePaneRenderer {
     }
   }
 
-  private drawRightTags(
-    ctx: CanvasRenderingContext2D,
-    mediaSize: { width: number; height: number },
-  ): void {
+  private drawRightTags(target: Parameters<IPrimitivePaneRenderer["draw"]>[0]): void {
     if (this.rightTags.length === 0) return;
 
-    // Exact match to Lightweight Charts v5 price-axis label height at fontSize 11:
-    // 11 + 2 * (2.5/12*11 + 2/12*11) = 19.25 -> 19px odd snapped height
-    const boxH = 19;
-    const padX = 8;
-    const hGap = 3;
-    const radius = 2.5;
+    // Exact match to Lightweight Charts v5 CustomPriceLinePriceAxisView geometry:
+    // paddingTop = paddingBottom = (2.5 / 12) * fontSize, radius = 2 * horizontalPixelRatio
+    const paddingTop = (2.5 / 12) * RIGHT_TAG_FONT_SIZE;
+    const totalHeightMedia = RIGHT_TAG_FONT_SIZE + paddingTop * 2;
+    const padX = 6;
+    const hGapMedia = 3;
 
-    const visible = this.rightTags
-      .filter((t) => t.y >= -boxH && t.y <= mediaSize.height + boxH)
-      .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || a.y - b.y);
+    let uniformWMedia = 56;
+    let visible: ComputedRightTag[] = [];
+
+    // 1. Measure text in media coordinates with the exact same font as the Y-axis price labels
+    target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+      visible = this.rightTags
+        .filter((t) => t.y >= -totalHeightMedia && t.y <= mediaSize.height + totalHeightMedia)
+        .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || a.y - b.y);
+      if (visible.length === 0) return;
+      ctx.save();
+      ctx.font = FONT_RIGHT_TAG;
+      for (const item of visible) {
+        const naturalW = Math.ceil(ctx.measureText(item.text).width + padX * 2);
+        if (naturalW > uniformWMedia) uniformWMedia = naturalW;
+      }
+      ctx.restore();
+    });
 
     if (visible.length === 0) return;
 
-    ctx.font = FONT_RIGHT_TAG;
-    const measured = visible.map((item) => {
-      const textW = ctx.measureText(item.text).width;
-      return { item, textW, naturalW: Math.ceil(textW + padX * 2) };
-    });
-
-    // Uniform width across every right-side Y-axis badge (TP, LONG 3x, Avg, SL, Liq)
-    const uniformW = Math.max(68, ...measured.map((m) => m.naturalW));
     const placed: PlacedRightTag[] = [];
 
-    for (const m of measured) {
-      const yTop = Math.floor(Math.round(m.item.y) - boxH / 2);
-      let x = mediaSize.width - uniformW;
-      let dockedRight = true;
+    // 2. Draw pill backgrounds in bitmap coordinate space (exact pixel parity with PriceAxisViewRenderer)
+    target.useBitmapCoordinateSpace(
+      ({ context: ctx, bitmapSize, mediaSize, horizontalPixelRatio, verticalPixelRatio }) => {
+        const tickHeightBitmap = Math.max(1, Math.floor(verticalPixelRatio));
+        let hBitmap = Math.round(totalHeightMedia * verticalPixelRatio);
+        if (hBitmap % 2 !== tickHeightBitmap % 2) {
+          hBitmap += 1;
+        }
+        const wBitmap = Math.round(uniformWMedia * horizontalPixelRatio);
+        const hGapBitmap = Math.round(hGapMedia * horizontalPixelRatio);
+        const sepBitmap = Math.max(1, Math.floor(horizontalPixelRatio));
+        const radiusBitmap = 2 * horizontalPixelRatio;
 
-      // If compressed Y-axis causes vertical overlap with a higher-priority tag, shift cleanly left
-      let guard = 0;
-      while (guard < 8) {
-        const blocker = placed.find((p) => rectsOverlap(x, yTop, uniformW, boxH, p.x, p.y, p.w, p.h));
-        if (!blocker) break;
-        x = blocker.x - uniformW - hGap;
-        dockedRight = false;
-        guard++;
+        for (const item of visible) {
+          const yMidBitmap =
+            Math.round(item.y * verticalPixelRatio) - Math.floor(verticalPixelRatio * 0.5);
+          const yTopBitmap = Math.floor(yMidBitmap + tickHeightBitmap / 2 - hBitmap / 2);
+
+          let xBitmap = bitmapSize.width - wBitmap;
+          let dockedRight = true;
+
+          // If compressed Y-axis causes vertical overlap with a higher-priority tag, shift cleanly left
+          let guard = 0;
+          while (guard < 8) {
+            const blocker = placed.find((p) =>
+              rectsOverlap(xBitmap, yTopBitmap, wBitmap, hBitmap, p.xBitmap, p.yTopBitmap, p.wBitmap, p.hBitmap),
+            );
+            if (!blocker) break;
+            xBitmap = blocker.xBitmap - wBitmap - hGapBitmap;
+            dockedRight = false;
+            guard++;
+          }
+
+          const minXBitmap = Math.round(4 * horizontalPixelRatio);
+          if (xBitmap < minXBitmap) xBitmap = minXBitmap;
+
+          const xMedia = xBitmap / horizontalPixelRatio;
+          const wMedia = wBitmap / horizontalPixelRatio;
+          const sepUsedBitmap = dockedRight ? sepBitmap : 0;
+          const sepMedia = sepUsedBitmap / horizontalPixelRatio;
+
+          placed.push({
+            item,
+            xCenterMedia: xMedia + (wMedia - sepMedia) / 2,
+            yCenterMedia: (yTopBitmap + hBitmap / 2) / verticalPixelRatio,
+            yTopBitmap,
+            hBitmap,
+            xBitmap,
+            wBitmap,
+            sepBitmap: sepUsedBitmap,
+            dockedRight,
+          });
+        }
+
+        ctx.save();
+        for (const tag of placed) {
+          const radii: CornerRadii = tag.dockedRight
+            ? { tl: radiusBitmap, tr: 0, br: 0, bl: radiusBitmap }
+            : { tl: radiusBitmap, tr: radiusBitmap, br: radiusBitmap, bl: radiusBitmap };
+
+          drawCornerRoundedRect(ctx, tag.xBitmap, tag.yTopBitmap, tag.wBitmap, tag.hBitmap, radii);
+          ctx.fillStyle = tag.item.bg;
+          ctx.fill();
+
+          if (tag.item.borderColor) {
+            drawCornerRoundedRect(
+              ctx,
+              tag.xBitmap + 0.5,
+              tag.yTopBitmap + 0.5,
+              tag.wBitmap - 1,
+              tag.hBitmap - 1,
+              radii,
+            );
+            ctx.lineWidth = Math.max(1, Math.floor(horizontalPixelRatio));
+            ctx.strokeStyle = tag.item.borderColor;
+            ctx.stroke();
+          }
+
+          // Exact 1px pane-background separator between tag and Y-axis price value box (matching Lightweight Charts)
+          if (tag.dockedRight) {
+            ctx.fillStyle = "#06060c";
+            ctx.fillRect(
+              bitmapSize.width - tag.sepBitmap,
+              tag.yTopBitmap,
+              tag.sepBitmap,
+              tag.hBitmap,
+            );
+          }
+        }
+        ctx.restore();
+        void mediaSize;
+      },
+    );
+
+    // 3. Draw text in media coordinate space (exact same font & baseline as Lightweight Charts Y-axis labels)
+    target.useMediaCoordinateSpace(({ context: ctx }) => {
+      ctx.save();
+      ctx.font = FONT_RIGHT_TAG;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (const tag of placed) {
+        ctx.fillStyle = tag.item.textColor;
+        ctx.fillText(tag.item.text, tag.xCenterMedia, tag.yCenterMedia + 0.5);
       }
-
-      if (x < 4) x = 4;
-      placed.push({ item: m.item, x, y: yTop, w: uniformW, h: boxH, dockedRight });
-    }
-
-    ctx.font = FONT_RIGHT_TAG;
-    for (const tag of placed) {
-      const radii: CornerRadii = tag.dockedRight
-        ? { tl: radius, tr: 0, br: 0, bl: radius }
-        : { tl: radius, tr: radius, br: radius, bl: radius };
-
-      drawCornerRoundedRect(ctx, tag.x, tag.y, tag.w, tag.h, radii);
-      ctx.fillStyle = tag.item.bg;
-      ctx.fill();
-
-      if (tag.item.borderColor) {
-        drawCornerRoundedRect(ctx, tag.x + 0.5, tag.y + 0.5, tag.w - 1, tag.h - 1, radii);
-        ctx.lineWidth = 1;
-        ctx.strokeStyle = tag.item.borderColor;
-        ctx.stroke();
-      }
-
-      // Crisp 1px separator hairline against the Y-axis price value box
-      if (tag.dockedRight) {
-        ctx.fillStyle = "rgba(6, 6, 12, 0.55)";
-        ctx.fillRect(mediaSize.width - 1, tag.y, 1, tag.h);
-      }
-
-      const textW = ctx.measureText(tag.item.text).width;
-      const textX = tag.x + (tag.w - textW) / 2;
-      const textY = tag.y + tag.h / 2 + 0.5;
-      ctx.fillStyle = tag.item.textColor;
-      ctx.fillText(tag.item.text, textX, textY);
-    }
+      ctx.restore();
+    });
   }
 }
 

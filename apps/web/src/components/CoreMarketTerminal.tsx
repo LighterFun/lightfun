@@ -1180,7 +1180,6 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           text: "Avg",
           bg: "#141722",
           textColor: "#ffffff",
-          borderColor: "rgba(255, 255, 255, 0.24)",
           priority: 3,
         });
       }
