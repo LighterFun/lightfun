@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"html"
 	"math"
@@ -10,6 +11,9 @@ import (
 	"sync"
 	"time"
 )
+
+//go:embed assets/lightfun_banner_tg.jpg
+var homeBannerJPEG []byte
 
 func appendTokenButtonRows(kb [][]tgButton, btns []tgButton) [][]tgButton {
 	if len(btns) < 10 && len(btns)%2 == 1 {
@@ -309,7 +313,7 @@ func (b *Bot) renderHome(ctx context.Context, u *TgUser, w *TgWallet, note strin
 	}
 
 	lines := []string{
-		"<b>LightFun - LighterEVM &amp; Core Trading Bot</b>",
+		"<b>LightFun - the fastest Trading Bot for Lighter</b>",
 		copyAddrHTML(w.Address),
 		"",
 		"Total Value: $" + fmtHomeAmount(netWorth),
@@ -696,7 +700,7 @@ func (b *Bot) renderLightFunView(ctx context.Context, u *TgUser, w *TgWallet, pa
 	}
 	wg.Wait()
 
-	var totalVal, totalPnl, activeClaimable float64
+	var totalVal, totalPnl float64
 	type lfPosItem struct {
 		wallet   TgWallet
 		isActive bool
@@ -709,11 +713,8 @@ func (b *Bot) renderLightFunView(ctx context.Context, u *TgUser, w *TgWallet, pa
 			continue
 		}
 		isActive := w != nil && wl.ID == w.ID
-		if isActive {
-			activeClaimable = ov.TotalClaimableUsdc
-		}
 		for _, p := range ov.Positions {
-			if p.Balance <= 1e-6 && p.ClaimableRewardUsdc <= 0.001 {
+			if p.Balance <= 1e-6 {
 				continue
 			}
 			totalVal += p.ValueUsdc
@@ -783,9 +784,6 @@ func (b *Bot) renderLightFunView(ctx context.Context, u *TgUser, w *TgWallet, pa
 			nav = append(nav, tgButton{Text: "Next Page", CallbackData: fmt.Sprintf("lf:%d", page+1)})
 		}
 		kb = append(kb, nav)
-	}
-	if activeClaimable > 0.001 {
-		kb = append(kb, []tgButton{{Text: fmt.Sprintf("Claim All (%s)", fmtMoney(activeClaimable)), Style: "success", CallbackData: "ra"}})
 	}
 
 	kb = append(kb, []tgButton{
@@ -1140,10 +1138,6 @@ func (b *Bot) renderTokenCard(ctx context.Context, u *TgUser, w *TgWallet, launc
 			fmt.Sprintf("Value: <b>%s</b>", htmlEsc(fmtCompactUSD(pos.ValueUsdc))),
 			fmt.Sprintf("PNL: <b>%s (%s)</b>", htmlEsc(fmtSignedMoney(pos.UnrealizedPnlUsdc)), htmlEsc(fmtSignedPct(pos.UnrealizedPnlPct))),
 		)
-		if pos.ClaimableRewardUsdc > 0.001 {
-			lines = append(lines, fmt.Sprintf("Claimable: <b>%s (%s %s)</b>",
-				fmtMoney(pos.ClaimableRewardUsdc), fmtQty(pos.ClaimableRewardUnits), htmlEsc(pos.RewardSymbol)))
-		}
 	}
 
 	if strings.TrimSpace(note) != "" {
@@ -1198,12 +1192,6 @@ func (b *Bot) renderTokenCard(ctx context.Context, u *TgUser, w *TgWallet, launc
 			wRow = append(wRow, btn)
 		}
 		rows = append(rows, wRow)
-	}
-
-	if hasPos && pos.ClaimableRewardUsdc > 0.001 {
-		rows = append(rows, []tgButton{
-			{Text: fmt.Sprintf("Claim Rewards (%s)", fmtMoney(pos.ClaimableRewardUsdc)), Style: "success", CallbackData: "cl:" + d.ID},
-		})
 	}
 
 	rows = append(rows, []tgButton{
@@ -2206,41 +2194,6 @@ func styleIf(cond bool, style string) string {
 		return style
 	}
 	return ""
-}
-
-// --- REWARDS ---
-
-func (b *Bot) renderRewards(w *TgWallet) (string, [][]tgButton) {
-	posList, _, _ := b.eng.GetWalletPositions(w.Address)
-	lines := []string{emojiTag(emojiAction) + " <b>Spot Rewards</b>", ""}
-
-	var kb [][]tgButton
-	total := 0.0
-	for _, p := range posList {
-		if p.ClaimableRewardUsdc > 0.001 {
-			total += p.ClaimableRewardUsdc
-			lines = append(lines, fmt.Sprintf("<b>├</b> <b>%s</b>: %s (%s %s)",
-				htmlEsc(p.Symbol), fmtMoney(p.ClaimableRewardUsdc), fmtQty(p.ClaimableRewardUnits), htmlEsc(p.RewardSymbol)))
-			kb = append(kb, []tgButton{{
-				Text:         fmt.Sprintf("Claim %s (%s)", p.Symbol, fmtMoney(p.ClaimableRewardUsdc)),
-				Style:        "success",
-				CallbackData: "cl:" + p.LaunchID,
-			}})
-		}
-	}
-	if total <= 0.001 {
-		lines = append(lines, "No claimable rewards yet. Hold Spot Rewards tokens for 1h+ to earn hourly drops")
-	} else {
-		lines = append(lines, "", fmt.Sprintf("Total Claimable: <b>%s</b>", fmtMoney(total)))
-		kb = append([][]tgButton{{{Text: fmt.Sprintf("Claim All (%s)", fmtMoney(total)), Style: "success", CallbackData: "ra"}}}, kb...)
-	}
-
-	kb = append(kb, []tgButton{
-		{Text: "Back", CallbackData: "h"},
-		{Text: "Refresh", CallbackData: "rw"},
-		{Text: "Close", CallbackData: "del"},
-	})
-	return strings.Join(lines, "\n"), kb
 }
 
 // --- LIVE LIGHTER CORE PERPS & SPOTS ---

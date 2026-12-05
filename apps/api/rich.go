@@ -281,14 +281,15 @@ func renderRichButtonLabel(b tgButton) string {
 	}
 
 	// Render trailing "USDC" inside BUY/LONG/SHORT/LEFT:/RIGHT: buttons with our padded custom USDC emoji.
+	// Note: resolveButtonIcon strips leading "LONG "/"SHORT " into emojiLong/emojiShort, so check both iconID and prefix.
 	fields := strings.Fields(label)
-	if len(fields) >= 2 &&
-		(strings.EqualFold(fields[0], "BUY") ||
+	isUsdcActionBtn := iconID == emojiLong || iconID == emojiShort ||
+		(len(fields) >= 2 && (strings.EqualFold(fields[0], "BUY") ||
 			strings.EqualFold(fields[0], "LONG") ||
 			strings.EqualFold(fields[0], "SHORT") ||
 			strings.EqualFold(fields[0], "LEFT:") ||
-			strings.EqualFold(fields[0], "RIGHT:")) &&
-		strings.EqualFold(fields[len(fields)-1], "USDC") {
+			strings.EqualFold(fields[0], "RIGHT:")))
+	if len(fields) >= 2 && isUsdcActionBtn && strings.EqualFold(fields[len(fields)-1], "USDC") {
 		prefix := strings.TrimSpace(label[:len(label)-len(fields[len(fields)-1])])
 		out.WriteString(html.EscapeString(prefix))
 		out.WriteByte(' ')

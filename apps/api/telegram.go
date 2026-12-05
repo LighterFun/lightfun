@@ -680,7 +680,6 @@ func (b *Bot) Start(ctx context.Context) {
 		{Command: "launch", Description: "Launch a new token"},
 		{Command: "chart", Description: "Token or Perp chart (e.g. /chart BTC 15m)"},
 		{Command: "pnl", Description: "Share PNL card"},
-		{Command: "rewards", Description: "Claim holder spot rewards"},
 		{Command: "settings", Description: "Configure buy/sell presets and slippage"},
 	}
 	groupCmds := []tgBotCommand{

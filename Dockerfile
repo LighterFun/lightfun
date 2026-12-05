@@ -21,6 +21,7 @@ COPY apps/api/go.mod apps/api/go.sum ./
 RUN go mod download
 COPY apps/api/*.go ./
 COPY apps/api/fonts ./fonts
+COPY apps/api/assets ./assets
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/lightfun-api .
 
 FROM alpine:3.21

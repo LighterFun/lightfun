@@ -229,7 +229,7 @@ func TestRichMessageFormattingAndBotViews(t *testing.T) {
 		t.Fatalf("home view missing inline copy_text address button:\n%s", homeTxt)
 	}
 	for _, wantHome := range []string{
-		"<b>LightFun - LighterEVM &amp; Core Trading Bot</b>",
+		"<b>LightFun - the fastest Trading Bot for Lighter</b>",
 		"\n\nTotal Value: $",
 		"\n--------------\n",
 	} {
@@ -1381,18 +1381,44 @@ func TestGroupChartButtonsPerpSpotAndLaunch(t *testing.T) {
 
 func TestNewUserOnboardingAndTopicNotification(t *testing.T) {
 	type tgCall struct {
-		Method  string
-		Payload map[string]any
+		Method     string
+		Payload    map[string]any
+		PhotoBytes int
+		PhotoName  string
 	}
 	var mu sync.Mutex
 	var calls []tgCall
 	topicCh := make(chan tgCall, 4)
 
 	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&payload)
+		payload := make(map[string]any)
+		photoBytes := 0
+		photoName := ""
+		ct := r.Header.Get("Content-Type")
+		if strings.HasPrefix(ct, "multipart/form-data") {
+			_ = r.ParseMultipartForm(4 << 20)
+			if cidStr := r.FormValue("chat_id"); cidStr != "" {
+				var cid float64
+				_, _ = fmt.Sscanf(cidStr, "%f", &cid)
+				payload["chat_id"] = cid
+			}
+			if rmStr := r.FormValue("rich_message"); rmStr != "" {
+				var rm map[string]any
+				_ = json.Unmarshal([]byte(rmStr), &rm)
+				payload["rich_message"] = rm
+			}
+			if f, fh, err := r.FormFile("photo"); err == nil {
+				var buf bytes.Buffer
+				_, _ = buf.ReadFrom(f)
+				_ = f.Close()
+				photoBytes = buf.Len()
+				photoName = fh.Filename
+			}
+		} else {
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+		}
 		method := strings.TrimPrefix(r.URL.Path, "/")
-		rec := tgCall{Method: method, Payload: payload}
+		rec := tgCall{Method: method, Payload: payload, PhotoBytes: photoBytes, PhotoName: photoName}
 		mu.Lock()
 		calls = append(calls, rec)
 		mu.Unlock()
@@ -1483,8 +1509,14 @@ func TestNewUserOnboardingAndTopicNotification(t *testing.T) {
 	if dmCalls[1].Method != "sendMessage" || dmCalls[1].Payload["text"] != wantJoin {
 		t.Fatalf("second onboarding message mismatch: %+v", dmCalls[1])
 	}
-	if dmCalls[2].Method != "sendRichMessage" {
-		t.Fatalf("third message should be rich home menu, got: %+v", dmCalls[2])
+	if dmCalls[2].Method != "sendRichMessage" || dmCalls[2].PhotoName != "lightfun_banner_tg.jpg" || dmCalls[2].PhotoBytes == 0 {
+		t.Fatalf("third message should be rich home menu with embedded banner photo, got: %+v", dmCalls[2])
+	}
+	if rm, _ := dmCalls[2].Payload["rich_message"].(map[string]any); rm != nil {
+		htmlStr, _ := rm["html"].(string)
+		if !strings.Contains(htmlStr, "LightFun - the fastest Trading Bot for Lighter") {
+			t.Fatalf("home rich html missing updated title:\n%s", htmlStr)
+		}
 	}
 
 	if tid, _ := topicCall.Payload["message_thread_id"].(float64); int64(tid) != 572 {
@@ -1531,6 +1563,28 @@ func TestNewUserOnboardingAndTopicNotification(t *testing.T) {
 	}
 	if got := dmSourceFromMessage("/start@LightFun_Bot"); got != "start" {
 		t.Fatalf("expected 'start', got %q", got)
+	}
+
+	// 5. Verify Perps LONG/SHORT buttons replace trailing "USDC" text with custom USDC icon
+	setActiveUSDCEmojiID("999888777666555444")
+	defer setActiveUSDCEmojiID("")
+	for _, tc := range []struct {
+		text     string
+		wantIcon string
+		wantVal  string
+	}{
+		{"LONG 50 USDC", emojiLong, "50"},
+		{"LONG 250 USDC", emojiLong, "250"},
+		{"LONG X USDC", emojiLong, "X"},
+		{"SHORT 50 USDC", emojiShort, "50"},
+		{"SHORT 250 USDC", emojiShort, "250"},
+		{"SHORT X USDC", emojiShort, "X"},
+	} {
+		got := renderRichButtonLabel(tgButton{Text: tc.text})
+		want := customEmojiHTML(tc.wantIcon, customEmojiFallback(tc.wantIcon)) + " " + tc.wantVal + ` <tg-emoji emoji-id="999888777666555444">🪙</tg-emoji>`
+		if got != want {
+			t.Fatalf("perp button %q mismatch:\nwant: %s\ngot:  %s", tc.text, want, got)
+		}
 	}
 }
 

@@ -486,8 +486,7 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 				return
 			}
 		}
-		body, kb := b.renderHome(ctx, u, w, "")
-		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
+		b.sendHome(ctx, chatID, 0, u, w, "")
 
 	case "/markets":
 		body, kb := b.renderMarkets("E", "A", "m", 0)
@@ -561,17 +560,12 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, group bool, u *Tg
 		b.eng.LockUserVault(u.TelegramID)
 		_, _ = b.tg.sendRich(ctx, chatID, emojiTag(emojiConfirm)+" <b>Vault locked.</b> Derived key wiped from RAM.", nil, [][]tgButton{{{Text: "Wallets", CallbackData: "wl"}}}, nil, "")
 
-	case "/rewards", "/claim":
-		body, kb := b.renderRewards(w)
-		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
-
 	case "/settings":
 		body, kb := b.renderSettings(u, "")
 		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
 
 	default:
-		body, kb := b.renderHome(ctx, u, w, "")
-		_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, nil, "")
+		b.sendHome(ctx, chatID, 0, u, w, "")
 	}
 }
 
@@ -732,6 +726,15 @@ func (b *Bot) sendTokenCard(ctx context.Context, chatID, msgID int64, u *TgUser,
 	}
 }
 
+func (b *Bot) sendHome(ctx context.Context, chatID, msgID int64, u *TgUser, w *TgWallet, note string) {
+	body, kb := b.renderHome(ctx, u, w, note)
+	if msgID > 0 {
+		_ = b.tg.editRich(ctx, chatID, msgID, body, nil, kb, homeBannerJPEG, "lightfun_banner_tg.jpg")
+		return
+	}
+	_, _ = b.tg.sendRich(ctx, chatID, body, nil, kb, homeBannerJPEG, "lightfun_banner_tg.jpg")
+}
+
 func (b *Bot) renderTo(ctx context.Context, chatID, msgID int64, text string, kb [][]tgButton) {
 	if msgID > 0 {
 		if err := b.tg.editRich(ctx, chatID, msgID, text, nil, kb, nil, ""); err == nil {
@@ -819,8 +822,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		b.stopChatLiveWatcher(chatID)
 		b.clearSession(u.TelegramID)
 		b.tg.answerCallback(ctx, cb.ID, "", false)
-		body, kb := b.renderHome(ctx, u, w, "")
-		b.renderTo(ctx, chatID, msgID, body, kb)
+		b.sendHome(ctx, chatID, msgID, u, w, "")
 
 	case "cm", "co", "cox", "cc", "ccx", "brd", "brr", "plv", "pls", "plx", "po", "so", "pcp", "cpp", "cw", "prsearch", "ptpsl", "ptps", "ptpx", "ptpc":
 		b.handleCoreCallback(ctx, cb, u, w, parts)
@@ -1033,43 +1035,6 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		_, _ = b.tg.sendRich(ctx, chatID, caption, nil, [][]tgButton{
 			{{Text: "Trade " + pos.Symbol, IconID: emojiWallet, CallbackData: "t:" + pos.LaunchID + ":5m"}, {Text: "Close", CallbackData: "del"}},
 		}, pngBytes, strings.ToLower(pos.Symbol)+"_pnl.png")
-
-	case "cl":
-		if len(parts) < 2 {
-			return
-		}
-		res, err := b.eng.ClaimRewardsForCaller(parts[1], w.Address, u.TelegramID, "")
-		if err != nil {
-			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Claimed %s (%s)", fmtMoney(floatField(res, "claimedUsdc")), strField(res, "rewardSymbol")), true)
-		body, kb := b.renderRewards(w)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "rw":
-		b.tg.answerCallback(ctx, cb.ID, "", false)
-		body, kb := b.renderRewards(w)
-		b.renderTo(ctx, chatID, msgID, body, kb)
-
-	case "ra":
-		posList, _, _ := b.eng.GetWalletPositions(w.Address)
-		claimed, cnt := 0.0, 0
-		for _, p := range posList {
-			if p.ClaimableRewardUsdc > 0.001 {
-				if res, err := b.eng.ClaimRewardsForCaller(p.LaunchID, w.Address, u.TelegramID, ""); err == nil {
-					claimed += floatField(res, "claimedUsdc")
-					cnt++
-				}
-			}
-		}
-		if cnt == 0 {
-			b.tg.answerCallback(ctx, cb.ID, "No claimable rewards", true)
-			return
-		}
-		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Claimed %s from %d tokens", fmtMoney(claimed), cnt), true)
-		body, kb := b.renderRewards(w)
-		b.renderTo(ctx, chatID, msgID, body, kb)
 
 	case "pf":
 		page := 0
