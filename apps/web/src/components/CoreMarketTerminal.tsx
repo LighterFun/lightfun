@@ -61,6 +61,7 @@ import {
 } from "../lib/format";
 import { topicStream } from "../lib/stream";
 import { ensureWebTradingSession, hasTelegramWebAppAuth } from "../lib/webWallet";
+import { AmountScrubInput, formatScrubAmount } from "./AmountScrubInput";
 import { DotMatrixIcon } from "./DotMatrixIcon";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { MarketAvatar } from "./MarketAvatar";
@@ -79,7 +80,6 @@ const FAVORITES_STORAGE_KEY = "lightfun_trade_favorites_v1";
 const MARKETS_OPEN_STORAGE_KEY = "lightfun_trade_markets_open_v1";
 const BOOK_OPEN_STORAGE_KEY = "lightfun_trade_book_open_v1";
 const BOTTOM_HEIGHT_STORAGE_KEY = "lightfun_core_bottom_height_v1";
-const QUICK_AMOUNTS = [50, 100, 250, 500] as const;
 const CHART_RIGHT_OFFSET_BARS = 15;
 
 interface OhlcLegend {
@@ -229,6 +229,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const [side, setSide] = useState<"LONG" | "SHORT" | "BUY" | "SELL">(isSpot ? "BUY" : "LONG");
   const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
   const [amountInput, setAmountInput] = useState("100");
+  const [amountPct, setAmountPct] = useState(0);
   const [limitPrice, setLimitPrice] = useState("");
   const [leverage, setLeverage] = useState(Math.min(5, maxLev));
   const [submitting, setSubmitting] = useState(false);
@@ -293,6 +294,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     setSide(isSpot ? "BUY" : "LONG");
     setLeverage(Math.min(5, maxLev));
     setLimitPrice("");
+    setAmountPct(0);
     const cachedDetail = getCachedMarketDetail(marketId);
     setBook(cachedDetail?.orderBook ?? null);
     setTrades(cachedDetail?.trades ?? []);
@@ -1059,6 +1061,33 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
 
   const vol24h = isSpot ? spot?.dailyQuoteVolume ?? 0 : perp?.dailyQuoteVolume ?? 0;
   const availableUsdc = portfolio?.coreTradingUsdc ?? 0;
+  const isSpotSell = isSpot && side === "SELL";
+  const maxOrderAsset = isSpotSell ? (activePosition?.sizeBase ?? 0) : availableUsdc;
+
+  const handleAmountTextChange = useCallback(
+    (next: string) => {
+      setAmountInput(next);
+      const num = Number(next);
+      if (Number.isFinite(num) && num > 0 && maxOrderAsset > 0) {
+        setAmountPct(Math.min(100, Math.max(0, Math.round((num / maxOrderAsset) * 100))));
+      } else {
+        setAmountPct(0);
+      }
+    },
+    [maxOrderAsset],
+  );
+
+  const handleAmountPercentChange = useCallback(
+    (pct: number) => {
+      setAmountPct(pct);
+      if (maxOrderAsset > 0) {
+        setAmountInput(formatScrubAmount(maxOrderAsset * (pct / 100), !isSpotSell));
+      } else {
+        setAmountInput("0");
+      }
+    },
+    [maxOrderAsset, isSpotSell],
+  );
   const totalLiveUnrealizedPnl = useMemo(
     () => livePositions.reduce((sum, p) => sum + p.unrealizedPnlUsd, 0),
     [livePositions],
@@ -1974,7 +2003,10 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           <div className="grid grid-cols-2 gap-1.5 bg-[#06060c] p-1 rounded-[4px] border border-white/[0.07]">
             <button
               type="button"
-              onClick={() => setSide(isSpot ? "BUY" : "LONG")}
+              onClick={() => {
+                setSide(isSpot ? "BUY" : "LONG");
+                setAmountPct(0);
+              }}
               className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
                 side === "LONG" || side === "BUY"
                   ? "bg-[#3cffb2] text-[#05060b]"
@@ -1985,7 +2017,10 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setSide(isSpot ? "SELL" : "SHORT")}
+              onClick={() => {
+                setSide(isSpot ? "SELL" : "SHORT");
+                setAmountPct(0);
+              }}
               className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
                 side === "SHORT" || side === "SELL"
                   ? "bg-[#f04760] text-white"
@@ -2022,75 +2057,52 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             </div>
           )}
 
-          {/* Amount / Margin Input */}
+          {/* Amount / Margin Input + Left Futuristic Tick-Bar % Scrubber */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px] font-mono text-[#7e8192]">
-              <span>
-                {isSpot && side === "SELL"
-                  ? `Amount (${baseSymbol})`
-                  : isSpot
-                    ? "Amount (USDC)"
-                    : "Margin (USDC)"}
-              </span>
-              <span className="tabular-nums">
+              <div className="flex items-center gap-1.5">
+                <span>
+                  {isSpotSell
+                    ? `Amount (${baseSymbol})`
+                    : isSpot
+                      ? "Amount (USDC)"
+                      : "Margin (USDC)"}
+                </span>
+                {amountPct > 0 && (
+                  <span
+                    className={`tabular-nums font-semibold ${
+                      side === "SHORT" || side === "SELL" ? "text-[#ff6678]" : "text-[#3cffb2]"
+                    }`}
+                  >
+                    {amountPct}%
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (maxOrderAsset > 0) handleAmountPercentChange(100);
+                }}
+                className="tabular-nums hover:text-white transition-colors cursor-pointer"
+                title="Use 100% of available balance"
+              >
                 Avail:{" "}
                 <strong className="text-white">
-                  {isSpot && side === "SELL" && activePosition
+                  {isSpotSell && activePosition
                     ? `${fmtNum(activePosition.sizeBase, 4)} ${baseSymbol}`
                     : fmtPanelUsd(availableUsdc)}
                 </strong>
-              </span>
+              </button>
             </div>
 
-            <div className="relative flex items-center">
-              <input
-                type="number"
-                step="any"
-                value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
-                className="w-full h-11 pl-3 pr-14 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus:border-[#45f3ff]/55 outline-none font-mono text-[15px] font-semibold text-white tabular-nums"
-              />
-              <span className="absolute right-3 font-mono text-[11.5px] text-[#7e8192] pointer-events-none">
-                {isSpot && side === "SELL" ? baseSymbol : "USDC"}
-              </span>
-            </div>
-
-            {/* Quick USD / Percent Presets */}
-            <div className="grid grid-cols-4 gap-1 font-mono text-[11px]">
-              {!(isSpot && side === "SELL") && availableUsdc <= 0
-                ? QUICK_AMOUNTS.map((usd) => (
-                    <button
-                      key={usd}
-                      type="button"
-                      onClick={() => setAmountInput(String(usd))}
-                      className={`h-7 rounded-[3px] border cursor-pointer transition-colors ${
-                        Number(amountInput) === usd
-                          ? "bg-[#45f3ff]/15 border-[#45f3ff]/40 text-[#45f3ff]"
-                          : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.07] text-[#c7cbd6]"
-                      }`}
-                    >
-                      ${usd}
-                    </button>
-                  ))
-                : [25, 50, 75, 100].map((pct) => (
-                    <button
-                      key={pct}
-                      type="button"
-                      onClick={() => {
-                        if (isSpot && side === "SELL" && activePosition) {
-                          setAmountInput(
-                            String(Number((activePosition.sizeBase * (pct / 100)).toFixed(6))),
-                          );
-                        } else if (availableUsdc > 0) {
-                          setAmountInput(String(Math.floor(availableUsdc * (pct / 100))));
-                        }
-                      }}
-                      className="h-7 rounded-[3px] bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07] text-[#c7cbd6] cursor-pointer transition-colors"
-                    >
-                      {pct === 100 ? "MAX" : `${pct}%`}
-                    </button>
-                  ))}
-            </div>
+            <AmountScrubInput
+              value={amountInput}
+              onValueChange={handleAmountTextChange}
+              percent={amountPct}
+              onPercentChange={handleAmountPercentChange}
+              unit={isSpotSell ? baseSymbol : "USDC"}
+              tone={side === "SHORT" || side === "SELL" ? "sell" : "buy"}
+            />
           </div>
 
           {/* Leverage Slider (Perps only) */}

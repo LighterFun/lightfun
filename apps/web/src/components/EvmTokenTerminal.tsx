@@ -22,8 +22,9 @@ import {
   type EvmIndexedTrader,
   type HealthResponse,
 } from "../lib/api";
-import { fmtAgo, fmtChange24h, fmtMarketPrice, fmtNum, fmtUsd, shortTraderAddr } from "../lib/format";
+import { fmtAgo, fmtChange24h, fmtMarketPrice, fmtNum, fmtPanelUsd, fmtUsd, shortTraderAddr } from "../lib/format";
 import { topicStream } from "../lib/stream";
+import { AmountScrubInput, formatScrubAmount } from "./AmountScrubInput";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { MarketAvatar } from "./MarketAvatar";
 import type { ToastKind } from "./ToastStack";
@@ -34,8 +35,6 @@ type ChartMetric = "mcap" | "price";
 type BottomTab = "trades" | "holders" | "traders" | "pools";
 
 const EVM_TFS: EvmTF[] = ["1m", "5m", "15m", "1h", "4h", "1d"];
-const BUY_PRESETS = ["10", "50", "100", "500"] as const;
-const SELL_PCTS = [25, 50, 75, 100] as const;
 
 const TF_MS: Record<EvmTF, number> = {
   "1m": 60_000,
@@ -204,6 +203,8 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   // Right trading panel state
   const [tradeSide, setTradeSide] = useState<"BUY" | "SELL">("BUY");
   const [amountInput, setAmountInput] = useState("100");
+  const [amountPct, setAmountPct] = useState(0);
+  const [evmUsdcBalance, setEvmUsdcBalance] = useState(0);
 
   const chartBoxRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -251,6 +252,29 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   useEffect(() => {
     void loadTokenData();
   }, [loadTokenData]);
+
+  useEffect(() => {
+    if (!walletAddress) {
+      setEvmUsdcBalance(0);
+      return;
+    }
+    let alive = true;
+    api
+      .corePortfolio(walletAddress)
+      .then((p) => {
+        if (alive) setEvmUsdcBalance(p?.evmTradingUsdc ?? 0);
+      })
+      .catch(() => {
+        if (alive) setEvmUsdcBalance(0);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [walletAddress]);
+
+  useEffect(() => {
+    setAmountPct(0);
+  }, [tokenAddress]);
 
   useEffect(() => {
     let alive = true;
@@ -508,6 +532,38 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   const explorerBase = devnetInfo?.explorerUrl || "https://evm-explorer.devnet.lighterevm.axiom.xyz";
   const faucetUrl = devnetInfo?.faucetUrl || "https://faucet.devnet.lighterevm.axiom.xyz";
   const sym = token?.symbol || shortTraderAddr(tokenAddress);
+  const myTokenBalance = useMemo(() => {
+    if (!walletAddress) return 0;
+    const low = walletAddress.toLowerCase();
+    return holders.find((h) => h.address.toLowerCase() === low)?.balance ?? 0;
+  }, [walletAddress, holders]);
+  const maxOrderAsset = tradeSide === "BUY" ? evmUsdcBalance : myTokenBalance;
+
+  const handleAmountTextChange = useCallback(
+    (next: string) => {
+      setAmountInput(next);
+      const num = Number(next);
+      if (Number.isFinite(num) && num > 0 && maxOrderAsset > 0) {
+        setAmountPct(Math.min(100, Math.max(0, Math.round((num / maxOrderAsset) * 100))));
+      } else {
+        setAmountPct(0);
+      }
+    },
+    [maxOrderAsset],
+  );
+
+  const handleAmountPercentChange = useCallback(
+    (pct: number) => {
+      setAmountPct(pct);
+      if (maxOrderAsset > 0) {
+        setAmountInput(formatScrubAmount(maxOrderAsset * (pct / 100), tradeSide === "BUY"));
+      } else {
+        setAmountInput("0");
+      }
+    },
+    [maxOrderAsset, tradeSide],
+  );
+
   const parsedAmount = Math.max(0, Number(amountInput) || 0);
   const estOutput =
     livePriceUsd && livePriceUsd > 0 && parsedAmount > 0
@@ -1077,7 +1133,10 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
           <div className="grid grid-cols-2 gap-1.5 bg-[#06060c] p-1 rounded-[4px] border border-white/[0.07]">
             <button
               type="button"
-              onClick={() => setTradeSide("BUY")}
+              onClick={() => {
+                setTradeSide("BUY");
+                setAmountPct(0);
+              }}
               className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
                 tradeSide === "BUY"
                   ? "bg-[#3cffb2] text-[#05060b]"
@@ -1088,7 +1147,10 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setTradeSide("SELL")}
+              onClick={() => {
+                setTradeSide("SELL");
+                setAmountPct(0);
+              }}
               className={`h-9 rounded-[3px] font-mono text-[12.5px] font-bold cursor-pointer transition-[background-color,color,transform] active:scale-[0.97] ${
                 tradeSide === "SELL"
                   ? "bg-[#f04760] text-white"
@@ -1099,56 +1161,46 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
             </button>
           </div>
 
-          {/* Amount Input */}
+          {/* Amount Input + Left Futuristic Tick-Bar % Scrubber */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between font-mono text-[11px] text-[#7e8192]">
-              <span>{tradeSide === "BUY" ? "Amount (USDC)" : `Amount (${sym})`}</span>
-              {livePriceUsd && livePriceUsd > 0 && (
-                <span className="tabular-nums text-[#a9aec0]">{formattedPrice}</span>
-              )}
+              <div className="flex items-center gap-1.5">
+                <span>{tradeSide === "BUY" ? "Amount (USDC)" : `Amount (${sym})`}</span>
+                {amountPct > 0 && (
+                  <span
+                    className={`tabular-nums font-semibold ${
+                      tradeSide === "SELL" ? "text-[#ff6678]" : "text-[#3cffb2]"
+                    }`}
+                  >
+                    {amountPct}%
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (maxOrderAsset > 0) handleAmountPercentChange(100);
+                }}
+                className="tabular-nums hover:text-white transition-colors cursor-pointer"
+                title="Use 100% of available balance"
+              >
+                Avail:{" "}
+                <strong className="text-white">
+                  {tradeSide === "BUY"
+                    ? fmtPanelUsd(evmUsdcBalance)
+                    : `${fmtNum(myTokenBalance, 4)} ${sym}`}
+                </strong>
+              </button>
             </div>
 
-            <div className="relative">
-              <input
-                type="number"
-                value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
-                placeholder="0.00"
-                className="w-full h-10 pl-3 pr-16 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus:border-[#45f3ff]/50 outline-none font-mono text-[14px] font-semibold text-white tabular-nums"
-              />
-              <span className="absolute right-3 top-1/2 -translate-y-1/2 font-mono text-[11px] text-[#7e8192] pointer-events-none">
-                {tradeSide === "BUY" ? "USDC" : sym}
-              </span>
-            </div>
-
-            {/* Quick Presets */}
-            <div className="grid grid-cols-4 gap-1.5 font-mono text-[11px]">
-              {tradeSide === "BUY"
-                ? BUY_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setAmountInput(preset)}
-                      className={`h-7 rounded-[3px] border cursor-pointer transition-colors ${
-                        amountInput === preset
-                          ? "bg-[#45f3ff]/12 border-[#45f3ff]/45 text-[#45f3ff] font-semibold"
-                          : "bg-[#06060c] border-white/[0.08] text-[#8a8f9e] hover:text-white"
-                      }`}
-                    >
-                      ${preset}
-                    </button>
-                  ))
-                : SELL_PCTS.map((pct) => (
-                    <button
-                      key={pct}
-                      type="button"
-                      onClick={() => setAmountInput(String(pct))}
-                      className="h-7 rounded-[3px] border bg-[#06060c] border-white/[0.08] text-[#8a8f9e] hover:text-white hover:border-[#45f3ff]/40 cursor-pointer transition-colors"
-                    >
-                      {pct === 100 ? "Max" : `${pct}%`}
-                    </button>
-                  ))}
-            </div>
+            <AmountScrubInput
+              value={amountInput}
+              onValueChange={handleAmountTextChange}
+              percent={amountPct}
+              onPercentChange={handleAmountPercentChange}
+              unit={tradeSide === "BUY" ? "USDC" : sym}
+              tone={tradeSide === "SELL" ? "sell" : "buy"}
+            />
           </div>
 
           {/* Compact Trade Estimate */}

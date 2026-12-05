@@ -26,6 +26,7 @@ import {
   shortAddr,
   shortTraderAddr,
 } from "../lib/format";
+import { AmountScrubInput, formatScrubAmount } from "./AmountScrubInput";
 import { DotMatrixIcon } from "./DotMatrixIcon";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { LedProgressBar } from "./LedProgressBar";
@@ -441,10 +442,11 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
 
   const handleSliderChange = (pct: number) => {
     setSliderPct(pct);
-    if (side === "BUY") {
-      setAmount(String(Math.round((activeRealmUsdc * pct) / 100)));
-    } else if (myHolder) {
-      setAmount(String(Math.floor((myHolder.balance * pct) / 100)));
+    const maxRef = side === "BUY" ? activeRealmUsdc : (myHolder?.balance ?? 0);
+    if (maxRef > 0) {
+      setAmount(formatScrubAmount((maxRef * pct) / 100, side === "BUY"));
+    } else {
+      setAmount("0");
     }
   };
 
@@ -1590,7 +1592,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
               }}
               className={`h-[38px] text-[13.5px] font-semibold rounded-[4px] transition-colors cursor-pointer ${
                 side === "SELL"
-                  ? "bg-[#ff1a45] text-white"
+                  ? "bg-[#f04760] text-white"
                   : "bg-white/[0.04] text-[#7e8192] hover:text-white"
               }`}
             >
@@ -1598,20 +1600,37 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
             </button>
           </div>
 
-          <div className="space-y-2.5">
-            {/* Compact Balance Strip directly above fused Amount box */}
-            <div className="flex items-center justify-between gap-2 text-[12px] font-mono tabular-nums">
+          <div className="space-y-2">
+            {/* Compact Balance Strip directly above Amount Scrubber Row */}
+            <div className="flex items-center justify-between gap-2 text-[11.5px] font-mono tabular-nums">
               <div className="flex items-center gap-1.5 min-w-0">
                 <span className="text-[#7e8192] truncate">{detail.symbol}</span>
                 <span className="text-white font-medium">
                   {myHolder ? fmtNum(myHolder.balance) : "0"}
                 </span>
+                {sliderPct > 0 && (
+                  <span
+                    className={`font-semibold ${
+                      side === "SELL" ? "text-[#ff6678]" : "text-[#3cffb2]"
+                    }`}
+                  >
+                    · {sliderPct}%
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
-                <span className="text-[#7e8192]">
-                  {isCoreSettled ? "Core USDC" : "EVM USDC"}
-                </span>
-                <span className="text-white font-medium">{fmtUsdcInt(activeRealmUsdc)}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const maxRef = side === "BUY" ? activeRealmUsdc : (myHolder?.balance ?? 0);
+                    if (maxRef > 0) handleSliderChange(100);
+                  }}
+                  className="inline-flex items-center gap-1.5 text-[#7e8192] hover:text-white transition-colors cursor-pointer"
+                  title="Use 100% of available balance"
+                >
+                  <span>{isCoreSettled ? "Core USDC" : "EVM USDC"}</span>
+                  <span className="text-white font-medium">{fmtUsdcInt(activeRealmUsdc)}</span>
+                </button>
                 {walletAddress && activeRealmUsdc <= 0 && onOpenBridge && (
                   <button
                     type="button"
@@ -1624,122 +1643,23 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
               </div>
             </div>
 
-            {/* Fused 2-Row Container: [25% | 50% | 75% | 100%] on top + Amount input on bottom */}
-            <div className="rounded-[4px] border border-white/[0.09] focus-within:border-white/25 bg-white/[0.03] overflow-hidden transition-colors">
-              <div className="grid grid-cols-4 divide-x divide-white/[0.07] border-b border-white/[0.07] font-mono text-[12px] tabular-nums">
-                {[25, 50, 75, 100].map((p) => {
-                  const active = sliderPct === p;
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      onClick={() => handleSliderChange(p)}
-                      className={`h-[34px] transition-colors cursor-pointer ${
-                        active
-                          ? side === "BUY"
-                            ? "bg-[#3cffb2]/12 text-[#3cffb2] font-semibold"
-                            : "bg-[#ff0040]/15 text-[#ff5c7c] font-semibold"
-                          : "text-[#9ea3b4] hover:text-white hover:bg-white/[0.04]"
-                      }`}
-                    >
-                      {p}%
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center justify-between px-3 h-11">
-                <span className="text-[12.5px] text-[#7e8192]">Amount</span>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    step="any"
-                    min="0"
-                    value={amount}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setAmount(next);
-                      const num = Number(next);
-                      const maxRef = side === "BUY" ? activeRealmUsdc : (myHolder?.balance ?? 0);
-                      if (Number.isFinite(num) && maxRef > 0) {
-                        setSliderPct(Math.min(100, Math.max(0, Math.round((num / maxRef) * 100))));
-                      } else {
-                        setSliderPct(0);
-                      }
-                    }}
-                    className="w-30 bg-transparent text-right font-mono text-[15px] font-semibold text-white outline-none tabular-nums"
-                  />
-                  <span className="font-mono text-[12px] text-[#b4b7c5]">
-                    {side === "BUY" ? "USDC" : detail.symbol}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Sleek Track Slider with recessed 0/25/50/75/100 pips inside the track + % pill */}
-            <div className="flex items-center gap-3 pt-0.5">
-              <div className="flex-1 px-[7px]">
-                <div className="relative w-full h-5 flex items-center">
-                  {/* Base Track (pips live strictly inside the 6px rounded bar) */}
-                  <div className="w-full h-[6px] rounded-full bg-white/[0.11] relative overflow-hidden">
-                    <div
-                      className={`h-full rounded-full ${
-                        side === "BUY" ? "bg-[#3cffb2]" : "bg-[#ff1a45]"
-                      }`}
-                      style={{ width: `${sliderPct}%` }}
-                    />
-                    {[0, 25, 50, 75, 100].map((mark) => {
-                      const passed = sliderPct >= mark && sliderPct > 0;
-                      const posStyle: React.CSSProperties =
-                        mark === 0
-                          ? { left: "2px" }
-                          : mark === 100
-                            ? { right: "2px" }
-                            : { left: `${mark}%`, transform: "translate(-50%, -50%)" };
-                      return (
-                        <span
-                          key={mark}
-                          aria-hidden="true"
-                          style={posStyle}
-                          className={`pointer-events-none absolute top-1/2 ${
-                            mark === 0 || mark === 100 ? "-translate-y-1/2" : ""
-                          } w-[3px] h-[3px] rounded-full ${
-                            passed
-                              ? side === "BUY"
-                                ? "bg-[#052918]/50"
-                                : "bg-white/55"
-                              : "bg-white/35"
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
-                  {/* Visible Custom Thumb */}
-                  <span
-                    aria-hidden="true"
-                    style={{ left: `${sliderPct}%` }}
-                    className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-3.5 h-3.5 rounded-full bg-white border-2 shadow ${
-                      side === "BUY" ? "border-[#3cffb2]" : "border-[#ff1a45]"
-                    }`}
-                  />
-                  {/* Native accessible range overlay spanning outer thumb bounds */}
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={sliderPct}
-                    onChange={(e) => handleSliderChange(Number(e.target.value))}
-                    aria-label="Order percentage"
-                    className="absolute inset-y-0 -left-[7px] w-[calc(100%+14px)] h-full opacity-0 cursor-pointer"
-                  />
-                </div>
-              </div>
-
-              <span className="w-13 h-7 rounded-[3px] border border-white/[0.08] bg-white/[0.04] flex items-center justify-center font-mono text-[12px] text-white tabular-nums shrink-0">
-                {sliderPct}%
-              </span>
-            </div>
+            <AmountScrubInput
+              value={amount}
+              onValueChange={(next) => {
+                setAmount(next);
+                const num = Number(next);
+                const maxRef = side === "BUY" ? activeRealmUsdc : (myHolder?.balance ?? 0);
+                if (Number.isFinite(num) && num > 0 && maxRef > 0) {
+                  setSliderPct(Math.min(100, Math.max(0, Math.round((num / maxRef) * 100))));
+                } else {
+                  setSliderPct(0);
+                }
+              }}
+              percent={sliderPct}
+              onPercentChange={handleSliderChange}
+              unit={side === "BUY" ? "USDC" : detail.symbol}
+              tone={side === "SELL" ? "sell" : "buy"}
+            />
           </div>
 
           <button
