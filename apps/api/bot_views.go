@@ -103,10 +103,10 @@ func fmtPositionsPnL(pct float64) string {
 	}
 	whole := int(math.Round(pct))
 	if whole > 0 {
-		return fmt.Sprintf("%s +%d%%", customEmojiHTML(emojiPnLPos, "▲"), whole)
+		return fmt.Sprintf("%s +%d%%", customEmojiHTML(emojiPnLPos, "⬆️"), whole)
 	}
 	if whole < 0 {
-		return fmt.Sprintf("%s %d%%", customEmojiHTML(emojiPnLNeg, "▼"), whole)
+		return fmt.Sprintf("%s %d%%", customEmojiHTML(emojiPnLNeg, "⬇️"), whole)
 	}
 	return "0%"
 }
@@ -507,22 +507,13 @@ func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *T
 						fmtCompactUSD(cp.NotionalUsd), fmtSignedMoney(pTotUsd), fmtSignedPct(pTotPct)),
 					subLine,
 				)
-				if it.isActive {
-					tpSlBtn := tgButton{Text: "TP / SL", CallbackData: fmt.Sprintf("ptpsl:%d:15m", cp.MarketID)}
-					if it.tpOrd != nil || it.slOrd != nil {
-						tpSlBtn.Style = "primary"
-					}
-					kb = append(kb, []tgButton{
-						{Text: cp.Symbol, IconID: eid, CallbackData: openCB},
-						tpSlBtn,
-						{Text: "PNL", CallbackData: fmt.Sprintf("cpp:P:%d", cp.MarketID)},
-						{Text: "Close", Style: "danger", CallbackData: fmt.Sprintf("pcp:%d:15m", cp.MarketID)},
-					})
-				} else {
-					kb = append(kb, []tgButton{
-						{Text: fmt.Sprintf("%s (%s)", cp.Symbol, it.wallet.Label), IconID: eid, CallbackData: openCB},
-					})
+				btnLabel := cp.Symbol
+				if !it.isActive {
+					btnLabel = fmt.Sprintf("%s (%s)", cp.Symbol, it.wallet.Label)
 				}
+				kb = append(kb, []tgButton{
+					{Text: btnLabel, IconID: eid, CallbackData: openCB},
+				})
 			} else {
 				sh := it.pos
 				base := strings.SplitN(sh.Symbol, "/", 2)[0]
@@ -544,17 +535,13 @@ func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *T
 						fmtCompactUSD(sh.NotionalUsd), fmtSignedMoney(sh.UnrealizedPnlUsd), fmtSignedPct(sh.UnrealizedPnlPct)),
 					fmt.Sprintf("<b>└</b> %s %s · Mark %s", fmtQty(sh.SizeBase), htmlEsc(base), fmtCoreCardPrice(sh.MarkPrice)),
 				)
-				if it.isActive {
-					kb = append(kb, []tgButton{
-						{Text: sh.Symbol, IconID: eid, CallbackData: openCB},
-						{Text: "PNL Card", CallbackData: fmt.Sprintf("cpp:S:%d", sh.MarketID)},
-						{Text: "SELL 100%", Style: "danger", CallbackData: fmt.Sprintf("so:S:%d:100:15m", sh.MarketID)},
-					})
-				} else {
-					kb = append(kb, []tgButton{
-						{Text: fmt.Sprintf("%s (%s)", sh.Symbol, it.wallet.Label), IconID: eid, CallbackData: openCB},
-					})
+				btnLabel := sh.Symbol
+				if !it.isActive {
+					btnLabel = fmt.Sprintf("%s (%s)", sh.Symbol, it.wallet.Label)
 				}
+				kb = append(kb, []tgButton{
+					{Text: btnLabel, IconID: eid, CallbackData: openCB},
+				})
 			}
 		}
 	}
@@ -663,17 +650,13 @@ func (b *Bot) renderLighterEvmView(ctx context.Context, u *TgUser, w *TgWallet, 
 					fmtWholeMoney(p.ValueUsdc), fmtSignedMoney(p.UnrealizedPnlUsdc), fmtSignedPct(p.UnrealizedPnlPct)),
 				fmt.Sprintf("<b>└</b> %s %s · MCap %s", fmtQty(p.Balance), htmlEsc(p.Symbol), fmtCompactUSD(p.MarketCapUsdc)),
 			)
-			if it.isActive {
-				kb = append(kb, []tgButton{
-					{Text: p.Symbol, CallbackData: openCB},
-					{Text: "PNL Card", CallbackData: "pc:" + p.LaunchID},
-					{Text: "SELL 100%", Style: "danger", CallbackData: "qs:" + p.LaunchID + ":100"},
-				})
-			} else {
-				kb = append(kb, []tgButton{
-					{Text: fmt.Sprintf("%s (%s)", p.Symbol, it.wallet.Label), CallbackData: openCB},
-				})
+			btnLabel := p.Symbol
+			if !it.isActive {
+				btnLabel = fmt.Sprintf("%s (%s)", p.Symbol, it.wallet.Label)
 			}
+			kb = append(kb, []tgButton{
+				{Text: btnLabel, CallbackData: openCB},
+			})
 		}
 	}
 
@@ -781,17 +764,13 @@ func (b *Bot) renderLightFunView(ctx context.Context, u *TgUser, w *TgWallet, pa
 					fmtWholeMoney(p.ValueUsdc), fmtSignedMoney(p.UnrealizedPnlUsdc), fmtSignedPct(p.UnrealizedPnlPct)),
 				fmt.Sprintf("<b>└</b> %s %s · MCap %s", fmtQty(p.Balance), htmlEsc(p.Symbol), fmtCompactUSD(p.MarketCapUsdc)),
 			)
-			if it.isActive {
-				kb = append(kb, []tgButton{
-					{Text: p.Symbol, CallbackData: openCB},
-					{Text: "PNL Card", CallbackData: "pc:" + p.LaunchID},
-					{Text: "SELL 100%", Style: "danger", CallbackData: "qs:" + p.LaunchID + ":100"},
-				})
-			} else {
-				kb = append(kb, []tgButton{
-					{Text: fmt.Sprintf("%s (%s)", p.Symbol, it.wallet.Label), CallbackData: openCB},
-				})
+			btnLabel := p.Symbol
+			if !it.isActive {
+				btnLabel = fmt.Sprintf("%s (%s)", p.Symbol, it.wallet.Label)
 			}
+			kb = append(kb, []tgButton{
+				{Text: btnLabel, CallbackData: openCB},
+			})
 		}
 	}
 
@@ -1337,7 +1316,8 @@ func (b *Bot) renderPortfolio(ctx context.Context, u *TgUser, w *TgWallet, page 
 				if cp.SizeBase <= 1e-10 {
 					continue
 				}
-				val := math.Max(0, cp.MarginUsd+cp.UnrealizedPnlUsd)
+				pTotUsd, pTotPct := calcCorePosTotalPnl(&cp)
+				val := math.Max(0, cp.MarginUsd+pTotUsd)
 				if cp.MarginUsd <= 0 {
 					val = cp.NotionalUsd
 				}
@@ -1349,7 +1329,7 @@ func (b *Bot) renderPortfolio(ctx context.Context, u *TgUser, w *TgWallet, page 
 				items = append(items, openPosRow{
 					symbol:   cp.Symbol,
 					valueUsd: val,
-					pnlPct:   cp.UnrealizedPnlPct,
+					pnlPct:   pTotPct,
 					openCB:   openCB,
 				})
 			}

@@ -912,11 +912,11 @@ func TestPositionsViewExcludesSpotUsesTrianglesAndWalletToggles(t *testing.T) {
 	if !strings.Contains(txtAll, "LGOLD</tg-button></b> - $") || !strings.Contains(txtAll, "BTC</tg-button></b> - $") {
 		t.Fatalf("/positions missing expected SYM - $VAL rows:\n%s", txtAll)
 	}
-	if !strings.Contains(txtAll, `emoji-id="5397737455333973774">▲</tg-emoji> +`) {
-		t.Fatalf("/positions missing green up triangle + whole positive %%:\n%s", txtAll)
+	if !strings.Contains(txtAll, `emoji-id="5397737455333973774">⬆️</tg-emoji> +`) {
+		t.Fatalf("/positions missing green up arrow + whole positive %%:\n%s", txtAll)
 	}
-	if !strings.Contains(txtAll, `emoji-id="5397712956840517510">▼</tg-emoji> -10%`) {
-		t.Fatalf("/positions missing red down triangle + whole -10%%:\n%s", txtAll)
+	if !strings.Contains(txtAll, `emoji-id="5397712956840517510">⬇️</tg-emoji> -10%`) {
+		t.Fatalf("/positions missing red down arrow + whole -10%%:\n%s", txtAll)
 	}
 	// Verify percentages have NO decimals (e.g. ".0%" or ".5%")
 	if strings.Contains(txtAll, ".0%") || strings.Contains(txtAll, ".1%") || strings.Contains(txtAll, ".2%") {

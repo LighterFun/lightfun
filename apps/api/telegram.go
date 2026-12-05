@@ -247,10 +247,15 @@ func (c *tgClient) sendRich(ctx context.Context, chatID int64, text string, topR
 
 	rm := buildRichMessage(text, nil, rows, "")
 	var msg tgMessage
-	if err := c.callJSON(ctx, "sendRichMessage", map[string]any{"chat_id": chatID, "rich_message": rm}, &msg); err == nil {
+	richErr := c.callJSON(ctx, "sendRichMessage", map[string]any{"chat_id": chatID, "rich_message": rm}, &msg)
+	if richErr == nil {
 		return msg.MessageID, nil
 	}
-	return c.sendMessage(ctx, chatID, stripRichTags(text), rows)
+	id, err := c.sendMessage(ctx, chatID, stripRichTags(text), rows)
+	if err != nil {
+		log.Printf("telegram sendRich failed (chat=%d): rich=%v fallback=%v", chatID, richErr, err)
+	}
+	return id, err
 }
 
 // editRich edits an existing message in place as a Telegram Rich Message (including optional embedded chart photo).
@@ -298,15 +303,19 @@ func (c *tgClient) editRich(ctx context.Context, chatID, msgID int64, text strin
 	}
 
 	rm := buildRichMessage(text, nil, rows, "")
-	err := c.callJSON(ctx, "editMessageText", map[string]any{
+	richErr := c.callJSON(ctx, "editMessageText", map[string]any{
 		"chat_id":      chatID,
 		"message_id":   msgID,
 		"rich_message": rm,
 	}, nil)
-	if err == nil || strings.Contains(err.Error(), "message is not modified") {
+	if richErr == nil || strings.Contains(richErr.Error(), "message is not modified") {
 		return nil
 	}
-	return c.editMessage(ctx, chatID, msgID, stripRichTags(text), rows)
+	err := c.editMessage(ctx, chatID, msgID, stripRichTags(text), rows)
+	if err != nil {
+		log.Printf("telegram editRich failed (chat=%d msg=%d): rich=%v fallback=%v", chatID, msgID, richErr, err)
+	}
+	return err
 }
 
 func (c *tgClient) sendMessage(ctx context.Context, chatID int64, text string, kb [][]tgButton) (int64, error) {
