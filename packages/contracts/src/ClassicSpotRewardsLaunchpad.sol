@@ -15,7 +15,7 @@ interface IERC20Basic {
 contract ClassicSpotRewardsLaunchpad {
     uint256 public constant BPS = 10_000;
     uint256 public constant ACC_PRECISION = 1e18;
-    uint256 public constant DEFAULT_VIRTUAL_USDC = 12_000e6;
+    uint256 public constant DEFAULT_VIRTUAL_USDC = 4_000e6;
     uint256 public constant DEFAULT_VIRTUAL_TOKENS = 1_000_000_000e18;
 
     address public immutable usdc;

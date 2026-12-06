@@ -13,7 +13,7 @@ import (
 
 const (
 	DefaultTotalSupply   = 1_000_000_000.0
-	DefaultVirtualUSDC   = 12_000.0
+	DefaultVirtualUSDC   = 4_000.0
 	DefaultVirtualTokens = 1_000_000_000.0
 
 	ProtocolFeeBps   = 100

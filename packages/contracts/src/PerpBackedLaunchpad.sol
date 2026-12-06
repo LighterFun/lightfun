@@ -22,7 +22,7 @@ interface IERC20Minimal {
 ///         - Async perp orders via EvmToCoreEntrypoint (0x6600...0009)
 contract PerpBackedLaunchpad {
     uint256 public constant BPS = 10_000;
-    uint256 public constant DEFAULT_VIRTUAL_USDC = 12_000e6;
+    uint256 public constant DEFAULT_VIRTUAL_USDC = 4_000e6;
     uint256 public constant DEFAULT_VIRTUAL_TOKENS = 1_000_000_000e18;
 
     address public immutable usdc; // Devnet wUSDC: 0x10846f5B52bf7962FaBAC54EbBf981A03acdBE1a

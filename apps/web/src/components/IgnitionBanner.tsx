@@ -26,7 +26,7 @@ function resolveChangePct(item: LaunchListItem, priceChanges: Record<string, num
   if (typeof real === "number" && Number.isFinite(real)) return real;
   const basePrice = Math.max(
     1e-12,
-    item.priceUsdc / (1 + Math.min(2, item.realUsdcReserve / 12_000)),
+    item.priceUsdc / (1 + Math.min(2, item.realUsdcReserve / 4_000)),
   );
   return basePrice > 0 ? ((item.priceUsdc - basePrice) / basePrice) * 100 : 0;
 }

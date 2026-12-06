@@ -1,7 +1,7 @@
 import type { FeeSplit, LaunchMode, LaunchToken, LivePerpTelemetry } from "./types.js";
 
 export const DEFAULT_TOTAL_SUPPLY = 1_000_000_000; // 1B tokens
-export const DEFAULT_VIRTUAL_USDC = 12_000; // Clean initial mcap ~ $12k
+export const DEFAULT_VIRTUAL_USDC = 4_000; // Clean initial mcap ~ $4k
 export const DEFAULT_VIRTUAL_TOKENS = 1_000_000_000;
 
 // Fixed Protocol Economics (1% USDC fee on every buy & sell)
