@@ -729,3 +729,33 @@
 .ob-skel-bar {
   animation: obShimmer 1.35s ease-in-out infinite;
 }
+
+/* Frameless PNL Card Modal entrance */
+@keyframes pnlBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes pnlCardPop {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.pnl-backdrop-in {
+  animation: pnlBackdropIn 150ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.pnl-card-pop {
+  animation: pnlCardPop 190ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}

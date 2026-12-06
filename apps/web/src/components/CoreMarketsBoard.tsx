@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import type { LighterPerpMarket, LighterSpotMarket } from "@lighter-pad/shared";
 import { ArrowUpRight, Search, X } from "lucide-react";
 import { fmtChange24h, fmtFundingPct, fmtMarketPrice, fmtUsd } from "../lib/format";
+import { SplitPrice } from "./SplitPrice";
 
 type PerpCategoryFilter = "ALL" | "CRYPTO" | "EQUITIES" | "COMMODITIES" | "PRE_IPO" | "FOREX";
 type SortCol = "volume" | "oi" | "change" | "price" | "funding";
@@ -260,7 +261,7 @@ export const CoreMarketsBoard: React.FC<CoreMarketsBoardProps> = ({
                       </div>
                     </td>
                     <td className="py-3 px-3 text-white font-semibold">
-                      {fmtMarketPrice(livePx, p.priceDecimals)}
+                      <SplitPrice value={fmtMarketPrice(livePx, p.priceDecimals)} />
                     </td>
                     <td
                       className={`py-3 px-3 font-medium ${
@@ -327,7 +328,7 @@ export const CoreMarketsBoard: React.FC<CoreMarketsBoardProps> = ({
                       </div>
                     </td>
                     <td className="py-3.5 px-3 text-white font-semibold">
-                      {fmtMarketPrice(spotLivePx, s.priceDecimals)}
+                      <SplitPrice value={fmtMarketPrice(spotLivePx, s.priceDecimals)} />
                     </td>
                     <td
                       className={`py-3.5 px-3 font-medium ${
@@ -338,9 +339,15 @@ export const CoreMarketsBoard: React.FC<CoreMarketsBoardProps> = ({
                     </td>
                     <td className="py-3.5 px-3 text-[#d5d8e2]">{fmtUsd(s.dailyQuoteVolume, true)}</td>
                     <td className="py-3.5 px-3 text-[#8a8f9e] hidden sm:table-cell">
-                      {s.bestBidPrice && s.bestAskPrice
-                        ? `${fmtMarketPrice(s.bestBidPrice, s.priceDecimals)} / ${fmtMarketPrice(s.bestAskPrice, s.priceDecimals)}`
-                        : "Live Book"}
+                      {s.bestBidPrice && s.bestAskPrice ? (
+                        <>
+                          <SplitPrice value={fmtMarketPrice(s.bestBidPrice, s.priceDecimals)} />
+                          {" / "}
+                          <SplitPrice value={fmtMarketPrice(s.bestAskPrice, s.priceDecimals)} />
+                        </>
+                      ) : (
+                        "Live Book"
+                      )}
                     </td>
                     <td className="py-3.5 pl-3 pr-4 text-right">
                       <span className="inline-flex items-center gap-1 px-2.5 h-7 rounded-[3px] bg-[#3cffb2]/12 text-[#3cffb2] border border-[#3cffb2]/25 text-[11.5px] font-medium">

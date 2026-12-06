@@ -31,6 +31,7 @@ import { DotMatrixIcon } from "./DotMatrixIcon";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { LedProgressBar } from "./LedProgressBar";
 import { PixelEmblem } from "./PixelEmblem";
+import { PnLCardModal, PnLShareIcon, type PnLCardModalTarget } from "./PnLCardModal";
 import type { ToastKind } from "./ToastStack";
 import { TradingViewChart, type ChartSource } from "./TradingViewChart";
 
@@ -246,6 +247,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
   const [isResizingBottom, setIsResizingBottom] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [walletOv, setWalletOv] = useState<WalletOverviewResponse | null>(null);
+  const [pnlModalTarget, setPnlModalTarget] = useState<PnLCardModalTarget | null>(null);
 
   const loadWalletOverview = () => {
     if (!walletAddress) {
@@ -1236,8 +1238,8 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                 </thead>
                 <tbody>
                   {myHolder && myHolder.balance > 0 ? (
-                    <tr className="border-b border-white/[0.04]">
-                      <td className="py-2 pl-4 pr-3 text-white font-semibold whitespace-nowrap">
+                    <tr className="border-b border-white/[0.04] bg-white/[0.055]">
+                      <td className="py-2 pl-4 pr-3 text-white font-semibold whitespace-nowrap shadow-[inset_2px_0_0_rgba(255,255,255,0.55)]">
                         {detail.symbol}
                       </td>
                       <td className="py-2 px-3 text-[#b4b7c5] whitespace-nowrap">
@@ -1262,7 +1264,27 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                             : "text-[#e9445a]"
                         }`}
                       >
-                        {fmtUsdcInt(myTraderSummary?.estPnlUsdc ?? 0)}
+                        <div className="inline-flex items-center gap-1.5">
+                          <span>{fmtUsdcInt(myTraderSummary?.estPnlUsdc ?? 0)}</span>
+                          {walletAddress && (
+                            <button
+                              type="button"
+                              title="Share PNL Card"
+                              aria-label={`Share ${detail.symbol} PNL Card`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPnlModalTarget({
+                                  imageUrl: `/api/pnl-card/launch?address=${encodeURIComponent(walletAddress)}&launchId=${encodeURIComponent(detail.id)}&t=${Date.now()}`,
+                                  filename: `lightfun-${detail.symbol.toLowerCase()}-pnl.png`,
+                                  label: detail.symbol,
+                                });
+                              }}
+                              className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
+                            >
+                              <PnLShareIcon className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ) : (
@@ -1808,6 +1830,7 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
         </form>
         )}
       </div>
+      <PnLCardModal target={pnlModalTarget} onClose={() => setPnlModalTarget(null)} />
     </div>
   );
 };

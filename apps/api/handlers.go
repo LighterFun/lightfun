@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
+	"image"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -70,6 +74,114 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		}
 		w.Header().Set("Content-Type", "image/png")
 		w.Header().Set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pngBytes)
+	})
+
+	// Shareable LightFun PNL card PNGs (same canonical renderer as @LightFun_Bot)
+	mux.HandleFunc("GET /api/pnl-card/core", func(w http.ResponseWriter, r *http.Request) {
+		addr := strings.TrimSpace(r.URL.Query().Get("address"))
+		if !evmAddrRe.MatchString(addr) {
+			writeErr(w, http.StatusBadRequest, "invalid wallet address")
+			return
+		}
+		mid, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("marketId")))
+		if err != nil || mid < 0 {
+			writeErr(w, http.StatusBadRequest, "invalid marketId")
+			return
+		}
+		kind := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("kind")))
+		if kind != "SPOT" {
+			kind = "PERP"
+		}
+		pos := eng.GetCorePositionForMarket(r.Context(), addr, mid, kind)
+		if pos == nil || pos.SizeBase <= 1e-10 {
+			writeErr(w, http.StatusNotFound, "position not found")
+			return
+		}
+		// Sync with freshest live mark/last price so card matches the web positions table exactly
+		livePx := pos.MarkPrice
+		if kind == "PERP" {
+			if p := lighter.FindPerpByID(mid); p != nil && p.MarkPrice > 0 {
+				livePx = p.MarkPrice
+			}
+		} else {
+			if s := lighter.FindSpotByID(mid); s != nil && s.LastTradePrice > 0 {
+				livePx = s.LastTradePrice
+			}
+		}
+		if livePx > 0 && pos.EntryPrice > 0 {
+			pos.MarkPrice = livePx
+			pos.NotionalUsd = math.Abs(pos.SizeBase) * livePx
+			diff := livePx - pos.EntryPrice
+			if strings.EqualFold(pos.Side, "SHORT") {
+				diff = pos.EntryPrice - livePx
+			}
+			pos.UnrealizedPnlUsd = diff * math.Abs(pos.SizeBase)
+			totalPnlUsd := pos.UnrealizedPnlUsd + pos.RealizedPnlUsd
+			basis := pos.MarginUsd
+			if kind == "SPOT" || basis <= 0 {
+				basis = pos.EntryPrice * math.Abs(pos.SizeBase)
+			}
+			if basis > 0 {
+				pos.UnrealizedPnlPct = (totalPnlUsd / basis) * 100
+			}
+		}
+
+		var icon image.Image
+		if emojis != nil {
+			aCtx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+			defer cancel()
+			if kind == "SPOT" {
+				base := strings.SplitN(pos.Symbol, "/", 2)[0]
+				if pngRaw, aErr := emojis.GetAvatarPNG(aCtx, "spot", base); aErr == nil && len(pngRaw) > 0 {
+					icon, _, _ = image.Decode(bytes.NewReader(pngRaw))
+				}
+			} else {
+				if pngRaw, aErr := emojis.GetAvatarPNG(aCtx, "perp", pos.Symbol); aErr == nil && len(pngRaw) > 0 {
+					icon, _, _ = image.Decode(bytes.NewReader(pngRaw))
+				}
+			}
+		}
+
+		pngBytes, rErr := RenderCorePnLCardPNG(pos, addr, icon)
+		if rErr != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to render PNL card")
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pngBytes)
+	})
+
+	mux.HandleFunc("GET /api/pnl-card/launch", func(w http.ResponseWriter, r *http.Request) {
+		addr := strings.TrimSpace(r.URL.Query().Get("address"))
+		if !evmAddrRe.MatchString(addr) {
+			writeErr(w, http.StatusBadRequest, "invalid wallet address")
+			return
+		}
+		launchID := strings.TrimSpace(r.URL.Query().Get("launchId"))
+		if launchID == "" {
+			writeErr(w, http.StatusBadRequest, "launchId required")
+			return
+		}
+		pos, err := eng.GetPositionForLaunch(addr, launchID)
+		if err != nil || pos == nil || pos.Balance <= 1e-6 {
+			writeErr(w, http.StatusNotFound, "position not found")
+			return
+		}
+		var icon image.Image
+		if detail, dErr := eng.GetLaunchDetail(launchID); dErr == nil && detail != nil {
+			icon = resolveLaunchAvatarImage(r.Context(), cfg.DBPath, emojis, detail)
+		}
+		pngBytes, rErr := RenderPnLCardWithIconPNG(pos, addr, icon)
+		if rErr != nil {
+			writeErr(w, http.StatusInternalServerError, "failed to render PNL card")
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(pngBytes)
 	})

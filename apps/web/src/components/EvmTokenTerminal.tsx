@@ -38,6 +38,7 @@ import { topicStream } from "../lib/stream";
 import { AmountScrubInput, formatScrubAmount } from "./AmountScrubInput";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { MarketAvatar } from "./MarketAvatar";
+import { SplitPrice } from "./SplitPrice";
 import type { ToastKind } from "./ToastStack";
 import { TradeMarketsPanel, type TradeSelectorTab } from "./TradeMarketsPanel";
 
@@ -1042,7 +1043,7 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
 
                   <div className={`${priceSlotWidthClass} text-right font-mono tabular-nums shrink-0`}>
                     <div className="text-[19px] sm:text-[20px] 2xl:text-[24px] font-bold tracking-[-0.03em] leading-none text-white [text-shadow:0_1px_10px_rgba(6,6,12,0.95)]">
-                      {formattedPrice}
+                      <SplitPrice value={formattedPrice} />
                     </div>
                   </div>
                 </div>
@@ -1236,7 +1237,9 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
                       >
                         {tr.side}
                       </td>
-                      <td className="py-1.5 px-2 text-white">{fmtMarketPrice(tr.priceUsd)}</td>
+                      <td className="py-1.5 px-2 text-white">
+                        <SplitPrice value={fmtMarketPrice(tr.priceUsd)} />
+                      </td>
                       <td className="py-1.5 px-2 text-[#d5d8e2]">{fmtNum(tr.amountToken, 4)}</td>
                       <td className="py-1.5 px-2 text-[#d5d8e2]">{fmtUsd(tr.amountUsd, tr.amountUsd >= 1000)}</td>
                       <td className="py-1.5 px-2 text-[#a9aec0]">

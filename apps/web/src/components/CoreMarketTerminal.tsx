@@ -30,7 +30,7 @@ import {
   Star,
   X,
 } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type LaunchPortfolioPosition } from "../lib/api";
 import {
   CORE_TF_SECONDS,
   applyLiveCandleToCache,
@@ -79,6 +79,13 @@ import {
   type CoreAccountMode,
   type PerpMarginMode,
 } from "./PerpSettingsModals";
+import {
+  LightFunMarkIcon,
+  PnLCardModal,
+  PnLShareIcon,
+  type PnLCardModalTarget,
+} from "./PnLCardModal";
+import { SplitPrice } from "./SplitPrice";
 import type { ToastKind } from "./ToastStack";
 import {
   TradeMarketsPanel,
@@ -156,6 +163,7 @@ interface CoreMarketTerminalProps {
   onEnableTrading?: () => void;
   onSelectMarket: (marketId: number, kind: "PERP" | "SPOT") => void;
   onSelectEvmToken?: (address: string) => void;
+  onSelectLaunch?: (launchId: string) => void;
   onConnectWallet: () => void;
   onOpenBridge: () => void;
   onToast: (text: string, kind?: ToastKind) => void;
@@ -225,6 +233,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   onEnableTrading,
   onSelectMarket,
   onSelectEvmToken,
+  onSelectLaunch,
   onConnectWallet,
   onOpenBridge,
   onToast,
@@ -288,6 +297,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   });
   const [freshTradeIds, setFreshTradeIds] = useState<Set<number>>(new Set());
   const [portfolio, setPortfolio] = useState<CorePortfolio | null>(null);
+  const [launchPositions, setLaunchPositions] = useState<LaunchPortfolioPosition[]>([]);
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
   const [bottomTab, setBottomTab] = useState<"balances" | "positions" | "openOrders" | "history">(
     "positions",
@@ -295,8 +305,10 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
 
   // Execution ticket state (default leverage is strictly 1x unless user saved a custom preference)
   const [side, setSide] = useState<"LONG" | "SHORT" | "BUY" | "SELL">(isSpot ? "BUY" : "LONG");
+  const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
   const [amountInput, setAmountInput] = useState("100");
   const [amountPct, setAmountPct] = useState(0);
+  const [limitPrice, setLimitPrice] = useState("");
   const [leverage, setLeverage] = useState<number>(() =>
     isSpot ? 1 : loadPerpMarketPref(marketId, maxLev).leverage,
   );
@@ -308,6 +320,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const [marginModalOpen, setMarginModalOpen] = useState(false);
   const [accountModeModalOpen, setAccountModeModalOpen] = useState(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
+  const [pnlModalTarget, setPnlModalTarget] = useState<PnLCardModalTarget | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [tpSlOpen, setTpSlOpen] = useState(false);
   const [tpInput, setTpInput] = useState("");
@@ -381,6 +394,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       setLeverage(pref.leverage);
       setMarginMode(pref.marginMode);
     }
+    setLimitPrice("");
     setAmountPct(0);
     setTpInput("");
     setSlInput("");
@@ -664,11 +678,18 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
   const reloadPortfolio = useCallback(() => {
     if (!walletAddress) {
       setPortfolio(null);
+      setLaunchPositions([]);
       return;
     }
     api
       .corePortfolio(walletAddress)
       .then(setPortfolio)
+      .catch(() => {});
+    api
+      .walletBalances(walletAddress)
+      .then((ov) =>
+        setLaunchPositions((ov.positions ?? []).filter((p) => Number.isFinite(p.balance) && p.balance > 1e-6)),
+      )
       .catch(() => {});
   }, [walletAddress]);
 
@@ -1049,19 +1070,17 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     };
   }, []);
 
-  // Compute live-marked positions for bottom dock + chart overlays (PnL = unrealized + realized)
-  const livePositions = useMemo(() => {
-    const raw = [...(portfolio?.perpPositions ?? []), ...(portfolio?.spotHoldings ?? [])];
-    return raw.map((pos) => {
-      const liveMark =
-        livePricesMap.get(`${pos.marketKind}:${pos.marketId}`) ?? pos.markPrice;
+  // Compute live-marked Perp positions (Positions tab) and Spot holdings (Balances tab) separately.
+  const livePerpPositions = useMemo(() => {
+    const mapped = (portfolio?.perpPositions ?? []).map((pos) => {
+      const liveMark = livePricesMap.get(`PERP:${pos.marketId}`) ?? pos.markPrice;
       const mark = liveMark > 0 ? liveMark : pos.markPrice;
       const notional = Math.abs(pos.sizeBase) * mark;
       const diff = pos.side === "SHORT" ? pos.entryPrice - mark : mark - pos.entryPrice;
       const unrealizedUsd = pos.entryPrice > 0 ? diff * Math.abs(pos.sizeBase) : pos.unrealizedPnlUsd;
       const realizedUsd = pos.realizedPnlUsd ?? 0;
       const totalPnlUsd = unrealizedUsd + realizedUsd;
-      const basis = pos.marketKind === "SPOT" ? pos.entryPrice * Math.abs(pos.sizeBase) : pos.marginUsd;
+      const basis = pos.marginUsd;
       const totalPnlPct = basis > 0 ? (totalPnlUsd / basis) * 100 : pos.unrealizedPnlPct;
       return {
         ...pos,
@@ -1074,12 +1093,47 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         unrealizedPnlPct: basis > 0 ? (unrealizedUsd / basis) * 100 : pos.unrealizedPnlPct,
       };
     });
-  }, [portfolio, livePricesMap]);
+    if (!isSpot) {
+      mapped.sort((a, b) => Number(b.marketId === marketId) - Number(a.marketId === marketId));
+    }
+    return mapped;
+  }, [portfolio?.perpPositions, livePricesMap, isSpot, marketId]);
+
+  const liveSpotHoldings = useMemo(() => {
+    const mapped = (portfolio?.spotHoldings ?? []).map((pos) => {
+      const liveMark = livePricesMap.get(`SPOT:${pos.marketId}`) ?? pos.markPrice;
+      const mark = liveMark > 0 ? liveMark : pos.markPrice;
+      const notional = Math.abs(pos.sizeBase) * mark;
+      const diff = mark - pos.entryPrice;
+      const unrealizedUsd = pos.entryPrice > 0 ? diff * Math.abs(pos.sizeBase) : pos.unrealizedPnlUsd;
+      const realizedUsd = pos.realizedPnlUsd ?? 0;
+      const totalPnlUsd = unrealizedUsd + realizedUsd;
+      const basis = pos.entryPrice * Math.abs(pos.sizeBase);
+      const totalPnlPct = basis > 0 ? (totalPnlUsd / basis) * 100 : pos.unrealizedPnlPct;
+      return {
+        ...pos,
+        markPrice: mark,
+        notionalUsd: notional > 0 ? notional : pos.notionalUsd,
+        unrealizedPnlUsd: unrealizedUsd,
+        realizedPnlUsd: realizedUsd,
+        totalPnlUsd,
+        totalPnlPct,
+        unrealizedPnlPct: basis > 0 ? (unrealizedUsd / basis) * 100 : pos.unrealizedPnlPct,
+      };
+    });
+    if (isSpot) {
+      mapped.sort((a, b) => Number(b.marketId === marketId) - Number(a.marketId === marketId));
+    }
+    return mapped;
+  }, [portfolio?.spotHoldings, livePricesMap, isSpot, marketId]);
 
   const activePosition = useMemo(
-    () => livePositions.find((p) => p.marketId === marketId && p.marketKind === (isSpot ? "SPOT" : "PERP")) ?? null,
-    [livePositions, marketId, isSpot],
+    () =>
+      (isSpot ? liveSpotHoldings : livePerpPositions).find((p) => p.marketId === marketId) ?? null,
+    [isSpot, liveSpotHoldings, livePerpPositions, marketId],
   );
+
+  const openPositionsCount = livePerpPositions.length + launchPositions.length;
 
   const allOpenOrders = useMemo(
     () => (portfolio?.tpSlOrders ?? []).filter((o) => o.status === "ACTIVE"),
@@ -1460,12 +1514,15 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     [maxOrderAsset, isSpotSell],
   );
   const totalLivePnl = useMemo(
-    () => livePositions.reduce((sum, p) => sum + p.totalPnlUsd, 0),
-    [livePositions],
+    () =>
+      livePerpPositions.reduce((sum, p) => sum + p.totalPnlUsd, 0) +
+      launchPositions.reduce((sum, lp) => sum + lp.unrealizedPnlUsdc, 0),
+    [livePerpPositions, launchPositions],
   );
 
   const amountNum = Number(amountInput) || 0;
-  const execPx = livePrice;
+  const execPx =
+    orderType === "LIMIT" && Number(limitPrice) > 0 ? Number(limitPrice) : livePrice;
   const estNotional = isSpot
     ? side === "SELL"
       ? amountNum * execPx
@@ -1504,6 +1561,11 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       onToast("Enter a positive amount", "err");
       return;
     }
+    const limitPx = Number(limitPrice);
+    if (orderType === "LIMIT" && (!Number.isFinite(limitPx) || limitPx <= 0)) {
+      onToast("Enter a valid limit price", "err");
+      return;
+    }
     setSubmitting(true);
     try {
       if (isLiveCore && !hasTelegramWebAppAuth()) {
@@ -1514,9 +1576,10 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
         marketId,
         marketKind: isSpot ? "SPOT" : "PERP",
         side,
-        orderType: "MARKET",
+        orderType,
         leverage: isSpot ? 1 : leverage,
         marginMode: isSpot ? undefined : marginMode,
+        price: orderType === "LIMIT" ? limitPx : undefined,
       };
       if (isSpot && side === "SELL") {
         payload.sizeBase = amountNum;
@@ -1964,7 +2027,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                       {fmtChange24h(change24h)}
                     </div>
                     <div className="text-[21px] sm:text-[22px] 2xl:text-[26px] font-bold tracking-[-0.03em] leading-none text-white [text-shadow:0_1px_10px_rgba(6,6,12,0.95)]">
-                      {formattedLivePrice}
+                      <SplitPrice value={formattedLivePrice} />
                     </div>
                   </div>
                 </div>
@@ -2002,19 +2065,19 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                         <span>
                           O{" "}
                           <strong className="font-medium text-[#d5d8e2]">
-                            {fmtBookPrice(displayOhlc.open, priceDecimals)}
+                            <SplitPrice value={fmtBookPrice(displayOhlc.open, priceDecimals)} />
                           </strong>
                         </span>
                         <span>
                           H{" "}
                           <strong className="font-medium text-[#3cffb2]">
-                            {fmtBookPrice(displayOhlc.high, priceDecimals)}
+                            <SplitPrice value={fmtBookPrice(displayOhlc.high, priceDecimals)} />
                           </strong>
                         </span>
                         <span>
                           L{" "}
                           <strong className="font-medium text-[#ff6678]">
-                            {fmtBookPrice(displayOhlc.low, priceDecimals)}
+                            <SplitPrice value={fmtBookPrice(displayOhlc.low, priceDecimals)} />
                           </strong>
                         </span>
                         <span>
@@ -2026,7 +2089,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                                 : "text-[#ff6678]"
                             }`}
                           >
-                            {fmtBookPrice(displayOhlc.close, priceDecimals)}
+                            <SplitPrice value={fmtBookPrice(displayOhlc.close, priceDecimals)} />
                           </strong>
                         </span>
                       </div>
@@ -2115,7 +2178,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                                 key={`a-${idx}`}
                                 type="button"
                                 onClick={() => {
-                                  if (!isSpot && activePosition && lvl.price > 0) {
+                                  if (orderType === "LIMIT" && lvl.price > 0) {
+                                    setLimitPrice(String(lvl.price));
+                                  } else if (!isSpot && activePosition && lvl.price > 0) {
                                     setTpSlOpen(true);
                                     const isProfitSide =
                                       activePosition.side === "SHORT"
@@ -2136,7 +2201,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                                   }}
                                 />
                                 <span className="relative text-[#ff6678] font-medium group-hover:text-[#ff8392] transition-colors">
-                                  {fmtBookPrice(lvl.price, priceDecimals)}
+                                  <SplitPrice value={fmtBookPrice(lvl.price, priceDecimals)} />
                                 </span>
                                 <span className="relative text-right text-[#c9cdd9] group-hover:text-white transition-colors">
                                   {fmtNum(lvl.size, 4)}
@@ -2186,7 +2251,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                       {/* Mid Price & Live Spread Divider */}
                       <div className="shrink-0 px-2.5 py-2 border-y border-white/[0.07] bg-[#0b0d16] flex items-center justify-between gap-2">
                         <span className="text-[13.5px] font-bold tracking-[-0.02em] text-white leading-none">
-                          {fmtMarketPrice(livePrice, priceDecimals)}
+                          <SplitPrice value={fmtMarketPrice(livePrice, priceDecimals)} />
                         </span>
                         {bookSpreadPct !== null ? (
                           <span className="text-[10px] text-[#7e8192] leading-none whitespace-nowrap">
@@ -2213,7 +2278,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                                 key={`b-${idx}`}
                                 type="button"
                                 onClick={() => {
-                                  if (!isSpot && activePosition && lvl.price > 0) {
+                                  if (orderType === "LIMIT" && lvl.price > 0) {
+                                    setLimitPrice(String(lvl.price));
+                                  } else if (!isSpot && activePosition && lvl.price > 0) {
                                     setTpSlOpen(true);
                                     const isProfitSide =
                                       activePosition.side === "SHORT"
@@ -2234,7 +2301,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                                   }}
                                 />
                                 <span className="relative text-[#3cffb2] font-medium group-hover:text-[#6fffc8] transition-colors">
-                                  {fmtBookPrice(lvl.price, priceDecimals)}
+                                  <SplitPrice value={fmtBookPrice(lvl.price, priceDecimals)} />
                                 </span>
                                 <span className="relative text-right text-[#c9cdd9] group-hover:text-white transition-colors">
                                   {fmtNum(lvl.size, 4)}
@@ -2332,7 +2399,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                                 tr.side === "BUY" ? "text-[#3cffb2]" : "text-[#ff6678]"
                               }
                             >
-                              {fmtBookPrice(tr.price, priceDecimals)}
+                              <SplitPrice value={fmtBookPrice(tr.price, priceDecimals)} />
                             </span>
                             <span className="text-right text-[#c7cbd6] whitespace-nowrap">
                               {isSpot ? fmtTradeValue(tradeUsd) : fmtNum(tr.size, 3)}
@@ -2421,7 +2488,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                     : "text-[#7e8192] hover:text-white"
                 }`}
               >
-                Positions{livePositions.length > 0 ? ` (${livePositions.length})` : ""}
+                Positions{openPositionsCount > 0 ? ` (${openPositionsCount})` : ""}
               </button>
               <button
                 type="button"
@@ -2469,46 +2536,45 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
                     <th className="py-2 pl-3 pr-2 font-normal">Market</th>
                     <th className="py-2 px-2 font-normal">Size</th>
-                    <th className="py-2 px-2 font-normal">Entry</th>
                     <th className="py-2 px-2 font-normal">Liq. Price</th>
+                    <th className="py-2 px-2 font-normal">Entry</th>
                     <th className="py-2 px-2 font-normal">Margin</th>
                     <th className="py-2 px-2 font-normal">PnL</th>
                     <th className="py-2 pl-2 pr-3.5 font-normal text-right">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.04]">
-                  {livePositions.map((pos) => {
+                  {livePerpPositions.map((pos) => {
                     const posTpSl = (portfolio?.tpSlOrders ?? []).filter(
                       (o) => o.marketId === pos.marketId && o.status === "ACTIVE",
                     );
                     const hasTp = posTpSl.some((o) => o.orderKind === "TP");
                     const hasSl = posTpSl.some((o) => o.orderKind === "SL");
+                    const isActiveRow = !isSpot && pos.marketId === marketId;
                     return (
                       <tr
-                        key={`${pos.marketKind}-${pos.marketId}`}
-                        onClick={() => focusTpSlForPosition(pos.marketId, pos.marketKind)}
-                        className="hover:bg-white/[0.03] cursor-pointer transition-colors"
+                        key={`PERP-${pos.marketId}`}
+                        onClick={() => onSelectMarket(pos.marketId, "PERP")}
+                        className={`cursor-pointer transition-colors ${
+                          isActiveRow
+                            ? "bg-white/[0.055] hover:bg-white/[0.075]"
+                            : "hover:bg-white/[0.03]"
+                        }`}
                       >
-                        <td className="py-2 pl-3 pr-2">
+                        <td
+                          className={`py-2 pl-3 pr-2 ${
+                            isActiveRow ? "shadow-[inset_2px_0_0_rgba(255,255,255,0.55)]" : ""
+                          }`}
+                        >
                           <div className="flex items-center gap-2">
                             <MarketAvatar
                               symbol={pos.symbol}
-                              kind={pos.marketKind}
+                              kind="PERP"
                               size={20}
                               priority
                             />
-                            <span
-                              className={`font-semibold ${
-                                pos.side === "SHORT"
-                                  ? "text-[#ff6678]"
-                                  : pos.side === "SPOT"
-                                    ? "text-[#f5c95c]"
-                                    : "text-[#3cffb2]"
-                              }`}
-                            >
-                              {pos.side === "SPOT"
-                                ? pos.symbol.split("/")[0]
-                                : `${pos.symbol} ${pos.side} ${pos.leverage}x`}
+                            <span className="font-semibold text-white">
+                              {`${pos.symbol} ${pos.side} ${pos.leverage}x`}
                             </span>
                             {(hasTp || hasSl) && (
                               <span className="inline-flex items-center gap-1 text-[9.5px] font-medium">
@@ -2529,11 +2595,15 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                         <td className="py-2 px-2 text-white">
                           {fmtNum(pos.sizeBase, 4)} ({fmtUsd(pos.notionalUsd, true)})
                         </td>
-                        <td className="py-2 px-2 text-[#c8cdd9]">
-                          {fmtPosEntry(pos.entryPrice)}
-                        </td>
                         <td className="py-2 px-2 text-[#ff6678]">
-                          {pos.liquidationPrice > 0 ? fmtPosEntry(pos.liquidationPrice) : "—"}
+                          {pos.liquidationPrice > 0 ? (
+                            <SplitPrice value={fmtPosEntry(pos.liquidationPrice)} />
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                        <td className="py-2 px-2 text-[#c8cdd9]">
+                          <SplitPrice value={fmtPosEntry(pos.entryPrice)} />
                         </td>
                         <td className="py-2 px-2 text-[#d5d8e2]">
                           {fmtPanelUsd(pos.marginUsd)}
@@ -2543,37 +2613,132 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                             pos.totalPnlUsd >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
                           }`}
                         >
-                          {pos.totalPnlUsd > 0 ? "+" : ""}
-                          {fmtPanelUsd(pos.totalPnlUsd)} ({fmtPctInt(pos.totalPnlPct)})
+                          <div className="inline-flex items-center gap-1.5">
+                            <span>
+                              {pos.totalPnlUsd > 0 ? "+" : ""}
+                              {fmtPanelUsd(pos.totalPnlUsd)} ({fmtPctInt(pos.totalPnlPct)})
+                            </span>
+                            {walletAddress && (
+                              <button
+                                type="button"
+                                title="Share PNL Card"
+                                aria-label={`Share ${pos.symbol} PNL Card`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const symClean = pos.symbol.replace("/", "_").toLowerCase();
+                                  setPnlModalTarget({
+                                    imageUrl: `/api/pnl-card/core?address=${encodeURIComponent(walletAddress)}&marketId=${pos.marketId}&kind=PERP&t=${Date.now()}`,
+                                    filename: `lightfun-${symClean}-pnl.png`,
+                                    label: pos.symbol,
+                                  });
+                                }}
+                                className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
+                              >
+                                <PnLShareIcon className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
                         </td>
                         <td
                           className="py-2 pl-2 pr-3.5 text-right"
                           onClick={(e) => e.stopPropagation()}
                         >
                           <div className="inline-flex items-center gap-1.5">
-                            {pos.marketKind === "PERP" && (
-                              <button
-                                type="button"
-                                onClick={() => focusTpSlForPosition(pos.marketId, "PERP")}
-                                className="px-2 py-0.5 rounded-[3px] bg-white/[0.06] hover:bg-white/[0.12] text-[#d5d8e2] hover:text-white border border-white/[0.1] cursor-pointer text-[11px] transition-colors"
-                              >
-                                TP / SL
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => focusTpSlForPosition(pos.marketId, "PERP")}
+                              className="px-2 py-0.5 rounded-[3px] bg-white/[0.06] hover:bg-white/[0.12] text-[#d5d8e2] hover:text-white border border-white/[0.1] cursor-pointer text-[11px] transition-colors"
+                            >
+                              TP / SL
+                            </button>
                             <button
                               type="button"
                               disabled={submitting}
-                              onClick={() => handleClose(pos.marketId, pos.marketKind, 100)}
+                              onClick={() => handleClose(pos.marketId, "PERP", 100)}
                               className="px-2.5 py-0.5 rounded-[3px] bg-[#ff6678]/16 hover:bg-[#ff6678]/28 text-[#ff6678] border border-[#ff6678]/35 cursor-pointer text-[11px] font-medium transition-colors"
                             >
-                              {pos.marketKind === "SPOT" ? "Market Sell" : "Market Close"}
+                              Market Close
                             </button>
                           </div>
                         </td>
                       </tr>
                     );
                   })}
-                  {livePositions.length === 0 && (
+                  {launchPositions.map((lp) => {
+                    const entryMcap =
+                      lp.priceUsdc > 0 && lp.marketCapUsdc > 0 && lp.avgEntryPriceUsdc > 0
+                        ? lp.avgEntryPriceUsdc * (lp.marketCapUsdc / lp.priceUsdc)
+                        : 0;
+                    const invested = lp.costBasisUsdc > 0 ? lp.costBasisUsdc : lp.boughtUsdc;
+                    return (
+                      <tr
+                        key={`LAUNCH-${lp.launchId}`}
+                        onClick={() => onSelectLaunch?.(lp.launchId)}
+                        className="hover:bg-white/[0.03] cursor-pointer transition-colors"
+                      >
+                        <td className="py-2 pl-3 pr-2">
+                          <div className="flex items-center gap-2">
+                            <MarketAvatar
+                              symbol={lp.symbol}
+                              kind="TOKEN"
+                              baseSymbol={lp.symbol}
+                              size={20}
+                            />
+                            <span className="font-semibold text-white">
+                              ${lp.symbol}
+                            </span>
+                            <LightFunMarkIcon className="w-[10px] h-[14px] text-[#5c6273] opacity-65 shrink-0" />
+                          </div>
+                        </td>
+                        <td className="py-2 px-2 text-white">
+                          {fmtNum(lp.balance, 2)} ({fmtUsd(lp.valueUsdc, true)})
+                        </td>
+                        <td className="py-2 px-2" />
+                        <td className="py-2 px-2 text-[#c8cdd9]">
+                          {entryMcap > 0 ? (
+                            `${fmtUsd(entryMcap, true)} MC`
+                          ) : (
+                            <SplitPrice value={fmtPosEntry(lp.avgEntryPriceUsdc)} />
+                          )}
+                        </td>
+                        <td className="py-2 px-2 text-[#d5d8e2]">
+                          {fmtPanelUsd(invested)}
+                        </td>
+                        <td
+                          className={`py-2 px-2 font-semibold ${
+                            lp.unrealizedPnlUsdc >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
+                          }`}
+                        >
+                          <div className="inline-flex items-center gap-1.5">
+                            <span>
+                              {lp.unrealizedPnlUsdc > 0 ? "+" : ""}
+                              {fmtPanelUsd(lp.unrealizedPnlUsdc)} ({fmtPctInt(lp.unrealizedPnlPct)})
+                            </span>
+                            {walletAddress && (
+                              <button
+                                type="button"
+                                title="Share PNL Card"
+                                aria-label={`Share ${lp.symbol} PNL Card`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPnlModalTarget({
+                                    imageUrl: `/api/pnl-card/launch?address=${encodeURIComponent(walletAddress)}&launchId=${encodeURIComponent(lp.launchId)}&t=${Date.now()}`,
+                                    filename: `lightfun-${lp.symbol.toLowerCase()}-pnl.png`,
+                                    label: `$${lp.symbol}`,
+                                  });
+                                }}
+                                className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
+                              >
+                                <PnLShareIcon className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2 pl-2 pr-3.5 text-right" />
+                      </tr>
+                    );
+                  })}
+                  {openPositionsCount === 0 && (
                     <tr>
                       <td colSpan={7} className="py-7 text-center text-[#666a7c]">
                         No open positions yet
@@ -2583,12 +2748,13 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 </tbody>
               </table>
             ) : bottomTab === "balances" ? (
-              <table className="w-full min-w-[520px] text-left border-collapse">
+              <table className="w-full min-w-[620px] text-left border-collapse">
                 <thead>
                   <tr className="text-[10.5px] uppercase tracking-[0.06em] text-[#666a7c] border-b border-white/[0.05]">
-                    <th className="py-2 pl-3 pr-2 font-normal">Account</th>
-                    <th className="py-2 px-2 font-normal">Available</th>
-                    <th className="py-2 px-2 font-normal">Margin / Holdings</th>
+                    <th className="py-2 pl-3 pr-2 font-normal">Asset</th>
+                    <th className="py-2 px-2 font-normal">Balance</th>
+                    <th className="py-2 px-2 font-normal">Value / Entry</th>
+                    <th className="py-2 px-2 font-normal">PnL</th>
                     <th className="py-2 pl-2 pr-3.5 font-normal text-right">Action</th>
                   </tr>
                 </thead>
@@ -2598,12 +2764,13 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                       Lighter Core USDC
                     </td>
                     <td className="py-2.5 px-2 text-white">
-                      {fmtPanelUsd(portfolio?.coreTradingUsdc ?? 0)}
+                      <SplitPrice value={fmtPanelUsd(portfolio?.coreTradingUsdc ?? 0)} />
                     </td>
                     <td className="py-2.5 px-2 text-[#a9aec0]">
                       Margin {fmtPanelUsd(portfolio?.totalMarginUsd ?? 0)} · Spot{" "}
                       {fmtPanelUsd(portfolio?.totalSpotUsd ?? 0)}
                     </td>
+                    <td className="py-2.5 px-2 text-[#666a7c]">—</td>
                     <td className="py-2.5 pl-2 pr-3.5 text-right">
                       <button
                         type="button"
@@ -2619,9 +2786,10 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                       Lighter EVM USDC
                     </td>
                     <td className="py-2.5 px-2 text-[#c7cbd6]">
-                      {fmtPanelUsd(portfolio?.evmTradingUsdc ?? 0)}
+                      <SplitPrice value={fmtPanelUsd(portfolio?.evmTradingUsdc ?? 0)} />
                     </td>
                     <td className="py-2.5 px-2 text-[#7e8192]">Cross-realm bridge ready</td>
+                    <td className="py-2.5 px-2 text-[#666a7c]">—</td>
                     <td className="py-2.5 pl-2 pr-3.5 text-right">
                       <button
                         type="button"
@@ -2632,6 +2800,93 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                       </button>
                     </td>
                   </tr>
+                  {liveSpotHoldings.map((pos) => {
+                    const baseSym = pos.symbol.split("/")[0];
+                    const isActiveRow = isSpot && pos.marketId === marketId;
+                    return (
+                      <tr
+                        key={`SPOT-${pos.marketId}`}
+                        onClick={() => onSelectMarket(pos.marketId, "SPOT")}
+                        className={`cursor-pointer transition-colors ${
+                          isActiveRow
+                            ? "bg-white/[0.055] hover:bg-white/[0.075]"
+                            : "hover:bg-white/[0.03]"
+                        }`}
+                      >
+                        <td
+                          className={`py-2 pl-3 pr-2 ${
+                            isActiveRow ? "shadow-[inset_2px_0_0_rgba(255,255,255,0.55)]" : ""
+                          }`}
+                        >
+                          <div className="flex items-center gap-2">
+                            <MarketAvatar
+                              symbol={pos.symbol}
+                              kind="SPOT"
+                              size={20}
+                              priority
+                            />
+                            <span className="font-semibold text-white">{baseSym}</span>
+                          </div>
+                        </td>
+                        <td className="py-2 px-2 text-white">
+                          {fmtNum(pos.sizeBase, 4)} {baseSym}
+                        </td>
+                        <td className="py-2 px-2 text-[#c8cdd9]">
+                          {fmtUsd(pos.notionalUsd, true)}
+                          {pos.entryPrice > 0 && (
+                            <>
+                              {" · Entry "}
+                              <SplitPrice value={fmtPosEntry(pos.entryPrice)} />
+                            </>
+                          )}
+                        </td>
+                        <td
+                          className={`py-2 px-2 font-semibold ${
+                            pos.totalPnlUsd >= 0 ? "text-[#3cffb2]" : "text-[#ff6678]"
+                          }`}
+                        >
+                          <div className="inline-flex items-center gap-1.5">
+                            <span>
+                              {pos.totalPnlUsd > 0 ? "+" : ""}
+                              {fmtPanelUsd(pos.totalPnlUsd)} ({fmtPctInt(pos.totalPnlPct)})
+                            </span>
+                            {walletAddress && (
+                              <button
+                                type="button"
+                                title="Share PNL Card"
+                                aria-label={`Share ${baseSym} Spot PNL Card`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const symClean = baseSym.toLowerCase();
+                                  setPnlModalTarget({
+                                    imageUrl: `/api/pnl-card/core?address=${encodeURIComponent(walletAddress)}&marketId=${pos.marketId}&kind=SPOT&t=${Date.now()}`,
+                                    filename: `lightfun-${symClean}-spot-pnl.png`,
+                                    label: `${baseSym} SPOT`,
+                                  });
+                                }}
+                                className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
+                              >
+                                <PnLShareIcon className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td
+                          className="py-2 pl-2 pr-3.5 text-right"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            disabled={submitting}
+                            onClick={() => handleClose(pos.marketId, "SPOT", 100)}
+                            className="px-2.5 py-0.5 rounded-[3px] bg-[#ff6678]/16 hover:bg-[#ff6678]/28 text-[#ff6678] border border-[#ff6678]/35 cursor-pointer text-[11px] font-medium transition-colors"
+                          >
+                            Market Sell
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             ) : bottomTab === "openOrders" ? (
@@ -2651,8 +2906,8 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                   {allOpenOrders.map((ord) => {
                     const isTp = ord.orderKind === "TP";
                     const txUrl = lighterExplorerTxUrl(ord.txHash);
-                    const matchPos = livePositions.find(
-                      (p) => p.marketId === ord.marketId && p.marketKind === "PERP",
+                    const matchPos = livePerpPositions.find(
+                      (p) => p.marketId === ord.marketId,
                     );
                     let estUsd: number | null = null;
                     let estPct: number | null = null;
@@ -2691,7 +2946,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                           </span>
                         </td>
                         <td className="py-2 px-2 text-white font-medium">
-                          {fmtPosEntry(ord.triggerPrice)}
+                          <SplitPrice value={fmtPosEntry(ord.triggerPrice)} />
                         </td>
                         <td
                           className={`py-2 px-2 font-semibold ${
@@ -2781,7 +3036,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                           {ord.side}
                         </td>
                         <td className="py-1.5 px-2 text-[#d5d8e2]">
-                          {fmtMarketPrice(ord.price)}
+                          <SplitPrice value={fmtMarketPrice(ord.price)} />
                         </td>
                         <td className="py-1.5 px-2 text-[#d5d8e2]">
                           {fmtUsd(ord.notionalUsd, true)}
@@ -2852,6 +3107,32 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             </div>
           )}
 
+          {/* Order Type Switcher: Market / Limit */}
+          <div className="flex items-center justify-between border-b border-white/[0.07] pb-2">
+            <div className="flex items-center gap-3.5 font-mono text-[12px]">
+              {(["MARKET", "LIMIT"] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setOrderType(t)}
+                  className={`relative pb-1 cursor-pointer transition-colors ${
+                    orderType === t
+                      ? "text-white font-semibold"
+                      : "text-[#7e8192] hover:text-white"
+                  }`}
+                >
+                  {t === "MARKET" ? "Market" : "Limit"}
+                  {orderType === t && (
+                    <span className="absolute left-0 right-0 -bottom-[9px] h-[2px] bg-[#45f3ff]" />
+                  )}
+                </button>
+              ))}
+            </div>
+            <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded-[3px] bg-[#3cffb2]/10 text-[#3cffb2] border border-[#3cffb2]/25">
+              0% FEE
+            </span>
+          </div>
+
           {/* Side Segmented Toggle */}
           <div className="grid grid-cols-2 gap-1.5 bg-[#06060c] p-1 rounded-[4px] border border-white/[0.07]">
             <button
@@ -2884,6 +3165,32 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
             </button>
           </div>
 
+          {/* Limit Price Input */}
+          {orderType === "LIMIT" && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-mono text-[#7e8192]">
+                <span>Limit Price (USDC)</span>
+                {livePrice > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setLimitPrice(String(livePrice))}
+                    className="text-[#45f3ff] hover:underline cursor-pointer"
+                  >
+                    Mid
+                  </button>
+                )}
+              </div>
+              <input
+                type="number"
+                step="any"
+                value={limitPrice}
+                onChange={(e) => setLimitPrice(e.target.value)}
+                placeholder={livePrice > 0 ? String(livePrice) : "0.00"}
+                className="w-full h-9 px-3 rounded-[4px] bg-[#06060c] border border-white/[0.1] focus:border-[#45f3ff]/55 outline-none font-mono text-[13px] text-white tabular-nums"
+              />
+            </div>
+          )}
+
           {/* Amount / Margin Input + Left Futuristic Tick-Bar % Scrubber */}
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[11px] font-mono text-[#7e8192]">
@@ -2911,9 +3218,11 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               >
                 Avail:{" "}
                 <strong className="text-white">
-                  {isSpotSell && activePosition
-                    ? `${fmtNum(activePosition.sizeBase, 4)} ${baseSymbol}`
-                    : fmtPanelUsd(availableUsdc)}
+                  {isSpotSell && activePosition ? (
+                    `${fmtNum(activePosition.sizeBase, 4)} ${baseSymbol}`
+                  ) : (
+                    <SplitPrice value={fmtPanelUsd(availableUsdc)} />
+                  )}
                 </strong>
               </button>
             </div>
@@ -2931,9 +3240,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           {/* Order Summary Card */}
           <div className="p-2.5 rounded-[4px] bg-[#06060c] border border-white/[0.07] font-mono text-[11.5px] space-y-1.5 text-[#8a8f9e] tabular-nums">
             <div className="flex justify-between">
-              <span>Est. Price</span>
+              <span>{orderType === "LIMIT" ? "Limit Price" : "Est. Price"}</span>
               <span className="text-white font-medium">
-                {fmtMarketPrice(execPx, priceDecimals)}
+                <SplitPrice value={fmtMarketPrice(execPx, priceDecimals)} />
               </span>
             </div>
             <div className="flex justify-between">
@@ -2946,7 +3255,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
               <div className="flex justify-between">
                 <span>Est. Liq. Price</span>
                 <span className="text-[#ff6678]">
-                  {fmtMarketPrice(estLiqPrice, priceDecimals)}
+                  <SplitPrice value={fmtMarketPrice(estLiqPrice, priceDecimals)} />
                 </span>
               </div>
             )}
@@ -2995,7 +3304,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                     : "Enable Trading"
                   : submitting
                     ? "Executing..."
-                    : `${side} ${displayName}`}
+                    : orderType === "LIMIT"
+                      ? `LIMIT ${side} ${displayName}`
+                      : `${side} ${displayName}`}
             </span>
           </button>
 
@@ -3016,12 +3327,12 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                 <div className="flex items-center gap-1.5 shrink-0">
                   {activeTpOrder && (
                     <span className="text-[10px] px-1.5 py-0.5 rounded-[2px] bg-[#38e8ff]/12 text-[#38e8ff]">
-                      TP {fmtPosEntry(activeTpOrder.triggerPrice)}
+                      TP <SplitPrice value={fmtPosEntry(activeTpOrder.triggerPrice)} />
                     </span>
                   )}
                   {activeSlOrder && (
                     <span className="text-[10px] px-1.5 py-0.5 rounded-[2px] bg-[#ff6678]/12 text-[#ff6678]">
-                      SL {fmtPosEntry(activeSlOrder.triggerPrice)}
+                      SL <SplitPrice value={fmtPosEntry(activeSlOrder.triggerPrice)} />
                     </span>
                   )}
                   {!activeTpOrder && !activeSlOrder && !tpSlOpen && (
@@ -3052,7 +3363,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                             }`}
                           >
                             <span className="font-semibold">{ord.orderKind}</span>
-                            <span className="text-white">{fmtPosEntry(ord.triggerPrice)}</span>
+                            <span className="text-white">
+                              <SplitPrice value={fmtPosEntry(ord.triggerPrice)} />
+                            </span>
                             <button
                               type="button"
                               disabled={tpSlBusy}
@@ -3194,7 +3507,9 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between text-[#8a8f9e]">
               <span>Core Available</span>
-              <span className="text-white font-semibold">{fmtPanelUsd(availableUsdc)}</span>
+              <span className="text-white font-semibold">
+                <SplitPrice value={fmtPanelUsd(availableUsdc)} />
+              </span>
             </div>
             <div className="flex items-center justify-between text-[#8a8f9e]">
               <span>Margin Used</span>
@@ -3257,6 +3572,7 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
           />
         </>
       )}
+      <PnLCardModal target={pnlModalTarget} onClose={() => setPnlModalTarget(null)} />
     </div>
   );
 };

@@ -23,6 +23,7 @@ import {
   type RowFlashState,
 } from "./components/MarketsTerminal";
 import { DotMatrixIcon } from "./components/DotMatrixIcon";
+import { SplitPrice } from "./components/SplitPrice";
 import { ToastStack, type ToastItem, type ToastKind } from "./components/ToastStack";
 import { TokenTerminal } from "./components/TokenTerminal";
 import { api, type HealthResponse, type LaunchListItem, type WebSessionStatus } from "./lib/api";
@@ -1071,16 +1072,13 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={goHome}
-              className="flex items-center gap-1.5 cursor-pointer group select-none"
+              className="flex items-center cursor-pointer group select-none"
             >
               <img
-                src="/lightfun_logo.webp?v=2"
+                src="/lightfun_logo_text.webp"
                 alt="LightFun"
-                className="w-10 h-10 object-contain shrink-0 -ml-[5.75px] transition-transform duration-150 group-hover:scale-105"
+                className="h-[30px] w-auto object-contain shrink-0 transition-opacity duration-150 group-hover:opacity-90"
               />
-              <span className="font-sans text-[20px] font-bold tracking-[-0.03em] leading-none text-white">
-                LightFun
-              </span>
             </button>
 
             <nav className="flex items-center gap-1 text-[13.5px]">
@@ -1171,6 +1169,7 @@ export const App: React.FC = () => {
               onEnableTrading={handleEnableTrading}
               onSelectMarket={openCoreMarket}
               onSelectEvmToken={openEvmToken}
+              onSelectLaunch={openToken}
               onConnectWallet={handleConnectWallet}
               onOpenBridge={() => setBridgeOpen(true)}
               onToast={showToast}
@@ -1294,7 +1293,7 @@ export const App: React.FC = () => {
                   >
                     <span>{item.symbol}</span>
                     <strong className="text-[#d5d8e2] font-medium">
-                      {fmtUsd(item.price)}
+                      <SplitPrice value={fmtUsd(item.price)} />
                     </strong>
                     <span className={up ? "text-[#3cffb2]" : "text-[#ff6678]"}>
                       {up ? "+" : ""}

@@ -288,6 +288,31 @@ export interface LaunchListItem extends LaunchToken {
   livePerpTelemetry: LivePerpTelemetry | null;
 }
 
+export interface LaunchPortfolioPosition {
+  launchId: string;
+  symbol: string;
+  name: string;
+  mode: string;
+  realm: string;
+  evmTokenAddress: string;
+  balance: number;
+  priceUsdc: number;
+  marketCapUsdc: number;
+  valueUsdc: number;
+  avgEntryPriceUsdc: number;
+  costBasisUsdc: number;
+  boughtUsdc: number;
+  soldUsdc: number;
+  realizedPnlUsdc: number;
+  unrealizedPnlUsdc: number;
+  unrealizedPnlPct: number;
+  claimableRewardUsdc: number;
+  claimableRewardUnits: number;
+  rewardSymbol: string;
+  gradPct: number;
+  graduated: boolean;
+}
+
 export interface WalletOverviewResponse {
   address: string;
   lighterCore: {
@@ -319,6 +344,7 @@ export interface WalletOverviewResponse {
   totalClaimableUsdc: number;
   totalNetWorthUsdc: number;
   openOrdersCount: number;
+  positions?: LaunchPortfolioPosition[];
 }
 
 export const api = {

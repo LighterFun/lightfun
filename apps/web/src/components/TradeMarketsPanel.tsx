@@ -5,6 +5,7 @@ import { api, type EvmIndexedToken, type HealthResponse } from "../lib/api";
 import { fmtChange24h, fmtMarketPrice, fmtUsd } from "../lib/format";
 import { topicStream } from "../lib/stream";
 import { MarketAvatar } from "./MarketAvatar";
+import { SplitPrice } from "./SplitPrice";
 
 export type TradeSelectorTab = "PERP" | "SPOT" | "EVM";
 export type PerpCategoryFilter = "ALL" | "CRYPTO" | "EQUITIES" | "COMMODITIES" | "PRE_IPO" | "FOREX";
@@ -196,7 +197,7 @@ const MarketListRow = React.memo<MarketListRowProps>(
             <div
               className={`text-[12.5px] font-semibold transition-colors duration-200 ${priceColorClass}`}
             >
-              {fmtMarketPrice(row.price, row.priceDecimals)}
+              <SplitPrice value={fmtMarketPrice(row.price, row.priceDecimals)} />
             </div>
             <div
               className={`text-[10.5px] mt-0.5 ${
@@ -276,7 +277,7 @@ const MarketListRow = React.memo<MarketListRowProps>(
         <div
           className={`text-right font-mono font-semibold tabular-nums transition-colors duration-200 ${priceColorClass}`}
         >
-          {fmtMarketPrice(row.price, row.priceDecimals)}
+          <SplitPrice value={fmtMarketPrice(row.price, row.priceDecimals)} />
         </div>
 
         <div
@@ -808,7 +809,7 @@ const TradeMarketsPanelInner: React.FC<TradeMarketsPanelProps> = ({
 
                     <div className="text-right font-mono tabular-nums leading-tight whitespace-nowrap">
                       <div className="text-[12.5px] font-semibold text-white">
-                        {hasPrice ? fmtMarketPrice(tok.priceUsd!) : "—"}
+                        {hasPrice ? <SplitPrice value={fmtMarketPrice(tok.priceUsd!)} /> : "—"}
                       </div>
                       {hasPrice && tok.change24hPct !== 0 && (
                         <div

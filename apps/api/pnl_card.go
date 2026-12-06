@@ -1690,7 +1690,7 @@ func RenderCorePnLCardPNG(pos *CorePositionView, _ string, icon image.Image) ([]
 		return nil, fmt.Errorf("nil position")
 	}
 	isPerp := strings.EqualFold(pos.MarketKind, "PERP")
-	pnlUsd := pos.UnrealizedPnlUsd
+	pnlUsd := pos.UnrealizedPnlUsd + pos.RealizedPnlUsd
 
 	var (
 		sym       string

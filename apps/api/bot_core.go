@@ -337,34 +337,44 @@ func fmtPresetAmount(v float64) string {
 }
 
 func (b *Bot) resolveLaunchChartAvatar(ctx context.Context, d *LaunchDetail) image.Image {
+	var dbPath string
+	var emojis *EmojiPackManager
+	if b != nil {
+		dbPath = b.cfg.DBPath
+		emojis = b.emojis
+	}
+	return resolveLaunchAvatarImage(ctx, dbPath, emojis, d)
+}
+
+func resolveLaunchAvatarImage(ctx context.Context, dbPath string, emojis *EmojiPackManager, d *LaunchDetail) image.Image {
 	if d == nil {
 		return nil
 	}
-	if b != nil && b.emojis != nil {
+	if emojis != nil {
 		aCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		defer cancel()
 		if d.ImageURL != nil && strings.TrimSpace(*d.ImageURL) != "" {
 			rawURL := strings.TrimSpace(*d.ImageURL)
-			if strings.HasPrefix(rawURL, "/uploads/") {
+			if strings.HasPrefix(rawURL, "/uploads/") && dbPath != "" {
 				name := filepath.Base(strings.TrimPrefix(rawURL, "/uploads/"))
-				localPath := filepath.Join(filepath.Dir(b.cfg.DBPath), "uploads", name)
+				localPath := filepath.Join(filepath.Dir(dbPath), "uploads", name)
 				if rawBytes, err := os.ReadFile(localPath); err == nil && len(rawBytes) > 0 {
 					if img, _, decErr := image.Decode(bytes.NewReader(rawBytes)); decErr == nil && img != nil {
 						return normalizeAvatar256(img, false)
 					}
 				}
 			}
-			if img := b.emojis.fetchAndDecodeImage(aCtx, rawURL); img != nil {
+			if img := emojis.fetchAndDecodeImage(aCtx, rawURL); img != nil {
 				return normalizeAvatar256(img, false)
 			}
 		}
 		if d.PerpBacking != nil && strings.TrimSpace(d.PerpBacking.Symbol) != "" {
-			if img, _ := b.emojis.GetPerpAvatar(aCtx, d.PerpBacking.Symbol); img != nil {
+			if img, _ := emojis.GetPerpAvatar(aCtx, d.PerpBacking.Symbol); img != nil {
 				return img
 			}
 		}
 		if d.SpotRewards != nil && strings.TrimSpace(d.SpotRewards.RewardSymbol) != "" {
-			if img, _ := b.emojis.GetPerpAvatar(aCtx, d.SpotRewards.RewardSymbol); img != nil {
+			if img, _ := emojis.GetPerpAvatar(aCtx, d.SpotRewards.RewardSymbol); img != nil {
 				return img
 			}
 		}

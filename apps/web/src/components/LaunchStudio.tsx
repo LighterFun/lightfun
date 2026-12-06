@@ -21,6 +21,7 @@ import { DotMatrixIcon } from "./DotMatrixIcon";
 import { LaunchMarketCard } from "./LaunchMarketCard";
 import { MarketAvatar, preloadMarketAvatars } from "./MarketAvatar";
 import { LeverageScrubInput } from "./PerpSettingsModals";
+import { SplitPrice } from "./SplitPrice";
 
 interface LaunchStudioProps {
   open: boolean;
@@ -634,7 +635,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                             </span>
                           </span>
                           <span className="text-[13px] font-medium text-white text-left tabular-nums truncate">
-                            {fmtUsd(p.markPrice)}
+                            <SplitPrice value={fmtUsd(p.markPrice)} />
                           </span>
                           <span
                             className={`text-[12.5px] font-medium text-left tabular-nums ${
@@ -734,7 +735,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                               isSel ? "text-white" : "text-[#9ea3b4]"
                             }`}
                           >
-                            {opt.price}
+                            <SplitPrice value={opt.price} />
                           </span>
                         </button>
                       );

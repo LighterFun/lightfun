@@ -21,6 +21,7 @@ import {
   type ChartPositionLabel,
 } from "../lib/chartPositionPrimitive";
 import { fmtPanelUsd, fmtPctInt, fmtSubscriptPrice, fmtUsd } from "../lib/format";
+import { SplitPrice } from "./SplitPrice";
 
 type TokenTimeframe = "1s" | "1m" | "5m" | "15m" | "1h";
 type PerpTimeframe = "1m" | "5m" | "15m" | "1h" | "1d";
@@ -1020,25 +1021,25 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
                 <span className="text-[#7e8192]">
                   O{" "}
                   <span className={isUp ? "text-[#3cffb2]" : "text-[#ff6678]"}>
-                    {fmtVal(activeCandle.open)}
+                    <SplitPrice value={fmtVal(activeCandle.open)} />
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   H{" "}
                   <span className={isUp ? "text-[#3cffb2]" : "text-[#ff6678]"}>
-                    {fmtVal(activeCandle.high)}
+                    <SplitPrice value={fmtVal(activeCandle.high)} />
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   L{" "}
                   <span className={isUp ? "text-[#3cffb2]" : "text-[#ff6678]"}>
-                    {fmtVal(activeCandle.low)}
+                    <SplitPrice value={fmtVal(activeCandle.low)} />
                   </span>
                 </span>
                 <span className="text-[#7e8192]">
                   C{" "}
                   <span className={isUp ? "text-[#3cffb2]" : "text-[#ff6678]"}>
-                    {fmtVal(activeCandle.close)}
+                    <SplitPrice value={fmtVal(activeCandle.close)} />
                   </span>
                 </span>
               </div>
@@ -1069,7 +1070,11 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
               <div className="flex items-center gap-1.5">
                 <span className="text-[#7e8192]">Mark</span>
                 <span className="text-white font-medium">
-                  {effectiveMarkPrice > 0 ? formatPriceTick(effectiveMarkPrice) : "—"}
+                  {effectiveMarkPrice > 0 ? (
+                    <SplitPrice value={formatPriceTick(effectiveMarkPrice)} />
+                  ) : (
+                    "—"
+                  )}
                 </span>
               </div>
 
@@ -1082,7 +1087,11 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
                     />
                     <span className="text-[#7e8192]">Avg Entry</span>
                     <span className="text-[#45f3ff] font-medium">
-                      {perpEntryPrice > 0 ? formatPriceTick(perpEntryPrice) : "—"}
+                      {perpEntryPrice > 0 ? (
+                        <SplitPrice value={formatPriceTick(perpEntryPrice)} />
+                      ) : (
+                        "—"
+                      )}
                     </span>
                   </div>
 
@@ -1090,7 +1099,11 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
                     <span className="w-3 border-t border-[#ff6678]" aria-hidden="true" />
                     <span className="text-[#7e8192]">Est. Liq</span>
                     <span className="text-[#ff6678] font-medium">
-                      {perpLiqPrice > 0 ? formatPriceTick(perpLiqPrice) : "—"}
+                      {perpLiqPrice > 0 ? (
+                        <SplitPrice value={formatPriceTick(perpLiqPrice)} />
+                      ) : (
+                        "—"
+                      )}
                     </span>
                     {liqDistancePct !== null && (
                       <span className="text-[#ff8aa0]/85 text-[11px]">
