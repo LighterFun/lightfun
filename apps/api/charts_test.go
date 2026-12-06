@@ -358,3 +358,38 @@ func TestRenderUnifiedPnLCards(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderPnLBackgroundVariants(t *testing.T) {
+	outDir := os.Getenv("PNL_VARIANTS_DIR")
+	if outDir == "" {
+		t.Skip("PNL_VARIANTS_DIR not set")
+	}
+	_ = os.MkdirAll(outDir, 0o755)
+	litIcon := loadOptionalIcon("https://assets.lighter.xyz/fe/token/lit.png")
+
+	spec := PnLCardSpec{
+		Symbol:       "LIT",
+		BadgeText:    "LONG 5X",
+		BadgeColor:   color.RGBA{60, 255, 178, 255},
+		Icon:         litIcon,
+		PnlUsd:       49670,
+		AvgEntryText: "$2.1101",
+		InvestedUsd:  10000,
+		TotalUsd:     59670,
+		DeltaPct:     496.7,
+		HasDelta:     true,
+	}
+
+	for _, style := range []string{"oled_clean", "oled_swarm", "hybrid_soft"} {
+		bg := buildPnLCardBgVariant(style)
+		raw, err := renderUnifiedPnLCardWithBg(spec, bg)
+		if err != nil {
+			t.Fatalf("%s: %v", style, err)
+		}
+		outPath := filepath.Join(outDir, "pnl_variant_"+style+".png")
+		if err := os.WriteFile(outPath, raw, 0o644); err != nil {
+			t.Fatalf("%s write: %v", style, err)
+		}
+		t.Logf("%s saved to %s (%d bytes)", style, outPath, len(raw))
+	}
+}

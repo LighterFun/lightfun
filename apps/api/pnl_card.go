@@ -476,7 +476,7 @@ func drawPnLFireflies(dst *image.RGBA, foregroundPass bool) {
 // draw3DMetallicFlame renders LightFun's milled 3D metallic flame relief on the right side.
 // Both eyes are cleanly and symmetrically carved through the metallic body with matching
 // recessed inner chamfers — completely avoiding extrusion occlusion of the right eye.
-func draw3DMetallicFlame(dst *image.RGBA, bannerTex image.Image) {
+func draw3DMetallicFlame(dst *image.RGBA, bannerTex image.Image, oledDotFace bool) {
 	outerBase, eyeLBase, eyeRBase := buildLightFunFlamePolys(44)
 
 	// Positioned majestically on the right side like the Introducing LightFun frame
@@ -724,19 +724,30 @@ func draw3DMetallicFlame(dst *image.RGBA, bannerTex image.Image) {
 			baseCol := sampleGradient(faceStops, uFace)
 			rf, gf, bf := float64(baseCol.R), float64(baseCol.G), float64(baseCol.B)
 
-			// Subtle diagonal brushed metal anisotropy across the face
-			brush := math.Sin(float64(lx)*0.22+float64(ly)*0.16)*0.5 + 0.5
-			rf += brush * 3.0
-			gf += brush * 5.0
-			bf += brush * 5.5
+			// Subtle ultra-fine satin titanium sheen across the face (smooth, zero banding)
+			satSheen := (1.0 - math.Abs(uFace-0.42)*1.6)
+			if satSheen > 0 {
+				rf += satSheen * 4.0
+				gf += satSheen * 7.5
+				bf += satSheen * 8.0
+			}
 
-			// Blend subtle ASCII banner texture onto the muted face
+			// Blend subtle ASCII banner texture OR subtle OLED micro-dot grid onto the muted face
 			if faceTex != nil {
 				tc := faceTex.RGBAAt(lx, ly)
 				const texMix = 0.34
 				rf = lerpF(rf, float64(tc.R)*1.15, texMix)
 				gf = lerpF(gf, float64(tc.G)*1.20, texMix)
 				bf = lerpF(bf, float64(tc.B)*1.22, texMix)
+			} else if oledDotFace {
+				gx := (minX + lx) % 12
+				gy := (minY + ly) % 12
+				if gx >= 3 && gx < 7 && gy >= 3 && gy < 7 {
+					// Crisp subtle recessed OLED micro-dots across the titanium face (zero ASCII letters)
+					rf += 6.0
+					gf += 15.0
+					bf += 16.5
+				}
 			}
 
 			// True 3D metallic chamfer bevel on BOTH outer edge and BOTH eyes!
@@ -851,23 +862,300 @@ func getPnLBrandFlameIcon() *image.RGBA {
 	return pnlBrandLogo
 }
 
-// getPnLCardMasterBg renders and caches the full LightFun PNL card background
-// (ASCII texture + obsidian left veil + cyan ambient glow + pixel wave + 3D metallic mascot + fireflies).
-func getPnLCardMasterBg() *image.RGBA {
-	pnlMasterBgOnce.Do(func() {
-		bg := image.NewRGBA(image.Rect(0, 0, pnlCardW, pnlCardH))
-		night := color.RGBA{6, 9, 14, 255}
-		fillRect(bg, 0, 0, pnlCardW, pnlCardH, night)
+func quantizePnLLed(val float64) float64 {
+	if val < 0.05 {
+		return 0
+	}
+	if val < 0.16 {
+		return 0.12
+	}
+	if val < 0.34 {
+		return 0.28
+	}
+	if val < 0.56 {
+		return 0.52
+	}
+	if val < 0.78 {
+		return 0.78
+	}
+	return 1.0
+}
 
+// drawOLEDMatrixUpwardEmbers ports LightFun's home banner (LighterMatrixCanvas.tsx):
+// a crisp quantized OLED micro-dot grid energized by dense vertical pixel fireflies
+// shooting UPWARD with long fading trails (zero ASCII text clutter).
+func drawOLEDMatrixUpwardEmbers(dst *image.RGBA, emberCount int, intensity float64, addHeadGlow bool) {
+	const (
+		pitch   = 12
+		dotSize = 4
+	)
+	cols := (pnlCardW + pitch - 1) / pitch
+	rows := (pnlCardH + pitch - 1) / pitch
+	cellCount := rows * cols
+
+	energy := make([]float64, cellCount)
+	cyanAmt := make([]float64, cellCount)
+	mintAmt := make([]float64, cellCount)
+	for i := range energy {
+		energy[i] = 0.055
+	}
+
+	type headGlow struct {
+		x, y   float64
+		col    color.RGBA
+		bright float64
+	}
+	var glows []headGlow
+
+	invW := 1.0 / float64(pnlCardW)
+	invH := 1.0 / float64(pnlCardH)
+
+	for i := 0; i < emberCount; i++ {
+		fi := float64(i)
+		rX := pnlHash(fi*3.17 + 19.3)
+		rY := pnlHash(fi*7.31 + 41.7)
+		rTail := pnlHash(fi*13.7 + 73.1)
+		rPow := pnlHash(fi*23.9 + 101.3)
+
+		// Bias firefly stream across center-right and right, with gentle sparse trails left of center
+		var px float64
+		if i < emberCount*78/100 {
+			px = 0.34 + rX*0.65
+		} else {
+			px = 0.12 + rX*0.30
+		}
+		// Head position py (0.04..0.94); trailing tail drops BELOW py so motion rockets UPWARD!
+		py := 0.04 + rY*0.92
+		tail := 0.11 + rTail*0.24 // 83..265px long upward-velocity streaks
+
+		isCyan := i%4 != 0
+		isMint := i%5 == 0
+		halfW := 0.0085
+		if rPow > 0.75 {
+			halfW = 0.0115
+		}
+
+		cMin := maxInt(0, int(math.Floor(((px-halfW)*pnlCardW-3)/pitch)))
+		cMax := minInt(cols-1, int(math.Ceil(((px+halfW)*pnlCardW-3)/pitch)))
+		rMin := maxInt(0, int(math.Floor(((py-0.018)*pnlCardH-3)/pitch)))
+		rMax := minInt(rows-1, int(math.Ceil(((py+tail)*pnlCardH-3)/pitch)))
+
+		headStrength := (0.62 + rPow*0.42) * intensity
+		if addHeadGlow && px > 0.34 && rPow > 0.45 && !(px < 0.60 && py > 0.72) {
+			col := color.RGBA{69, 243, 255, 255}
+			if !isCyan {
+				col = color.RGBA{226, 248, 255, 255}
+			} else if isMint {
+				col = color.RGBA{60, 255, 178, 255}
+			}
+			glows = append(glows, headGlow{
+				x:      px * pnlCardW,
+				y:      py * pnlCardH,
+				col:    col,
+				bright: clamp01(headStrength * 0.24),
+			})
+		}
+
+		for r := rMin; r <= rMax; r++ {
+			yn := float64(r*pitch+4) * invH
+			dy := yn - py // dy == 0 at bright rising head, dy > 0 along trailing wake below
+			if dy < -0.018 || dy > tail {
+				continue
+			}
+			var yFall float64
+			if dy < 0 {
+				yFall = 1.0 + dy/0.018
+			} else {
+				yFall = math.Pow(1.0-dy/tail, 1.85)
+			}
+			rowBase := r * cols
+			for c := cMin; c <= cMax; c++ {
+				xn := float64(c*pitch+4) * invW
+				dx := math.Abs(xn - px)
+				if dx > halfW {
+					continue
+				}
+				xFall := 1.0 - dx/halfW
+				headBoost := 0.44
+				if dy < 0.028 {
+					headBoost = 0.96
+				}
+				val := xFall * yFall * headBoost * headStrength
+				idx := rowBase + c
+				if 0.055+val > energy[idx] {
+					energy[idx] = 0.055 + val
+				}
+				if isCyan {
+					cVal := yFall * (0.72 + 0.28*xFall)
+					if cVal > cyanAmt[idx] {
+						cyanAmt[idx] = cVal
+					}
+				}
+				if isMint {
+					mVal := yFall * 0.85
+					if mVal > mintAmt[idx] {
+						mintAmt[idx] = mVal
+					}
+				}
+			}
+		}
+	}
+
+	// Render subtle radial blooms behind brightest rising firefly heads first
+	for _, g := range glows {
+		drawRadialLight(dst, g.x, g.y, 18, 22, g.col, g.bright)
+	}
+
+	// Stamp quantized OLED LED dots onto canvas
+	for r := 0; r < rows; r++ {
+		y := r*pitch + 3
+		rowBase := r * cols
+		for c := 0; c < cols; c++ {
+			x := c*pitch + 3
+			idx := rowBase + c
+
+			// Keep left typography zone AND bottom Total+% readout crisp and unobstructed
+			textMask := 1.0
+			if float64(x) < pnlCardW*0.48 {
+				t := float64(x) / (pnlCardW * 0.48)
+				textMask = 0.16 + t*t*0.84
+			}
+			if float64(x) < 810 && float64(y) > 555 {
+				// Quiet pocket behind AVG Entry / Invested / Total + %
+				pocket := smoothstepF(560, 810, float64(x))
+				textMask = math.Min(textMask, 0.14+pocket*0.38)
+			}
+			q := quantizePnLLed(energy[idx] * textMask)
+			if q <= 0 {
+				continue
+			}
+
+			var col color.RGBA
+			if mintAmt[idx] > 0.34 && cyanAmt[idx] > 0.25 {
+				a := uint8(math.Round(clamp01(q*0.58) * 255))
+				col = color.RGBA{60, 255, 190, a}
+			} else if cyanAmt[idx] > 0.20 {
+				a := uint8(math.Round(clamp01(q*0.64) * 255))
+				col = color.RGBA{69, 243, 255, a}
+			} else {
+				a := uint8(math.Round(clamp01(q*0.34) * 255))
+				col = color.RGBA{214, 228, 246, a}
+			}
+			if col.A < 3 {
+				continue
+			}
+			fillRectAlpha(dst, x, y, x+dotSize, y+dotSize, col)
+		}
+	}
+}
+
+// drawForegroundRisingStreaks adds a curated handful of crisp upward firefly streaks
+// floating cleanly in the dark space around the 3D mascot (never over its metal face).
+func drawForegroundRisingStreaks(dst *image.RGBA, count int) {
+	type streak struct {
+		x, y   int
+		len    int
+		bright float64
+		col    color.RGBA
+	}
+	cyan := color.RGBA{72, 244, 255, 255}
+	mint := color.RGBA{60, 255, 186, 255}
+	ice := color.RGBA{228, 250, 255, 255}
+
+	all := []streak{
+		{x: 843, y: 111, len: 7, bright: 0.92, col: cyan},
+		{x: 759, y: 195, len: 6, bright: 0.72, col: ice},
+		{x: 783, y: 471, len: 8, bright: 0.84, col: mint},
+		{x: 819, y: 591, len: 7, bright: 0.76, col: cyan},
+		{x: 1263, y: 123, len: 8, bright: 0.90, col: cyan},
+		{x: 1311, y: 243, len: 6, bright: 0.74, col: ice},
+		{x: 1011, y: 51, len: 6, bright: 0.78, col: cyan},
+		{x: 1155, y: 87, len: 7, bright: 0.74, col: ice},
+		{x: 699, y: 315, len: 6, bright: 0.62, col: cyan},
+		{x: 627, y: 135, len: 5, bright: 0.54, col: cyan},
+		{x: 711, y: 75, len: 6, bright: 0.66, col: mint},
+		{x: 915, y: 39, len: 5, bright: 0.62, col: ice},
+		{x: 1215, y: 51, len: 6, bright: 0.68, col: mint},
+		{x: 663, y: 531, len: 6, bright: 0.56, col: cyan},
+	}
+	if count > len(all) {
+		count = len(all)
+	}
+	for i := 0; i < count; i++ {
+		s := all[i]
+		drawRadialLight(dst, float64(s.x+2), float64(s.y+2), 18, 22, s.col, s.bright*0.26)
+		for k := 0; k < s.len; k++ {
+			fade := math.Pow(1.0-float64(k)/float64(s.len), 1.75)
+			a := uint8(math.Round(clamp01(s.bright*fade) * 255))
+			if a < 8 {
+				continue
+			}
+			// Snap cleanly to the 12px OLED LED grid, trailing downward below rising head
+			ty := s.y + k*12
+			fillRectAlpha(dst, s.x, ty, s.x+4, ty+4, color.RGBA{s.col.R, s.col.G, s.col.B, a})
+		}
+	}
+}
+
+// buildPnLCardBgVariant builds one of the curated LightFun PNL backgrounds:
+//   - "oled_clean": Pure home-banner OLED LED grid + dense rising fireflies + smooth brushed-titanium 3D mascot (0% ASCII letters)
+//   - "oled_swarm": Intense upward firefly swarm + subtle OLED micro-dots on the 3D mascot face (0% ASCII letters)
+//   - "hybrid_soft": Whisper-quiet bottom-right ASCII sheen (80% less) + OLED rising fireflies + smooth titanium 3D mascot
+//   - "ascii" (legacy): Original video-style full ASCII banner background
+func buildPnLCardBgVariant(style string) *image.RGBA {
+	bg := image.NewRGBA(image.Rect(0, 0, pnlCardW, pnlCardH))
+	night := color.RGBA{6, 9, 14, 255}
+	fillRect(bg, 0, 0, pnlCardW, pnlCardH, night)
+
+	switch style {
+	case "oled_clean":
+		// Subtle cool cyan atmospheric horizon glow on bottom-right & behind mascot
+		drawRadialLight(bg, 1080, 445, 500, 430, color.RGBA{69, 243, 255, 255}, 0.125)
+		drawRadialLight(bg, 860, 730, 560, 210, color.RGBA{42, 220, 206, 255}, 0.085)
+		// Pure home-banner OLED LED matrix with 120 rising upward fireflies
+		drawOLEDMatrixUpwardEmbers(bg, 125, 1.05, true)
+		// Smooth dark brushed titanium 3D mascot (ZERO ASCII letters!)
+		draw3DMetallicFlame(bg, nil, false)
+		drawForegroundRisingStreaks(bg, 10)
+
+	case "oled_swarm":
+		// Deeper luminous bottom-up launch glow + intense rising firefly swarm
+		drawRadialLight(bg, 1075, 430, 520, 440, color.RGBA{69, 243, 255, 255}, 0.14)
+		drawRadialLight(bg, 820, 745, 620, 240, color.RGBA{60, 255, 195, 255}, 0.095)
+		drawOLEDMatrixUpwardEmbers(bg, 180, 1.22, true)
+		// 3D mascot with subtle OLED micro-dot texture on the brushed metal face (ZERO ASCII letters!)
+		draw3DMetallicFlame(bg, nil, true)
+		drawForegroundRisingStreaks(bg, 14)
+
+	case "hybrid_soft":
+		// Very faint atmospheric ASCII texture ONLY peeking softly at bottom-right (80% quieter)
+		tex := decodePnLBannerTexture()
+		if tex != nil {
+			drawCoverImage(bg, tex, 0.72, 0.24)
+			for y := 0; y < pnlCardH; y++ {
+				ny := float64(y) / float64(pnlCardH)
+				for x := 0; x < pnlCardW; x++ {
+					nx := float64(x) / float64(pnlCardW)
+					mask := 0.94 * (1.0 - smoothstepF(0.42, 0.98, nx)*smoothstepF(0.32, 0.95, ny))
+					if mask > 0.02 {
+						blendPixel(bg, x, y, color.RGBA{6, 9, 14, uint8(math.Round(mask * 255))})
+					}
+				}
+			}
+		}
+		drawRadialLight(bg, 1080, 440, 490, 420, color.RGBA{69, 243, 255, 255}, 0.12)
+		drawRadialLight(bg, 880, 730, 560, 200, color.RGBA{42, 212, 200, 255}, 0.08)
+		drawOLEDMatrixUpwardEmbers(bg, 130, 1.08, true)
+		draw3DMetallicFlame(bg, nil, false)
+		drawForegroundRisingStreaks(bg, 11)
+
+	default:
 		tex := decodePnLBannerTexture()
 		if tex != nil {
 			drawCoverImage(bg, tex, 0.72, 0.88)
 		}
-
-		// Smooth horizontal obsidian readability veil on the left half (clean dark stage behind numbers)
 		for y := 0; y < pnlCardH; y++ {
 			ny := float64(y) / float64(pnlCardH)
-			// Subtle top/bottom vignette
 			vEdge := 0.14 * (1.0 - math.Sin(ny*math.Pi))
 			for x := 0; x < pnlCardW; x++ {
 				nx := float64(x) / float64(pnlCardW)
@@ -878,24 +1166,20 @@ func getPnLCardMasterBg() *image.RGBA {
 				}
 			}
 		}
-
-		// Subtle cyan ambient glow behind the right-side 3D mascot
 		drawRadialLight(bg, 1075, 425, 460, 400, color.RGBA{69, 243, 255, 255}, 0.115)
 		drawRadialLight(bg, 940, 715, 520, 190, color.RGBA{42, 212, 200, 255}, 0.075)
-
-		// Perspective cyan pixel wave across bottom-right floor
 		drawPnLPixelWeave(bg)
-
-		// Background field of glowing fireflies ("светлячки")
 		drawPnLFireflies(bg, false)
-
-		// Muted 3D milled metallic LightFun mascot (symmetrical sharp eyes + metallic bevel rim)
-		draw3DMetallicFlame(bg, tex)
-
-		// Subtle foreground firefly accents framing the 3D mascot
+		draw3DMetallicFlame(bg, tex, false)
 		drawPnLFireflies(bg, true)
+	}
+	return bg
+}
 
-		pnlMasterBg = bg
+// getPnLCardMasterBg renders and caches the active LightFun PNL card background.
+func getPnLCardMasterBg() *image.RGBA {
+	pnlMasterBgOnce.Do(func() {
+		pnlMasterBg = buildPnLCardBgVariant("oled_clean")
 	})
 	return pnlMasterBg
 }
@@ -1172,9 +1456,12 @@ func fmtPnLDeltaPct(pct float64) string {
 }
 
 // RenderUnifiedPnLCardPNG renders the canonical LightFun 1360x758 shareable PNL card
-// (Chainzy-style clean layout + LightFun ASCII/fireflies + 3D milled metallic mascot).
+// (Chainzy-style clean layout + LightFun OLED/fireflies + 3D milled metallic mascot).
 func RenderUnifiedPnLCardPNG(spec PnLCardSpec) ([]byte, error) {
-	master := getPnLCardMasterBg()
+	return renderUnifiedPnLCardWithBg(spec, getPnLCardMasterBg())
+}
+
+func renderUnifiedPnLCardWithBg(spec PnLCardSpec, master *image.RGBA) ([]byte, error) {
 	img := image.NewRGBA(image.Rect(0, 0, pnlCardW, pnlCardH))
 	draw.Draw(img, img.Bounds(), master, image.Point{}, draw.Src)
 
@@ -1195,7 +1482,7 @@ func RenderUnifiedPnLCardPNG(spec PnLCardSpec) ([]byte, error) {
 		drawTextTrackedMidY(img, leftX, brandMidY, "LightFun", 42, weightBold, -1.4, whiteCol)
 	}
 
-	// 2. Asset Row: [Avatar] [SYMBOL] [Optional Badge] — all cleanly aligned on one row!
+	// 2. Asset Row: [Avatar] [SYMBOL] [Inline Tag] — same display scale, zero container box!
 	const (
 		assetMidY  = 230
 		avatarSize = 86
@@ -1206,36 +1493,35 @@ func RenderUnifiedPnLCardPNG(spec PnLCardSpec) ([]byte, error) {
 	if sym == "" {
 		sym = "TOKEN"
 	}
+	badge := strings.TrimSpace(spec.BadgeText)
 	symX := leftX + avatarSize + 22
 	symSize := 76
 	symTrack := -2.2
-	maxSymW := 520
-	if spec.BadgeText != "" {
-		maxSymW = 365
-	}
-	for symSize > 44 && measureTextTrackedPx(sym, symSize, weightBold, symTrack) > maxSymW {
+	tagSize := 38
+	tagTrack := -0.4
+	tagGap := 20
+	const maxAssetRowW = 640
+	for symSize > 44 {
+		w := measureTextTrackedPx(sym, symSize, weightBold, symTrack)
+		if badge != "" {
+			w += tagGap + measureTextTrackedPx(badge, tagSize, weightBold, tagTrack)
+		}
+		if w <= maxAssetRowW {
+			break
+		}
 		symSize -= 4
+		symTrack = -float64(symSize) * 0.029
+		tagSize = maxInt(26, symSize/2)
+		tagGap = maxInt(14, symSize*26/100)
 	}
 	symEndX := drawTextTrackedMidY(img, symX, assetMidY, sym, symSize, weightBold, symTrack, whiteCol)
 
-	if badge := strings.TrimSpace(spec.BadgeText); badge != "" {
+	if badge != "" {
 		bc := spec.BadgeColor
 		if bc.A == 0 {
 			bc = colCyan
 		}
-		const (
-			badgeFontSize = 26
-			badgePadX     = 18
-			badgeH        = 46
-		)
-		bw := measureTextTrackedPx(badge, badgeFontSize, weightBold, 0.2) + badgePadX*2
-		bx0 := symEndX + 20
-		by0 := assetMidY - badgeH/2
-		bx1 := bx0 + bw
-		by1 := by0 + badgeH
-		fillRoundedRect(img, bx0, by0, bx1, by1, 10, color.RGBA{bc.R, bc.G, bc.B, 34})
-		strokeRoundedRect(img, bx0, by0, bx1, by1, 10, color.RGBA{bc.R, bc.G, bc.B, 96})
-		drawTextCenterInBox(img, bx0, by0, bx1, by1, badge, badgeFontSize, weightBold, bc)
+		drawTextTrackedMidY(img, symEndX+tagGap, assetMidY, badge, tagSize, weightBold, tagTrack, bc)
 	}
 
 	// 3. Giant Hero PNL Dollar Amount (Chainzy rhythm: medium sign + huge bold USD value)
