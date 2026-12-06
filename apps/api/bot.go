@@ -44,6 +44,7 @@ type userSession struct {
 	LaunchID  string
 	Extra     string
 	PromptMsg int64
+	CardMsg   int64
 	ExpiresAt time.Time
 	Draft     *launchDraft
 }
@@ -1128,7 +1129,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		pID, _ := b.tg.sendRich(ctx, chatID,
 			"Enter USDC amount to buy (e.g. <code>350</code>):",
 			nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-		b.setSession(u.TelegramID, &userSession{Kind: inCustomBuy, LaunchID: parts[1], PromptMsg: pID})
+		b.setSession(u.TelegramID, &userSession{Kind: inCustomBuy, LaunchID: parts[1], PromptMsg: pID, CardMsg: msgID})
 
 	case "xs":
 		if len(parts) < 2 {
@@ -1138,7 +1139,7 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		pID, _ := b.tg.sendRich(ctx, chatID,
 			"Enter sell percentage (1–100, e.g. <code>40</code>):",
 			nil, [][]tgButton{{{Text: "Cancel", Style: "danger", CallbackData: "del"}}}, nil, "")
-		b.setSession(u.TelegramID, &userSession{Kind: inCustomSellPct, LaunchID: parts[1], PromptMsg: pID})
+		b.setSession(u.TelegramID, &userSession{Kind: inCustomSellPct, LaunchID: parts[1], PromptMsg: pID, CardMsg: msgID})
 
 	case "pc":
 		if len(parts) < 2 {

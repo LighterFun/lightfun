@@ -1160,6 +1160,7 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 				Kind:      inCoreCustomOrder,
 				Extra:     fmt.Sprintf("%d:P:%s:%d:%s", mid, side, lev, tf),
 				PromptMsg: pID,
+				CardMsg:   msgID,
 			})
 			return
 		}
@@ -1191,6 +1192,7 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 					Kind:      inCoreCustomOrder,
 					Extra:     fmt.Sprintf("%d:S:BUY:1:%s", mid, tf),
 					PromptMsg: pID,
+					CardMsg:   msgID,
 				})
 				return
 			}
@@ -1211,6 +1213,7 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 				Kind:      inCoreCustomSell,
 				Extra:     fmt.Sprintf("%d:S:%s", mid, tf),
 				PromptMsg: pID,
+				CardMsg:   msgID,
 			})
 			return
 		}
@@ -1358,8 +1361,8 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 		}
 		b.tg.answerCallback(ctx, cb.ID, "Closed "+rec.Symbol+" position", false)
 		lev, posSide, pnlUsd, pnlPct := resolvePerpCloseMeta(prePos, rec, 100)
-		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, mid, tf, "", false, true)
 		b.sendTradeConfirmation(ctx, chatID, formatPerpCloseConfirm(100, rec.Symbol, lev, posSide, rec.Price, pnlUsd, pnlPct))
+		b.refreshCoreCardAfterTrade(ctx, chatID, msgID, u, w, mid, tf)
 
 	case "cw": // Switch wallet right inside Perp/Spot card: cw:<walletID>:<P|S>:<mid>:<tf>
 		if len(parts) < 5 {
@@ -1455,6 +1458,7 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			Kind:      inCoreCustomOrder,
 			Extra:     strings.Join(parts[1:6], ":"),
 			PromptMsg: pID,
+			CardMsg:   msgID,
 		})
 
 	case "cc": // Legacy close/sell: cc:<mid>:<P|S>:<pct>:<tf>
@@ -1478,13 +1482,13 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Closed %.0f%% %s", pct, rec.Symbol), false)
-		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, mid, tf, "", false, true)
 		if kind == "PERP" {
 			lev, posSide, pnlUsd, pnlPct := resolvePerpCloseMeta(prePos, rec, pct)
 			b.sendTradeConfirmation(ctx, chatID, formatPerpCloseConfirm(pct, rec.Symbol, lev, posSide, rec.Price, pnlUsd, pnlPct))
 		} else {
 			b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("SELL", rec.Symbol, rec.NotionalUsd))
 		}
+		b.refreshCoreCardAfterTrade(ctx, chatID, msgID, u, w, mid, tf)
 
 	case "ccx": // Legacy custom close %: ccx:<mid>:<P|S>:<tf>
 		if len(parts) < 4 {
@@ -1498,6 +1502,7 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			Kind:      inCoreCustomSell,
 			Extra:     strings.Join(parts[1:4], ":"),
 			PromptMsg: pID,
+			CardMsg:   msgID,
 		})
 
 	case "brd": // Cross-chain deposit intent: brd or brd:<chainID>[:<walletID>[:<P|S>]]
@@ -1586,10 +1591,19 @@ func (b *Bot) execCorePerpOrderAndRender(ctx context.Context, cbID string, chatI
 		return
 	}
 	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("%s %s %dx ($%.0f)", rec.Side, rec.Symbol, lev, marginUsd), false)
-	if msgID > 0 {
-		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, p.MarketID, tf, "", false, true)
-	}
 	b.sendTradeConfirmation(ctx, chatID, formatPerpOpenConfirm(marginUsd, rec.Symbol, lev, rec.Side, rec.Price))
+	b.refreshCoreCardAfterTrade(ctx, chatID, msgID, u, w, p.MarketID, tf)
+}
+
+// refreshCoreCardAfterTrade waits briefly for Lighter Core to reflect the filled position/balance
+// in /api/v1/account, invalidates cache, and edits the card message in place without a duplicate message.
+func (b *Bot) refreshCoreCardAfterTrade(ctx context.Context, chatID, cardMsgID int64, u *TgUser, w *TgWallet, marketID int, tf string) {
+	if cardMsgID <= 0 || w == nil {
+		return
+	}
+	time.Sleep(450 * time.Millisecond)
+	b.lighter.InvalidateCoreAccountCache(w.Address)
+	b.renderCoreCardDirect(ctx, chatID, cardMsgID, u, w, marketID, tf, "", false, true)
 }
 
 func resolvePerpCloseMeta(prePos *CorePositionView, rec *CoreOrderRecord, pct float64) (lev int, posSide string, pnlUsd, pnlPct float64) {
@@ -1645,14 +1659,12 @@ func (b *Bot) execCoreSpotBuyAndRender(ctx context.Context, cbID string, chatID,
 		return
 	}
 	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("Bought %s %s", fmtQty(rec.SizeBase), s.BaseSymbol), false)
-	if msgID > 0 {
-		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, s.MarketID, tf, "", false, true)
-	}
 	usdAmt := rec.NotionalUsd
 	if usdAmt <= 0 {
 		usdAmt = amountUsd
 	}
 	b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("BUY", s.BaseSymbol, usdAmt))
+	b.refreshCoreCardAfterTrade(ctx, chatID, msgID, u, w, s.MarketID, tf)
 }
 
 func (b *Bot) execCoreSpotSellPctAndRender(ctx context.Context, cbID string, chatID, msgID int64, u *TgUser, w *TgWallet, marketID int, pct float64, tf string) {
@@ -1672,8 +1684,6 @@ func (b *Bot) execCoreSpotSellPctAndRender(ctx context.Context, cbID string, cha
 		return
 	}
 	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("Sold %.0f%% %s", pct, s.BaseSymbol), false)
-	if msgID > 0 {
-		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, s.MarketID, tf, "", false, true)
-	}
 	b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("SELL", s.BaseSymbol, rec.NotionalUsd))
+	b.refreshCoreCardAfterTrade(ctx, chatID, msgID, u, w, s.MarketID, tf)
 }

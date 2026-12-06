@@ -28,7 +28,7 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 			_, _ = b.tg.sendRich(ctx, chatID, "Enter a positive USDC amount.", nil, nil, nil, "")
 			return
 		}
-		b.execBuyAndRender(ctx, "", chatID, 0, u, w, sess.LaunchID, amt)
+		b.execBuyAndRender(ctx, "", chatID, sess.CardMsg, u, w, sess.LaunchID, amt)
 
 	case inCustomSellPct:
 		pct, err := parsePositiveNum(text)
@@ -36,7 +36,7 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 			_, _ = b.tg.sendRich(ctx, chatID, "Enter a percentage between 1 and 100.", nil, nil, nil, "")
 			return
 		}
-		b.execSellPctAndRender(ctx, "", chatID, 0, u, w, sess.LaunchID, pct)
+		b.execSellPctAndRender(ctx, "", chatID, sess.CardMsg, u, w, sess.LaunchID, pct)
 
 	case inCustomBridge:
 		amt, err := parsePositiveNum(text)
@@ -451,6 +451,7 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 			}
 			b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm(rec.Side, rec.Symbol, usdAmt))
 		}
+		b.refreshCoreCardAfterTrade(ctx, chatID, sess.CardMsg, u, w, mid, tf)
 
 	case inCoreCustomSell:
 		pct, err := parsePositiveNum(text)
@@ -483,6 +484,7 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 		} else {
 			b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("SELL", rec.Symbol, rec.NotionalUsd))
 		}
+		b.refreshCoreCardAfterTrade(ctx, chatID, sess.CardMsg, u, w, mid, tf)
 
 	case inCoreRouteCustom:
 		amt, err := parsePositiveNum(text)
