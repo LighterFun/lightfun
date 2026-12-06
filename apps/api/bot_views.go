@@ -1294,8 +1294,19 @@ func (b *Bot) renderPortfolio(ctx context.Context, u *TgUser, w *TgWallet, page 
 		wg.Add(1)
 		go func(idx int, addr string) {
 			defer wg.Done()
-			ov, _ := b.eng.GetWalletOverview(ctx, addr)
-			cp, _ := b.eng.GetCorePortfolio(ctx, addr)
+			var ov *WalletOverview
+			var cp *CorePortfolio
+			var inner sync.WaitGroup
+			inner.Add(2)
+			go func() {
+				defer inner.Done()
+				ov, _ = b.eng.GetWalletOverview(ctx, addr)
+			}()
+			go func() {
+				defer inner.Done()
+				cp, _ = b.eng.GetCorePortfolio(ctx, addr)
+			}()
+			inner.Wait()
 			bundles[idx] = walletBundle{ov: ov, core: cp}
 		}(i, wl.Address)
 	}

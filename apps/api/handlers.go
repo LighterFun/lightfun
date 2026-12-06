@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -52,6 +51,29 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		_, _ = w.Write(data)
 	})
 
+	mux.HandleFunc("GET /api/avatars/bundle", func(w http.ResponseWriter, r *http.Request) {
+		if emojis == nil {
+			writeErr(w, http.StatusNotFound, "avatars unavailable")
+			return
+		}
+		raw, etag := emojis.GetWebAvatarBundle()
+		if len(raw) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"items": map[string]string{}, "count": 0})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=3600, stale-while-revalidate=86400")
+		if etag != "" {
+			w.Header().Set("ETag", etag)
+			if strings.TrimSpace(r.Header.Get("If-None-Match")) == etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	})
+
 	mux.HandleFunc("GET /api/avatars/{kind}/{symbol}", func(w http.ResponseWriter, r *http.Request) {
 		if emojis == nil {
 			writeErr(w, http.StatusNotFound, "avatars unavailable")
@@ -94,7 +116,7 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		if kind != "SPOT" {
 			kind = "PERP"
 		}
-		pos := eng.GetCorePositionForMarket(r.Context(), addr, mid, kind)
+		pos := eng.GetCorePositionForMarketFast(r.Context(), addr, mid, kind)
 		if pos == nil || pos.SizeBase <= 1e-10 {
 			writeErr(w, http.StatusNotFound, "position not found")
 			return
@@ -130,17 +152,13 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 
 		var icon image.Image
 		if emojis != nil {
-			aCtx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+			aCtx, cancel := context.WithTimeout(r.Context(), 1200*time.Millisecond)
 			defer cancel()
 			if kind == "SPOT" {
 				base := strings.SplitN(pos.Symbol, "/", 2)[0]
-				if pngRaw, aErr := emojis.GetAvatarPNG(aCtx, "spot", base); aErr == nil && len(pngRaw) > 0 {
-					icon, _, _ = image.Decode(bytes.NewReader(pngRaw))
-				}
+				icon = emojis.GetCachedAvatarImage(aCtx, "spot", base)
 			} else {
-				if pngRaw, aErr := emojis.GetAvatarPNG(aCtx, "perp", pos.Symbol); aErr == nil && len(pngRaw) > 0 {
-					icon, _, _ = image.Decode(bytes.NewReader(pngRaw))
-				}
+				icon = emojis.GetCachedAvatarImage(aCtx, "perp", pos.Symbol)
 			}
 		}
 
@@ -260,11 +278,47 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 		writeJSON(w, http.StatusOK, eng.GetEvmPublicConfig(r.Context()))
 	})
 
+	var (
+		marketsSnapMu  sync.RWMutex
+		marketsSnapRaw []byte
+		marketsSnapAt  time.Time
+	)
 	mux.HandleFunc("GET /api/markets", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		typ := q.Get("type")
 		cat := q.Get("category")
 		search := strings.ToLower(strings.TrimSpace(q.Get("search")))
+
+		// Fast path: serve pre-serialized full markets snapshot straight from RAM (<0.5ms)
+		if typ == "" && (cat == "" || cat == "ALL") && search == "" {
+			marketsSnapMu.RLock()
+			cachedRaw := marketsSnapRaw
+			fresh := len(cachedRaw) > 0 && time.Since(marketsSnapAt) < 1200*time.Millisecond
+			marketsSnapMu.RUnlock()
+			if fresh {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "public, max-age=1, stale-while-revalidate=5")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(cachedRaw)
+				return
+			}
+			payload := map[string]any{
+				"status": lighter.Status(),
+				"perps":  lighter.GetPerps(),
+				"spots":  lighter.GetSpots(),
+			}
+			if raw, err := json.Marshal(payload); err == nil {
+				marketsSnapMu.Lock()
+				marketsSnapRaw = raw
+				marketsSnapAt = time.Now()
+				marketsSnapMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "public, max-age=1, stale-while-revalidate=5")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(raw)
+				return
+			}
+		}
 
 		perps := lighter.GetPerps()
 		spots := lighter.GetSpots()
@@ -1222,8 +1276,15 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
 			if clean != "." && clean != "" {
 				if st, err := os.Stat(filepath.Join(cfg.WebDistDir, clean)); err == nil && !st.IsDir() {
+					lowerPath := strings.ToLower(r.URL.Path)
 					if strings.HasPrefix(r.URL.Path, "/assets/") || strings.HasPrefix(r.URL.Path, "/fonts/") {
 						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					} else if strings.HasPrefix(r.URL.Path, "/tokens/") ||
+						strings.HasSuffix(lowerPath, ".webp") ||
+						strings.HasSuffix(lowerPath, ".png") ||
+						strings.HasSuffix(lowerPath, ".ico") ||
+						strings.HasSuffix(lowerPath, ".svg") {
+						w.Header().Set("Cache-Control", "public, max-age=604800, stale-while-revalidate=86400")
 					}
 					fs.ServeHTTP(w, r)
 					return
@@ -1270,7 +1331,10 @@ func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 }
 
 func shouldSkipGzip(path string) bool {
-	if strings.HasPrefix(path, "/api/stream") || strings.HasPrefix(path, "/api/avatars/") {
+	if strings.HasPrefix(path, "/api/stream") ||
+		strings.HasPrefix(path, "/api/avatars/") && path != "/api/avatars/bundle" ||
+		strings.HasPrefix(path, "/api/pnl-card/") ||
+		strings.HasPrefix(path, "/uploads/") {
 		return true
 	}
 	lower := strings.ToLower(path)

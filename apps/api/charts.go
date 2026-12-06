@@ -722,7 +722,9 @@ func renderUnifiedCandlesChart(opts chartRenderOpts) ([]byte, error) {
 	drawTextMidY(img, padL, botLabelY, "@LightFun_Bot", 16, weightMedium, colMuted)
 
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	buf.Grow(160 * 1024)
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

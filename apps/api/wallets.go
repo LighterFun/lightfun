@@ -104,6 +104,7 @@ type TgUser struct {
 	AlertsNewLaunches bool              `json:"alertsNewLaunches"`
 	AlertsRewards     bool              `json:"alertsRewards"`
 	HasVaultPin       bool              `json:"hasVaultPin"`
+	DmOnboarded       bool              `json:"dmOnboarded"`
 	CreatedAt         int64             `json:"createdAt"`
 	UpdatedAt         int64             `json:"updatedAt"`
 }
@@ -337,14 +338,14 @@ func (e *Engine) ClaimTgUserDMOnboarding(telegramID int64) (bool, error) {
 
 func (e *Engine) GetTgUser(telegramID int64) (*TgUser, error) {
 	var u TgUser
-	var turbo, aLaunch, aRew int
+	var turbo, aLaunch, aRew, dmOnboard int
 	var buyJ, sellJ, tsJ, pinHash string
 	err := e.db.QueryRow(`SELECT telegram_id, username, first_name, active_wallet_id, slippage_bps,
 		turbo_mode, buy_presets_json, sell_presets_json, COALESCE(trade_settings_json, ''),
-		alerts_new_launches, alerts_rewards, COALESCE(vault_pin_hash, ''), created_at, updated_at
+		alerts_new_launches, alerts_rewards, COALESCE(vault_pin_hash, ''), COALESCE(dm_onboarded, 0), created_at, updated_at
 		FROM tg_users WHERE telegram_id=? LIMIT 1`, telegramID).Scan(
 		&u.TelegramID, &u.Username, &u.FirstName, &u.ActiveWalletID, &u.SlippageBps,
-		&turbo, &buyJ, &sellJ, &tsJ, &aLaunch, &aRew, &pinHash, &u.CreatedAt, &u.UpdatedAt,
+		&turbo, &buyJ, &sellJ, &tsJ, &aLaunch, &aRew, &pinHash, &dmOnboard, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -353,6 +354,7 @@ func (e *Engine) GetTgUser(telegramID int64) (*TgUser, error) {
 		return nil, err
 	}
 	u.HasVaultPin = strings.TrimSpace(pinHash) != ""
+	u.DmOnboarded = dmOnboard != 0
 	u.TurboMode = true // Always 1-tap execution
 	u.AlertsNewLaunches = aLaunch != 0
 	u.AlertsRewards = aRew != 0

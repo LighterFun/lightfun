@@ -13,7 +13,11 @@ import { IgnitionBanner } from "./components/IgnitionBanner";
 import { LaunchStudio } from "./components/LaunchStudio";
 import type { MatrixPulseSignal } from "./components/LighterMatrixCanvas";
 import { LiveTradeStrip, type TapeEntry } from "./components/LiveTradeStrip";
-import { preloadMarketAvatars, type MarketAvatarDescriptor } from "./components/MarketAvatar";
+import {
+  hydrateWebAvatarBundle,
+  preloadMarketAvatars,
+  type MarketAvatarDescriptor,
+} from "./components/MarketAvatar";
 import {
   MarketsTerminal,
   type GradFilter,
@@ -50,6 +54,43 @@ const BAR_CONTAINER = "w-full px-3";
 const PINNED_FOOTER_SYMBOLS = ["LIT", "BTC", "ETH"] as const;
 const DEFAULT_TRADE_SYMBOL = "BTC";
 const DEFAULT_TRADE_MARKET_ID = 1;
+const MARKETS_SNAP_KEY = "lf_markets_snap_v1";
+const MARKETS_SNAP_MAX_AGE_MS = 10 * 60 * 1000;
+
+// Kick off synchronous localStorage hydration + single ETag fetch for ALL 227+ market avatars immediately on boot
+void hydrateWebAvatarBundle();
+
+function loadCachedMarketsSnap(): { perps: LighterPerpMarket[]; spots: LighterSpotMarket[] } {
+  try {
+    const raw = localStorage.getItem(MARKETS_SNAP_KEY);
+    if (!raw) return { perps: [], spots: [] };
+    const parsed = JSON.parse(raw) as {
+      ts?: number;
+      perps?: LighterPerpMarket[];
+      spots?: LighterSpotMarket[];
+    };
+    if (
+      parsed &&
+      typeof parsed.ts === "number" &&
+      Date.now() - parsed.ts < MARKETS_SNAP_MAX_AGE_MS &&
+      Array.isArray(parsed.perps) &&
+      Array.isArray(parsed.spots)
+    ) {
+      return { perps: parsed.perps, spots: parsed.spots };
+    }
+  } catch {
+    // ignore corrupt snapshot
+  }
+  return { perps: [], spots: [] };
+}
+
+function saveCachedMarketsSnap(perps: LighterPerpMarket[], spots: LighterSpotMarket[]): void {
+  try {
+    localStorage.setItem(MARKETS_SNAP_KEY, JSON.stringify({ ts: Date.now(), perps, spots }));
+  } catch {
+    // ignore quota errors
+  }
+}
 
 function parseTokenRouteFromPathname(pathname: string): string | null {
   const seg = pathname.replace(/^\/+|\/+$/g, "");
@@ -157,16 +198,16 @@ export const App: React.FC = () => {
     typeof window !== "undefined" && !initialEvmRoute
       ? parseCoreMarketRoute(window.location.pathname, window.location.search)
       : null;
+  const initialView: View = initialRouteParam
+    ? "TOKEN"
+    : initialEvmRoute
+      ? "EVM_TERMINAL"
+      : initialCoreRoute
+        ? "CORE_TERMINAL"
+        : "MARKETS";
+  const initialMarketsSnap = useMemo(() => loadCachedMarketsSnap(), []);
 
-  const [view, setView] = useState<View>(
-    initialRouteParam
-      ? "TOKEN"
-      : initialEvmRoute
-        ? "EVM_TERMINAL"
-        : initialCoreRoute
-          ? "CORE_TERMINAL"
-          : "MARKETS",
-  );
+  const [view, setView] = useState<View>(initialView);
   const [selectedEvmAddress, setSelectedEvmAddress] = useState<string | null>(initialEvmRoute);
   const [routeTokenParam, setRouteTokenParam] = useState<string | null>(initialRouteParam);
   const [routeCoreParam, setRouteCoreParam] = useState<ParsedCoreRoute | null>(
@@ -175,11 +216,26 @@ export const App: React.FC = () => {
   const [selectedCoreMarket, setSelectedCoreMarket] = useState<{
     marketId: number;
     kind: "PERP" | "SPOT";
-  } | null>(
-    initialCoreRoute && initialCoreRoute.marketId !== undefined
-      ? { marketId: initialCoreRoute.marketId, kind: initialCoreRoute.kind }
-      : null,
-  );
+  } | null>(() => {
+    if (!initialCoreRoute) return null;
+    if (initialCoreRoute.marketId !== undefined) {
+      return { marketId: initialCoreRoute.marketId, kind: initialCoreRoute.kind };
+    }
+    if (initialCoreRoute.kind === "SPOT") {
+      const s = initialMarketsSnap.spots.find(
+        (x) =>
+          x.baseSymbol.toUpperCase() === initialCoreRoute.symbol ||
+          x.symbol.toUpperCase() === initialCoreRoute.symbol,
+      );
+      if (s) return { marketId: s.marketId, kind: "SPOT" };
+    } else {
+      const p = initialMarketsSnap.perps.find(
+        (x) => x.symbol.toUpperCase() === initialCoreRoute.symbol,
+      );
+      if (p) return { marketId: p.marketId, kind: "PERP" };
+    }
+    return null;
+  });
   const [bridgeOpen, setBridgeOpen] = useState(false);
   const [launchOpen, setLaunchOpen] = useState(false);
   const [walletModalOpen, setWalletModalOpen] = useState(false);
@@ -197,8 +253,8 @@ export const App: React.FC = () => {
   const [authorizingSession, setAuthorizingSession] = useState(false);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [perps, setPerps] = useState<LighterPerpMarket[]>([]);
-  const [spots, setSpots] = useState<LighterSpotMarket[]>([]);
+  const [perps, setPerps] = useState<LighterPerpMarket[]>(initialMarketsSnap.perps);
+  const [spots, setSpots] = useState<LighterSpotMarket[]>(initialMarketsSnap.spots);
   const [launches, setLaunches] = useState<LaunchListItem[]>([]);
   const [priceChanges, setPriceChanges] = useState<Record<string, number>>({});
   const [tape, setTape] = useState<TapeEntry[]>([]);
@@ -371,8 +427,9 @@ export const App: React.FC = () => {
       .then((m) => {
         setPerps(m.perps);
         setSpots(m.spots);
+        saveCachedMarketsSnap(m.perps, m.spots);
 
-        // Warm browser HTTP + decoded memory caches for all market avatars (top volume + all spot first)
+        // Ensure any markets missing from the single 56x56 bundle still preload cleanly
         const sortedPerps = [...m.perps].sort((a, b) => b.dailyQuoteVolume - a.dailyQuoteVolume);
         const sortedSpots = [...m.spots].sort((a, b) => b.dailyQuoteVolume - a.dailyQuoteVolume);
         const spotAvatars: MarketAvatarDescriptor[] = sortedSpots.map((s) => ({
@@ -392,10 +449,11 @@ export const App: React.FC = () => {
           preloadMarketAvatars(perpAvatars.slice(48), false);
         }
 
-        // Pre-warm candles for flagship market + order books for top 6 volume markets
+        // Pre-warm candles for top 3 volume markets + order books for top 6 volume markets
         if (sortedPerps.length > 0) {
-          const topId = sortedPerps[0].marketId;
-          prefetchMarketCandles(topId, "15m", 500);
+          for (const p of sortedPerps.slice(0, 3)) {
+            prefetchMarketCandles(p.marketId, "15m", 500);
+          }
           for (const p of sortedPerps.slice(0, 6)) {
             prefetchMarketDetail(p.marketId);
           }
@@ -407,7 +465,13 @@ export const App: React.FC = () => {
       .listLaunches()
       .then((l) => {
         setLaunches(l.items);
-        void hydrateDetails(l.items);
+        if (l.items.length > 0) {
+          if (initialView === "MARKETS") {
+            void hydrateDetails(l.items);
+          } else {
+            window.setTimeout(() => void hydrateDetails(l.items), 1500);
+          }
+        }
       })
       .catch(() => {})
       .finally(() => {

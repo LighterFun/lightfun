@@ -84,9 +84,16 @@ func (e *Engine) EnsureWalletBalanceRow(address string) error {
 	if !evmAddrRe.MatchString(address) {
 		return errors.New("valid 0x address required")
 	}
+	low := strings.ToLower(address)
+	if _, ok := e.ensuredBalRows.Load(low); ok {
+		return nil
+	}
 	now := time.Now().UnixMilli()
 	_, err := e.db.Exec(`INSERT OR IGNORE INTO wallet_balances (address, core_usdc, evm_usdc, faucet_last_at, updated_at)
-		VALUES (?, ?, ?, 0, ?)`, strings.ToLower(address), e.cfg.DefaultCoreUSDC, e.cfg.DefaultEvmUSDC, now)
+		VALUES (?, ?, ?, 0, ?)`, low, e.cfg.DefaultCoreUSDC, e.cfg.DefaultEvmUSDC, now)
+	if err == nil {
+		e.ensuredBalRows.Store(low, struct{}{})
+	}
 	return err
 }
 

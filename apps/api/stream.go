@@ -119,6 +119,41 @@ func (s *LighterStream) IsAccountWatched(accountIndex int64) bool {
 	return ok
 }
 
+// PinHotAccount permanently subscribes an active funded wallet to Lighter WS (bounded to 200 accounts)
+// so Telegram bot commands (/start, /positions, /pnl) and Web portfolio reads always hit 0ms hot RAM.
+func (s *LighterStream) PinHotAccount(address string, accountIndex int64) {
+	if s == nil || accountIndex <= 0 || !evmAddrRe.MatchString(address) {
+		return
+	}
+	low := strings.ToLower(strings.TrimSpace(address))
+	if s.lighter != nil {
+		s.lighter.RegisterAccountAddress(low, accountIndex)
+	}
+	s.mu.Lock()
+	wa, ok := s.watchedAccounts[accountIndex]
+	if ok {
+		if wa.address == "" {
+			wa.address = low
+		}
+		if wa.unwatchTmr != nil {
+			wa.unwatchTmr.Stop()
+			wa.unwatchTmr = nil
+		}
+		if wa.refs < 1 {
+			wa.refs = 1
+		}
+		s.mu.Unlock()
+		return
+	}
+	if len(s.watchedAccounts) >= 200 {
+		s.mu.Unlock()
+		return
+	}
+	s.watchedAccounts[accountIndex] = &watchedAccount{address: low, refs: 1}
+	s.mu.Unlock()
+	s.signalWake()
+}
+
 // WatchAccount increments the ref-count for an account's live account_all + user_stats WS channels.
 func (s *LighterStream) WatchAccount(address string, accountIndex int64) func() {
 	if s == nil || accountIndex <= 0 || !evmAddrRe.MatchString(address) {

@@ -61,6 +61,8 @@ func main() {
 		}
 	})
 	bot.Start(ctx)
+	go PrewarmPnLCardAssets()
+	go bot.PrewarmActiveWallets(ctx)
 	if bot.emojis != nil {
 		go bot.emojis.PrewarmWebAvatars(ctx, lighter)
 	}

@@ -1391,24 +1391,25 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 			kind = "SPOT"
 		}
 		mid, _ := strconv.Atoi(parts[2])
-		pos := b.eng.GetCorePositionForMarket(ctx, w.Address, mid, kind)
+		pos := b.eng.GetCorePositionForMarketFast(ctx, w.Address, mid, kind)
 		if pos == nil || pos.SizeBase <= 1e-10 {
 			b.tg.answerCallback(ctx, cb.ID, "No open position", true)
 			return
 		}
+		b.tg.answerCallback(ctx, cb.ID, "", false)
 		var icon image.Image
-		if kind == "SPOT" {
-			base := strings.SplitN(pos.Symbol, "/", 2)[0]
-			icon, _ = b.ensureSpotAvatarAndEmoji(ctx, base, "USDC")
-		} else {
-			icon, _ = b.ensurePerpAvatarAndEmoji(ctx, pos.Symbol)
+		if b.emojis != nil {
+			if kind == "SPOT" {
+				base := strings.SplitN(pos.Symbol, "/", 2)[0]
+				icon = b.emojis.GetCachedAvatarImage(ctx, "spot", base)
+			} else {
+				icon = b.emojis.GetCachedAvatarImage(ctx, "perp", pos.Symbol)
+			}
 		}
 		pngBytes, err := RenderCorePnLCardPNG(pos, w.Address, icon)
 		if err != nil {
-			b.tg.answerCallback(ctx, cb.ID, "Render failed", true)
 			return
 		}
-		b.tg.answerCallback(ctx, cb.ID, "", false)
 		totalPnlUsd, totalPnlPct := calcCorePosTotalPnl(pos)
 		caption := fmt.Sprintf("<b>%s PNL: %s (%s)</b>",
 			htmlEsc(pos.Symbol), fmtSignedMoney(totalPnlUsd), fmtSignedPct(totalPnlPct))

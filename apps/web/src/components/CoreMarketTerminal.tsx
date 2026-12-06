@@ -83,6 +83,7 @@ import {
   LightFunMarkIcon,
   PnLCardModal,
   PnLShareIcon,
+  prefetchPnLCard,
   type PnLCardModalTarget,
 } from "./PnLCardModal";
 import { SplitPrice } from "./SplitPrice";
@@ -103,6 +104,10 @@ const BOOK_OPEN_STORAGE_KEY = "lightfun_trade_book_open_v1";
 const BOTTOM_HEIGHT_STORAGE_KEY = "lightfun_core_bottom_height_v1";
 const PERP_PREFS_STORAGE_KEY = "lightfun_perp_market_prefs_v1";
 const CHART_RIGHT_OFFSET_BARS = 15;
+
+// Warm client-side wallet caches so switching markets never flashes empty positions/balances
+const corePortfolioMemCache = new Map<string, CorePortfolio>();
+const launchPositionsMemCache = new Map<string, LaunchPortfolioPosition[]>();
 
 interface PerpMarketPref {
   leverage: number;
@@ -296,8 +301,12 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
     return !(cached && (cached.asks.length > 0 || cached.bids.length > 0));
   });
   const [freshTradeIds, setFreshTradeIds] = useState<Set<number>>(new Set());
-  const [portfolio, setPortfolio] = useState<CorePortfolio | null>(null);
-  const [launchPositions, setLaunchPositions] = useState<LaunchPortfolioPosition[]>([]);
+  const [portfolio, setPortfolio] = useState<CorePortfolio | null>(() =>
+    walletAddress ? corePortfolioMemCache.get(walletAddress.toLowerCase()) ?? null : null,
+  );
+  const [launchPositions, setLaunchPositions] = useState<LaunchPortfolioPosition[]>(() =>
+    walletAddress ? launchPositionsMemCache.get(walletAddress.toLowerCase()) ?? [] : [],
+  );
   const [bookTab, setBookTab] = useState<"book" | "trades">("book");
   const [bottomTab, setBottomTab] = useState<"balances" | "positions" | "openOrders" | "history">(
     "positions",
@@ -681,15 +690,26 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       setLaunchPositions([]);
       return;
     }
+    const low = walletAddress.toLowerCase();
+    const cachedPort = corePortfolioMemCache.get(low);
+    if (cachedPort) setPortfolio(cachedPort);
+    const cachedLp = launchPositionsMemCache.get(low);
+    if (cachedLp) setLaunchPositions(cachedLp);
+
     api
       .corePortfolio(walletAddress)
-      .then(setPortfolio)
+      .then((p) => {
+        corePortfolioMemCache.set(low, p);
+        setPortfolio(p);
+      })
       .catch(() => {});
     api
       .walletBalances(walletAddress)
-      .then((ov) =>
-        setLaunchPositions((ov.positions ?? []).filter((p) => Number.isFinite(p.balance) && p.balance > 1e-6)),
-      )
+      .then((ov) => {
+        const nextLp = (ov.positions ?? []).filter((p) => Number.isFinite(p.balance) && p.balance > 1e-6);
+        launchPositionsMemCache.set(low, nextLp);
+        setLaunchPositions(nextLp);
+      })
       .catch(() => {});
   }, [walletAddress]);
 
@@ -1132,6 +1152,16 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
       (isSpot ? liveSpotHoldings : livePerpPositions).find((p) => p.marketId === marketId) ?? null,
     [isSpot, liveSpotHoldings, livePerpPositions, marketId],
   );
+
+  // Silently pre-warm the active market's PNL card PNG in browser RAM so clicking Share opens at 0ms
+  useEffect(() => {
+    if (!walletAddress || !activePosition) return;
+    const url = `/api/pnl-card/core?address=${encodeURIComponent(walletAddress)}&marketId=${activePosition.marketId}&kind=${isSpot ? "SPOT" : "PERP"}`;
+    const timer = window.setTimeout(() => {
+      void prefetchPnLCard(url).catch(() => {});
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [walletAddress, activePosition?.marketId, isSpot]);
 
   const openPositionsCount = livePerpPositions.length + launchPositions.length;
 
@@ -2618,25 +2648,30 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                               {pos.totalPnlUsd > 0 ? "+" : ""}
                               {fmtPanelUsd(pos.totalPnlUsd)} ({fmtPctInt(pos.totalPnlPct)})
                             </span>
-                            {walletAddress && (
-                              <button
-                                type="button"
-                                title="Share PNL Card"
-                                aria-label={`Share ${pos.symbol} PNL Card`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const symClean = pos.symbol.replace("/", "_").toLowerCase();
-                                  setPnlModalTarget({
-                                    imageUrl: `/api/pnl-card/core?address=${encodeURIComponent(walletAddress)}&marketId=${pos.marketId}&kind=PERP&t=${Date.now()}`,
-                                    filename: `lightfun-${symClean}-pnl.png`,
-                                    label: pos.symbol,
-                                  });
-                                }}
-                                className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
-                              >
-                                <PnLShareIcon className="w-3 h-3" />
-                              </button>
-                            )}
+                            {walletAddress && (() => {
+                              const pnlUrl = `/api/pnl-card/core?address=${encodeURIComponent(walletAddress)}&marketId=${pos.marketId}&kind=PERP`;
+                              return (
+                                <button
+                                  type="button"
+                                  title="Share PNL Card"
+                                  aria-label={`Share ${pos.symbol} PNL Card`}
+                                  onPointerEnter={() => void prefetchPnLCard(pnlUrl).catch(() => {})}
+                                  onFocus={() => void prefetchPnLCard(pnlUrl).catch(() => {})}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const symClean = pos.symbol.replace("/", "_").toLowerCase();
+                                    setPnlModalTarget({
+                                      imageUrl: pnlUrl,
+                                      filename: `lightfun-${symClean}-pnl.png`,
+                                      label: pos.symbol,
+                                    });
+                                  }}
+                                  className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
+                                >
+                                  <PnLShareIcon className="w-3 h-3" />
+                                </button>
+                              );
+                            })()}
                           </div>
                         </td>
                         <td
@@ -2714,24 +2749,29 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                               {lp.unrealizedPnlUsdc > 0 ? "+" : ""}
                               {fmtPanelUsd(lp.unrealizedPnlUsdc)} ({fmtPctInt(lp.unrealizedPnlPct)})
                             </span>
-                            {walletAddress && (
-                              <button
-                                type="button"
-                                title="Share PNL Card"
-                                aria-label={`Share ${lp.symbol} PNL Card`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setPnlModalTarget({
-                                    imageUrl: `/api/pnl-card/launch?address=${encodeURIComponent(walletAddress)}&launchId=${encodeURIComponent(lp.launchId)}&t=${Date.now()}`,
-                                    filename: `lightfun-${lp.symbol.toLowerCase()}-pnl.png`,
-                                    label: `$${lp.symbol}`,
-                                  });
-                                }}
-                                className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
-                              >
-                                <PnLShareIcon className="w-3 h-3" />
-                              </button>
-                            )}
+                            {walletAddress && (() => {
+                              const pnlUrl = `/api/pnl-card/launch?address=${encodeURIComponent(walletAddress)}&launchId=${encodeURIComponent(lp.launchId)}`;
+                              return (
+                                <button
+                                  type="button"
+                                  title="Share PNL Card"
+                                  aria-label={`Share ${lp.symbol} PNL Card`}
+                                  onPointerEnter={() => void prefetchPnLCard(pnlUrl).catch(() => {})}
+                                  onFocus={() => void prefetchPnLCard(pnlUrl).catch(() => {})}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPnlModalTarget({
+                                      imageUrl: pnlUrl,
+                                      filename: `lightfun-${lp.symbol.toLowerCase()}-pnl.png`,
+                                      label: `$${lp.symbol}`,
+                                    });
+                                  }}
+                                  className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
+                                >
+                                  <PnLShareIcon className="w-3 h-3" />
+                                </button>
+                              );
+                            })()}
                           </div>
                         </td>
                         <td className="py-2 pl-2 pr-3.5 text-right" />
@@ -2850,25 +2890,30 @@ export const CoreMarketTerminal: React.FC<CoreMarketTerminalProps> = ({
                               {pos.totalPnlUsd > 0 ? "+" : ""}
                               {fmtPanelUsd(pos.totalPnlUsd)} ({fmtPctInt(pos.totalPnlPct)})
                             </span>
-                            {walletAddress && (
-                              <button
-                                type="button"
-                                title="Share PNL Card"
-                                aria-label={`Share ${baseSym} Spot PNL Card`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const symClean = baseSym.toLowerCase();
-                                  setPnlModalTarget({
-                                    imageUrl: `/api/pnl-card/core?address=${encodeURIComponent(walletAddress)}&marketId=${pos.marketId}&kind=SPOT&t=${Date.now()}`,
-                                    filename: `lightfun-${symClean}-spot-pnl.png`,
-                                    label: `${baseSym} SPOT`,
-                                  });
-                                }}
-                                className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
-                              >
-                                <PnLShareIcon className="w-3 h-3" />
-                              </button>
-                            )}
+                            {walletAddress && (() => {
+                              const pnlUrl = `/api/pnl-card/core?address=${encodeURIComponent(walletAddress)}&marketId=${pos.marketId}&kind=SPOT`;
+                              return (
+                                <button
+                                  type="button"
+                                  title="Share PNL Card"
+                                  aria-label={`Share ${baseSym} Spot PNL Card`}
+                                  onPointerEnter={() => void prefetchPnLCard(pnlUrl).catch(() => {})}
+                                  onFocus={() => void prefetchPnLCard(pnlUrl).catch(() => {})}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const symClean = baseSym.toLowerCase();
+                                    setPnlModalTarget({
+                                      imageUrl: pnlUrl,
+                                      filename: `lightfun-${symClean}-spot-pnl.png`,
+                                      label: `${baseSym} SPOT`,
+                                    });
+                                  }}
+                                  className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
+                                >
+                                  <PnLShareIcon className="w-3 h-3" />
+                                </button>
+                              );
+                            })()}
                           </div>
                         </td>
                         <td

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,19 +24,52 @@ type tgClient struct {
 	baseURL string
 	http    *http.Client
 	poll    *http.Client
+	db      *sql.DB
 
 	photoMu    sync.RWMutex
 	photoCache map[[32]byte]string // sha256(png) -> Telegram file_id
 }
 
 func newTgClient(token string) *tgClient {
+	transport := &http.Transport{
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
 	return &tgClient{
 		token:      token,
 		baseURL:    "https://api.telegram.org/bot" + token,
-		http:       &http.Client{Timeout: 15 * time.Second},
-		poll:       &http.Client{Timeout: 45 * time.Second},
+		http:       &http.Client{Timeout: 15 * time.Second, Transport: transport},
+		poll:       &http.Client{Timeout: 45 * time.Second, Transport: transport},
 		photoCache: make(map[[32]byte]string),
 	}
+}
+
+// AttachDB loads persisted Telegram photo file_ids (e.g. /start home banner) into RAM so even
+// the very first command after a server restart sends pure JSON with zero multipart upload delay.
+func (c *tgClient) AttachDB(db *sql.DB) {
+	if c == nil || db == nil {
+		return
+	}
+	c.db = db
+	rows, err := db.Query(`SELECT sha256, file_id FROM tg_photo_cache ORDER BY updated_at DESC LIMIT 256`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	c.photoMu.Lock()
+	for rows.Next() {
+		var hexHash, fid string
+		if rows.Scan(&hexHash, &fid) == nil && len(hexHash) == 64 && fid != "" {
+			if raw, dErr := hex.DecodeString(hexHash); dErr == nil && len(raw) == 32 {
+				var key [32]byte
+				copy(key[:], raw)
+				c.photoCache[key] = fid
+			}
+		}
+	}
+	c.photoMu.Unlock()
 }
 
 type tgUpdate struct {
@@ -200,6 +235,14 @@ func (c *tgClient) rememberPhotoFileID(digest [32]byte, msg *tgMessage) {
 				}
 				c.photoCache[digest] = fid
 				c.photoMu.Unlock()
+				if c.db != nil {
+					hexKey := hex.EncodeToString(digest[:])
+					go func(k, v string) {
+						_, _ = c.db.Exec(`INSERT INTO tg_photo_cache (sha256, file_id, updated_at) VALUES (?, ?, ?)
+							ON CONFLICT(sha256) DO UPDATE SET file_id=excluded.file_id, updated_at=excluded.updated_at`,
+							k, v, time.Now().UnixMilli())
+					}(hexKey, fid)
+				}
 				return
 			}
 		}

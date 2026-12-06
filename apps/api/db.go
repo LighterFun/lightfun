@@ -308,6 +308,12 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_tg_custom_emojis_sha ON tg_custom_emojis(namespace, source_sha256);
 
+	CREATE TABLE IF NOT EXISTS tg_photo_cache (
+		sha256 TEXT PRIMARY KEY,
+		file_id TEXT NOT NULL,
+		updated_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
 	CREATE TABLE IF NOT EXISTS tg_user_perps_prefs (
 		telegram_id INTEGER NOT NULL,
 		market_id INTEGER NOT NULL,

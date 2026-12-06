@@ -21,6 +21,97 @@ const decodedImgCache = new Map<string, HTMLImageElement>();
 const inflightPreloads = new Map<string, Promise<string | null>>();
 const avatarListeners = new Map<string, Set<() => void>>();
 
+const AVATAR_BUNDLE_STORAGE_KEY = "lf_avatar_bundle_v1";
+let bundleHydrated = false;
+let bundleFetchPromise: Promise<void> | null = null;
+
+function applyAvatarBundleItems(items: Record<string, string>): void {
+  const updatedKeys: string[] = [];
+  for (const [rawKey, uri] of Object.entries(items)) {
+    if (!uri || !uri.startsWith("data:")) continue;
+    const sep = rawKey.indexOf(":");
+    if (sep <= 0) continue;
+    const kind = rawKey.slice(0, sep).toUpperCase();
+    const sym = rawKey.slice(sep + 1).toUpperCase();
+    if (!sym) continue;
+    const primaryKey = `${kind}:${sym}:USDC`;
+    if (resolvedUrlCache.get(primaryKey) !== uri) {
+      resolvedUrlCache.set(primaryKey, uri);
+      updatedKeys.push(primaryKey);
+    }
+    if (kind === "PERP") {
+      const tokenKey = `TOKEN:${sym}:USDC`;
+      if (!resolvedUrlCache.has(tokenKey)) {
+        resolvedUrlCache.set(tokenKey, uri);
+        updatedKeys.push(tokenKey);
+      }
+    }
+  }
+  for (const k of updatedKeys) {
+    const listeners = avatarListeners.get(k);
+    if (listeners) {
+      for (const cb of listeners) cb();
+    }
+  }
+}
+
+/**
+ * Hydrates ALL 227+ Perp/Spot/Token avatars instantaneously:
+ * 1) Synchronously from localStorage before first React paint (0ms on repeat visits),
+ * 2) Single ETag-validated HTTP request (/api/avatars/bundle) in parallel with boot.
+ */
+export function hydrateWebAvatarBundle(): Promise<void> {
+  if (typeof window === "undefined") return Promise.resolve();
+
+  let savedEtag = "";
+  if (!bundleHydrated) {
+    bundleHydrated = true;
+    try {
+      const cached = localStorage.getItem(AVATAR_BUNDLE_STORAGE_KEY);
+      if (cached) {
+        const parsed = JSON.parse(cached) as { etag?: string; items?: Record<string, string> };
+        if (parsed?.etag) savedEtag = parsed.etag;
+        if (parsed?.items && typeof parsed.items === "object") {
+          applyAvatarBundleItems(parsed.items);
+        }
+      }
+    } catch {
+      // ignore corrupted storage
+    }
+  }
+
+  if (bundleFetchPromise) return bundleFetchPromise;
+
+  const headers: Record<string, string> = {};
+  if (savedEtag) {
+    headers["If-None-Match"] = savedEtag;
+  }
+
+  bundleFetchPromise = fetch(`${API_BASE}/api/avatars/bundle`, { headers })
+    .then(async (res) => {
+      if (res.status === 304 || !res.ok) return;
+      const etag = res.headers.get("ETag") || "";
+      const data = (await res.json()) as { items?: Record<string, string> };
+      if (data?.items && typeof data.items === "object" && Object.keys(data.items).length > 0) {
+        applyAvatarBundleItems(data.items);
+        try {
+          localStorage.setItem(
+            AVATAR_BUNDLE_STORAGE_KEY,
+            JSON.stringify({ etag, items: data.items }),
+          );
+        } catch {
+          // storage quota full — RAM cache still stays 100% hot
+        }
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      bundleFetchPromise = null;
+    });
+
+  return bundleFetchPromise;
+}
+
 function titlePart(s: string): string {
   const clean = s.trim().toLowerCase();
   if (!clean) return "Usdc";
@@ -313,9 +404,11 @@ export const MarketAvatar: React.FC<MarketAvatarProps> = React.memo(
     const activeIdx =
       state.key === avatarKey ? state.idx : findFirstViableIndex(candidates, 0);
     const src = cachedUrl ?? candidates[activeIdx] ?? null;
+    const isDataUri = Boolean(src && src.startsWith("data:"));
     const isLoaded = Boolean(
-      src && (cachedUrl === src || (state.key === avatarKey && state.loadedSrc === src)),
+      src && (isDataUri || cachedUrl === src || (state.key === avatarKey && state.loadedSrc === src)),
     );
+    const allFailed = !src;
 
     // Pick up background preloader completion immediately without remounting
     useEffect(() => {
@@ -366,8 +459,8 @@ export const MarketAvatar: React.FC<MarketAvatarProps> = React.memo(
             key={src}
             src={src}
             alt=""
-            loading={priority || isLoaded ? "eager" : "lazy"}
-            decoding={isLoaded ? "sync" : "async"}
+            loading={priority || isLoaded || isDataUri ? "eager" : "lazy"}
+            decoding={isLoaded || isDataUri ? "sync" : "async"}
             fetchPriority={priority ? "high" : undefined}
             onLoad={(e) => {
               if (e.currentTarget.naturalWidth > 0) {
@@ -386,7 +479,11 @@ export const MarketAvatar: React.FC<MarketAvatarProps> = React.memo(
           />
         ) : null}
 
-        {!isLoaded && (
+        {!isLoaded && !allFailed && (
+          <span className="absolute inset-0 rounded-full bg-white/[0.06]" />
+        )}
+
+        {allFailed && (
           <span
             style={{
               backgroundColor: pal.bg,

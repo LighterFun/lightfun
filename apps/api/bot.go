@@ -89,6 +89,7 @@ func NewBot(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub) *Bot
 	tg := newTgClient(cfg.TelegramBotToken)
 	var emojis *EmojiPackManager
 	if eng != nil && eng.db != nil {
+		tg.AttachDB(eng.db)
 		emojis = NewEmojiPackManager(eng.db, tg, cfg)
 	}
 	return &Bot{
@@ -293,8 +294,9 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgMessage) {
 		}
 		return
 	}
-	if !group {
+	if !group && !u.DmOnboarded {
 		b.maybeOnboardNewDMUser(ctx, msg.Chat, msg.From, w, dmSourceFromMessage(text))
+		u.DmOnboarded = true
 	}
 
 	if strings.HasPrefix(text, "/") {
@@ -687,7 +689,95 @@ func (b *Bot) sendCoreMarketChartByID(ctx context.Context, chatID, msgID int64, 
 	b.renderCoreCardDirect(ctx, chatID, msgID, nil, nil, marketID, tf, "", group, false)
 }
 
+// PrewarmActiveWallets hydrates recent Telegram user wallets into LighterClient's hot RAM cache
+// and pins funded accounts to Lighter WebSocket so /start, /positions, /wallets, and /pnl reply instantaneously.
+func (b *Bot) PrewarmActiveWallets(ctx context.Context) {
+	if b == nil || b.eng == nil || b.eng.db == nil || b.lighter == nil {
+		return
+	}
+	rows, err := b.eng.db.Query(`SELECT DISTINCT address FROM tg_wallets ORDER BY created_at DESC LIMIT 100`)
+	if err != nil {
+		return
+	}
+	var addrs []string
+	for rows.Next() {
+		var addr string
+		if rows.Scan(&addr) == nil && evmAddrRe.MatchString(addr) {
+			addrs = append(addrs, addr)
+		}
+	}
+	_ = rows.Close()
+	if len(addrs) == 0 {
+		return
+	}
+
+	const workers = 6
+	ch := make(chan string, len(addrs))
+	for _, a := range addrs {
+		ch <- a
+	}
+	close(ch)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for addr := range ch {
+				if ctx.Err() != nil {
+					return
+				}
+				reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = b.lighter.FetchCoreAccount(reqCtx, addr)
+				cancel()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func (b *Bot) handlePnLCommand(ctx context.Context, chatID int64, w *TgWallet, arg string) {
+	// 1. Check matching Lighter Core Perp / Spot position when arg matches a Core symbol (or as default fallback)
+	if arg != "" {
+		if p := b.lighter.FindPerpBySymbol(arg); p != nil {
+			if cp := b.eng.GetCorePositionForMarketFast(ctx, w.Address, p.MarketID, "PERP"); cp != nil && cp.SizeBase > 1e-10 {
+				var icon image.Image
+				if b.emojis != nil {
+					icon = b.emojis.GetCachedAvatarImage(ctx, "perp", cp.Symbol)
+				}
+				if pngBytes, err := RenderCorePnLCardPNG(cp, w.Address, icon); err == nil {
+					totUsd, totPct := calcCorePosTotalPnl(cp)
+					body := fmt.Sprintf("<b>%s %s %.0fX PNL: %s (%s)</b>",
+						htmlEsc(cp.Symbol), cp.Side, math.Max(1, cp.Leverage), fmtSignedMoney(totUsd), fmtSignedPct(totPct))
+					_, _ = b.tg.sendRich(ctx, chatID, body, nil, [][]tgButton{{
+						{Text: "Trade " + cp.Symbol, IconID: emojiWallet, Style: "success", CallbackData: fmt.Sprintf("mc:%d:15m", cp.MarketID)},
+						{Text: "Close", CallbackData: "del"},
+					}}, pngBytes, strings.ToLower(cp.Symbol)+"_pnl.png")
+					return
+				}
+			}
+		}
+		if s := b.lighter.FindSpotByBase(arg); s != nil {
+			if cp := b.eng.GetCorePositionForMarketFast(ctx, w.Address, s.MarketID, "SPOT"); cp != nil && cp.SizeBase > 1e-10 {
+				var icon image.Image
+				if b.emojis != nil {
+					icon = b.emojis.GetCachedAvatarImage(ctx, "spot", s.BaseSymbol)
+				}
+				if pngBytes, err := RenderCorePnLCardPNG(cp, w.Address, icon); err == nil {
+					totUsd, totPct := calcCorePosTotalPnl(cp)
+					body := fmt.Sprintf("<b>%s SPOT PNL: %s (%s)</b>",
+						htmlEsc(s.BaseSymbol), fmtSignedMoney(totUsd), fmtSignedPct(totPct))
+					_, _ = b.tg.sendRich(ctx, chatID, body, nil, [][]tgButton{{
+						{Text: "Trade " + s.BaseSymbol, IconID: emojiWallet, Style: "success", CallbackData: fmt.Sprintf("mc:%d:15m", cp.MarketID)},
+						{Text: "Close", CallbackData: "del"},
+					}}, pngBytes, strings.ToLower(s.BaseSymbol)+"_spot_pnl.png")
+					return
+				}
+			}
+		}
+	}
+
+	// 2. Check LightFun Launchpad positions
 	posList, _, _ := b.eng.GetWalletPositions(w.Address)
 	var target *PortfolioPosition
 	if arg != "" {
@@ -697,6 +787,36 @@ func (b *Bot) handlePnLCommand(ctx context.Context, chatID int64, w *TgWallet, a
 	} else if len(posList) > 0 {
 		target = &posList[0]
 	}
+
+	// 3. If no arg and no Launchpad token open, auto-pick the user's largest open Core Perp position
+	if (target == nil || target.Balance <= 1e-6) && arg == "" {
+		snap := b.lighter.FetchCoreAccount(ctx, w.Address)
+		if len(snap.Positions) > 0 {
+			best := snap.Positions[0]
+			for _, op := range snap.Positions[1:] {
+				if op.PositionValueUsd > best.PositionValueUsd {
+					best = op
+				}
+			}
+			if cp := b.eng.GetCorePositionForMarketFast(ctx, w.Address, best.MarketID, "PERP"); cp != nil && cp.SizeBase > 1e-10 {
+				var icon image.Image
+				if b.emojis != nil {
+					icon = b.emojis.GetCachedAvatarImage(ctx, "perp", cp.Symbol)
+				}
+				if pngBytes, err := RenderCorePnLCardPNG(cp, w.Address, icon); err == nil {
+					totUsd, totPct := calcCorePosTotalPnl(cp)
+					body := fmt.Sprintf("<b>%s %s %.0fX PNL: %s (%s)</b>",
+						htmlEsc(cp.Symbol), cp.Side, math.Max(1, cp.Leverage), fmtSignedMoney(totUsd), fmtSignedPct(totPct))
+					_, _ = b.tg.sendRich(ctx, chatID, body, nil, [][]tgButton{{
+						{Text: "Trade " + cp.Symbol, IconID: emojiWallet, Style: "success", CallbackData: fmt.Sprintf("mc:%d:15m", cp.MarketID)},
+						{Text: "Close", CallbackData: "del"},
+					}}, pngBytes, strings.ToLower(cp.Symbol)+"_pnl.png")
+					return
+				}
+			}
+		}
+	}
+
 	if target == nil || target.Balance <= 1e-6 {
 		_, _ = b.tg.sendRich(ctx, chatID, "No open position found for PNL card.", nil, nil, nil, "")
 		return

@@ -31,7 +31,12 @@ import { DotMatrixIcon } from "./DotMatrixIcon";
 import { HeaderOledWave } from "./HeaderOledWave";
 import { LedProgressBar } from "./LedProgressBar";
 import { PixelEmblem } from "./PixelEmblem";
-import { PnLCardModal, PnLShareIcon, type PnLCardModalTarget } from "./PnLCardModal";
+import {
+  PnLCardModal,
+  PnLShareIcon,
+  prefetchPnLCard,
+  type PnLCardModalTarget,
+} from "./PnLCardModal";
 import type { ToastKind } from "./ToastStack";
 import { TradingViewChart, type ChartSource } from "./TradingViewChart";
 
@@ -1266,24 +1271,29 @@ export const TokenTerminal: React.FC<TokenTerminalProps> = ({
                       >
                         <div className="inline-flex items-center gap-1.5">
                           <span>{fmtUsdcInt(myTraderSummary?.estPnlUsdc ?? 0)}</span>
-                          {walletAddress && (
-                            <button
-                              type="button"
-                              title="Share PNL Card"
-                              aria-label={`Share ${detail.symbol} PNL Card`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPnlModalTarget({
-                                  imageUrl: `/api/pnl-card/launch?address=${encodeURIComponent(walletAddress)}&launchId=${encodeURIComponent(detail.id)}&t=${Date.now()}`,
-                                  filename: `lightfun-${detail.symbol.toLowerCase()}-pnl.png`,
-                                  label: detail.symbol,
-                                });
-                              }}
-                              className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
-                            >
-                              <PnLShareIcon className="w-3 h-3" />
-                            </button>
-                          )}
+                          {walletAddress && (() => {
+                            const pnlUrl = `/api/pnl-card/launch?address=${encodeURIComponent(walletAddress)}&launchId=${encodeURIComponent(detail.id)}`;
+                            return (
+                              <button
+                                type="button"
+                                title="Share PNL Card"
+                                aria-label={`Share ${detail.symbol} PNL Card`}
+                                onPointerEnter={() => void prefetchPnLCard(pnlUrl).catch(() => {})}
+                                onFocus={() => void prefetchPnLCard(pnlUrl).catch(() => {})}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPnlModalTarget({
+                                    imageUrl: pnlUrl,
+                                    filename: `lightfun-${detail.symbol.toLowerCase()}-pnl.png`,
+                                    label: detail.symbol,
+                                  });
+                                }}
+                                className="p-0.5 rounded-[3px] text-[#5c6273] opacity-65 hover:opacity-100 hover:text-[#53cbbd] transition-[color,opacity] cursor-pointer"
+                              >
+                                <PnLShareIcon className="w-3 h-3" />
+                              </button>
+                            );
+                          })()}
                         </div>
                       </td>
                     </tr>

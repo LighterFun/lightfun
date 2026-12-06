@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -83,10 +85,13 @@ type EmojiPackManager struct {
 	mu          sync.RWMutex
 	ownerID     int64
 	botUsername string
-	emojiIDs    map[string]string      // "ns\x00key" -> custom_emoji_id
-	avatars     map[string]image.Image // "ns\x00key" -> 256x256 RGBA image
-	avatarPNGs  map[string][]byte      // "ns\x00key" -> cached PNG bytes for fast web serving
-	usdcBadge   image.Image
+	emojiIDs         map[string]string      // "ns\x00key" -> custom_emoji_id
+	avatars          map[string]image.Image // "ns\x00key" -> 256x256 RGBA image
+	avatarPNGs       map[string][]byte      // "ns\x00key" -> cached PNG bytes for fast web serving
+	avatarThumbs     map[string]string      // "PERP:BTC" / "SPOT:LIT" -> 56x56 data URI
+	avatarBundleJSON []byte                 // pre-serialized JSON for GET /api/avatars/bundle
+	avatarBundleETag string                 // strong ETag for GET /api/avatars/bundle
+	usdcBadge        image.Image
 
 	uploadMu sync.Mutex // serializes Telegram sticker-set mutations so before/after diff is exact
 	inFlight map[string]chan struct{}
@@ -99,18 +104,28 @@ func NewEmojiPackManager(db *sql.DB, tg *tgClient, cfg Config) *EmojiPackManager
 		_ = os.MkdirAll(dir, 0o755)
 	}
 	m := &EmojiPackManager{
-		db:          db,
-		tg:          tg,
-		http:        &http.Client{Timeout: 8 * time.Second},
-		cacheDir:    dir,
-		ownerID:     cfg.TelegramEmojiOwnerID,
-		botUsername: strings.TrimPrefix(strings.TrimSpace(cfg.TelegramBotUsername), "@"),
-		emojiIDs:    make(map[string]string),
-		avatars:     make(map[string]image.Image),
-		avatarPNGs:  make(map[string][]byte),
-		inFlight:    make(map[string]chan struct{}),
+		db: db,
+		tg: tg,
+		http: &http.Client{
+			Timeout: 8 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 32,
+				IdleConnTimeout:     90 * time.Second,
+				ForceAttemptHTTP2:   true,
+			},
+		},
+		cacheDir:     dir,
+		ownerID:      cfg.TelegramEmojiOwnerID,
+		botUsername:  strings.TrimPrefix(strings.TrimSpace(cfg.TelegramBotUsername), "@"),
+		emojiIDs:     make(map[string]string),
+		avatars:      make(map[string]image.Image),
+		avatarPNGs:   make(map[string][]byte),
+		avatarThumbs: make(map[string]string),
+		inFlight:     make(map[string]chan struct{}),
 	}
 	m.hydrateFromDB()
+	m.loadWebAvatarBundleFromDisk()
 	return m
 }
 
@@ -436,6 +451,7 @@ func (m *EmojiPackManager) WarmNewMarkets(ctx context.Context, perps []LighterPe
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		_, _ = m.GetAvatarPNG(reqCtx, "spot", s.BaseSymbol)
+		m.ensureThumbLoaded(reqCtx, "spot", s.BaseSymbol)
 		had := m.SpotEmojiID(s.BaseSymbol, s.QuoteSymbol) != ""
 		m.EnsureSpotEmoji(reqCtx, s.BaseSymbol, s.QuoteSymbol)
 		cancel()
@@ -455,6 +471,7 @@ func (m *EmojiPackManager) WarmNewMarkets(ctx context.Context, perps []LighterPe
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		_, _ = m.GetAvatarPNG(reqCtx, "perp", p.Symbol)
+		m.ensureThumbLoaded(reqCtx, "perp", p.Symbol)
 		had := m.PerpEmojiID(p.Symbol) != ""
 		m.EnsurePerpEmoji(reqCtx, p.Symbol)
 		cancel()
@@ -464,6 +481,7 @@ func (m *EmojiPackManager) WarmNewMarkets(ctx context.Context, perps []LighterPe
 			}
 		}
 	}
+	m.rebuildWebAvatarBundle(true)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -617,8 +635,8 @@ func (m *EmojiPackManager) GetSpotAvatar(ctx context.Context, baseSymbol, quoteS
 	return decoded, usedURL
 }
 
-// PrewarmWebAvatars loads existing disk avatars into RAM and fetches any missing
-// Spot and Perp market PNG avatars in the background so /api/avatars serves instantly.
+// PrewarmWebAvatars loads existing disk avatars into RAM, fetches any missing Spot/Perp
+// market PNG avatars in parallel, and builds the single-request 56x56 web avatar bundle.
 func (m *EmojiPackManager) PrewarmWebAvatars(ctx context.Context, lighter *LighterClient) {
 	if m == nil || lighter == nil {
 		return
@@ -644,7 +662,7 @@ func (m *EmojiPackManager) PrewarmWebAvatars(ctx context.Context, lighter *Light
 		return
 	}
 
-	const workers = 4
+	const workers = 12
 	ch := make(chan avatarJob, len(jobs))
 	for _, j := range jobs {
 		ch <- j
@@ -660,13 +678,207 @@ func (m *EmojiPackManager) PrewarmWebAvatars(ctx context.Context, lighter *Light
 				if ctx.Err() != nil {
 					return
 				}
-				reqCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+				reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 				_, _ = m.GetAvatarPNG(reqCtx, j.kind, j.symbol)
+				m.ensureThumbLoaded(reqCtx, j.kind, j.symbol)
 				cancel()
 			}
 		}()
 	}
 	wg.Wait()
+	m.rebuildWebAvatarBundle(true)
+}
+
+func webAvatarThumbKey(kind, symbol string) string {
+	k := "PERP"
+	if strings.EqualFold(strings.TrimSpace(kind), "spot") {
+		k = "SPOT"
+	}
+	base := strings.ToUpper(strings.TrimSpace(strings.SplitN(symbol, "/", 2)[0]))
+	if base == "" {
+		return ""
+	}
+	return k + ":" + base
+}
+
+func encodeAvatarThumbDataURI(src image.Image) string {
+	if src == nil || src.Bounds().Empty() {
+		return ""
+	}
+	const thumbSz = 56
+	dst := image.NewRGBA(image.Rect(0, 0, thumbSz, thumbSz))
+	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Over, nil)
+	var buf bytes.Buffer
+	buf.Grow(4096)
+	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	if err := enc.Encode(&buf, dst); err != nil {
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func (m *EmojiPackManager) ensureThumbLoaded(ctx context.Context, kind, symbol string) {
+	if m == nil {
+		return
+	}
+	tk := webAvatarThumbKey(kind, symbol)
+	if tk == "" {
+		return
+	}
+	m.mu.RLock()
+	_, exists := m.avatarThumbs[tk]
+	m.mu.RUnlock()
+	if exists {
+		return
+	}
+	img := m.GetCachedAvatarImage(ctx, kind, symbol)
+	if img == nil {
+		return
+	}
+	uri := encodeAvatarThumbDataURI(img)
+	if uri == "" {
+		return
+	}
+	m.mu.Lock()
+	m.avatarThumbs[tk] = uri
+	m.mu.Unlock()
+}
+
+func (m *EmojiPackManager) webAvatarBundleDiskPath() string {
+	if m == nil || m.cacheDir == "" {
+		return ""
+	}
+	return filepath.Join(m.cacheDir, "_web_bundle_56_v1.json")
+}
+
+func (m *EmojiPackManager) loadWebAvatarBundleFromDisk() {
+	p := m.webAvatarBundleDiskPath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil || len(raw) < 16 {
+		return
+	}
+	var parsed struct {
+		Items map[string]string `json:"items"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || len(parsed.Items) == 0 {
+		return
+	}
+	sum := sha256.Sum256(raw)
+	etag := `"av-` + hex.EncodeToString(sum[:8]) + `"`
+	m.mu.Lock()
+	for k, v := range parsed.Items {
+		m.avatarThumbs[k] = v
+	}
+	m.avatarBundleJSON = raw
+	m.avatarBundleETag = etag
+	m.mu.Unlock()
+}
+
+func (m *EmojiPackManager) rebuildWebAvatarBundle(saveDisk bool) {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	if len(m.avatarThumbs) == 0 {
+		m.mu.RUnlock()
+		return
+	}
+	itemsCopy := make(map[string]string, len(m.avatarThumbs))
+	for k, v := range m.avatarThumbs {
+		itemsCopy[k] = v
+	}
+	m.mu.RUnlock()
+
+	raw, err := json.Marshal(map[string]any{
+		"items": itemsCopy,
+		"count": len(itemsCopy),
+	})
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	sum := sha256.Sum256(raw)
+	etag := `"av-` + hex.EncodeToString(sum[:8]) + `"`
+
+	m.mu.Lock()
+	changed := etag != m.avatarBundleETag
+	m.avatarBundleJSON = raw
+	m.avatarBundleETag = etag
+	m.mu.Unlock()
+
+	if saveDisk && changed {
+		if p := m.webAvatarBundleDiskPath(); p != "" {
+			_ = os.WriteFile(p, raw, 0o644)
+		}
+	}
+}
+
+// GetWebAvatarBundle returns the pre-serialized JSON payload and strong ETag of all 56x56
+// market avatar data URIs straight from RAM so browsers hydrate every icon in a single request.
+func (m *EmojiPackManager) GetWebAvatarBundle() ([]byte, string) {
+	if m == nil {
+		return nil, ""
+	}
+	m.mu.RLock()
+	raw := m.avatarBundleJSON
+	etag := m.avatarBundleETag
+	m.mu.RUnlock()
+	return raw, etag
+}
+
+// GetCachedAvatarImage returns the already-decoded 256x256 image.Image from RAM (zero PNG decode
+// overhead on hot paths like PNL card rendering), lazily populating RAM from cached bytes if needed.
+func (m *EmojiPackManager) GetCachedAvatarImage(ctx context.Context, kind, symbol string) image.Image {
+	if m == nil {
+		return nil
+	}
+	sym := strings.TrimSpace(symbol)
+	if sym == "" {
+		return nil
+	}
+	isSpot := strings.EqualFold(strings.TrimSpace(kind), "spot")
+	var ns, key string
+	if isSpot {
+		base, quote := sym, "USDC"
+		if parts := strings.SplitN(sym, "/", 2); len(parts) == 2 {
+			base, quote = parts[0], parts[1]
+		}
+		ns = emojiNamespaceSpot
+		key = spotEmojiKey(base, quote)
+	} else {
+		ns = emojiNamespacePerps
+		key = perpEmojiKey(sym)
+	}
+	cacheK := emojiCacheKey(ns, key)
+
+	m.mu.RLock()
+	if img := m.avatars[cacheK]; img != nil {
+		m.mu.RUnlock()
+		return img
+	}
+	pngRaw := m.avatarPNGs[cacheK]
+	m.mu.RUnlock()
+
+	if len(pngRaw) > 0 {
+		if img, _, err := image.Decode(bytes.NewReader(pngRaw)); err == nil && img != nil {
+			m.mu.Lock()
+			m.avatars[cacheK] = img
+			m.mu.Unlock()
+			return img
+		}
+	}
+	if isSpot {
+		base, quote := sym, "USDC"
+		if parts := strings.SplitN(sym, "/", 2); len(parts) == 2 {
+			base, quote = parts[0], parts[1]
+		}
+		img, _ := m.GetSpotAvatar(ctx, base, quote)
+		return img
+	}
+	img, _ := m.GetPerpAvatar(ctx, sym)
+	return img
 }
 
 // GetAvatarPNG returns cached 256x256 PNG bytes for any perp or spot market (including

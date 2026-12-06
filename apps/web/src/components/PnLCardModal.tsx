@@ -39,6 +39,57 @@ export const LightFunMarkIcon: React.FC<{ className?: string }> = ({ className =
   </svg>
 );
 
+interface PnLPrefetchEntry {
+  blob?: Blob;
+  promise?: Promise<Blob>;
+  ts: number;
+}
+
+const PNL_PREFETCH_TTL_MS = 10_000;
+const pnlPrefetchCache = new Map<string, PnLPrefetchEntry>();
+
+/**
+ * Warms a PNL card PNG in browser RAM (on share-button hover/focus or for active positions)
+ * so clicking the share icon displays the rendered 1360x758 card instantaneously (~0ms).
+ */
+export function prefetchPnLCard(url: string): Promise<Blob> {
+  const now = Date.now();
+  const existing = pnlPrefetchCache.get(url);
+  if (existing) {
+    if (existing.blob && now - existing.ts < PNL_PREFETCH_TTL_MS) {
+      return Promise.resolve(existing.blob);
+    }
+    if (existing.promise && now - existing.ts < PNL_PREFETCH_TTL_MS) {
+      return existing.promise;
+    }
+  }
+
+  const entry: PnLPrefetchEntry = { ts: now };
+  const promise = fetch(url, { cache: "no-store" })
+    .then(async (res) => {
+      if (!res.ok) throw new Error("Unable to load PNL card");
+      const b = await res.blob();
+      entry.blob = b;
+      entry.ts = Date.now();
+      entry.promise = undefined;
+      return b;
+    })
+    .catch((err) => {
+      if (pnlPrefetchCache.get(url) === entry) {
+        pnlPrefetchCache.delete(url);
+      }
+      throw err;
+    });
+
+  entry.promise = promise;
+  if (pnlPrefetchCache.size > 24) {
+    const oldestKey = pnlPrefetchCache.keys().next().value;
+    if (oldestKey !== undefined) pnlPrefetchCache.delete(oldestKey);
+  }
+  pnlPrefetchCache.set(url, entry);
+  return promise;
+}
+
 interface PnLCardModalProps {
   target: PnLCardModalTarget | null;
   onClose: () => void;
@@ -67,31 +118,34 @@ export const PnLCardModal: React.FC<PnLCardModalProps> = ({ target, onClose }) =
 
     let cancelled = false;
     let createdUrl: string | null = null;
-    setLoading(true);
     setError(null);
     setCopied(false);
-    setBlob(null);
-    setObjectUrl(null);
 
-    fetch(target.imageUrl, { cache: "no-store" })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new Error("Unable to load PNL card");
-        }
-        return res.blob();
-      })
-      .then((b) => {
-        if (cancelled) return;
-        createdUrl = URL.createObjectURL(b);
-        setBlob(b);
-        setObjectUrl(createdUrl);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(err instanceof Error ? err.message : "Unable to load PNL card");
-        setLoading(false);
-      });
+    // Check hot hover/active prefetch cache synchronously for 0ms instant paint!
+    const cached = pnlPrefetchCache.get(target.imageUrl);
+    if (cached?.blob && Date.now() - cached.ts < PNL_PREFETCH_TTL_MS) {
+      createdUrl = URL.createObjectURL(cached.blob);
+      setBlob(cached.blob);
+      setObjectUrl(createdUrl);
+      setLoading(false);
+    } else {
+      setLoading(true);
+      setBlob(null);
+      setObjectUrl(null);
+      prefetchPnLCard(target.imageUrl)
+        .then((b) => {
+          if (cancelled) return;
+          createdUrl = URL.createObjectURL(b);
+          setBlob(b);
+          setObjectUrl(createdUrl);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setError(err instanceof Error ? err.message : "Unable to load PNL card");
+          setLoading(false);
+        });
+    }
 
     return () => {
       cancelled = true;

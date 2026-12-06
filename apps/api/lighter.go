@@ -182,10 +182,13 @@ type LighterClient struct {
 	candleMu    sync.RWMutex
 	candleCache map[string]candleCacheEntry
 
-	acctMu      sync.RWMutex
-	coreCache   map[string]coreAccCacheEntry
-	acctByIndex map[int64]string // accountIndex -> lowercase L1 address
-	evmBalCache map[string]evmBalCacheEntry
+	acctMu       sync.RWMutex
+	coreCache    map[string]coreAccCacheEntry
+	acctByIndex  map[int64]string // accountIndex -> lowercase L1 address
+	evmBalCache  map[string]evmBalCacheEntry
+	evmFailUntil time.Time
+	coreInFlight map[string]chan struct{}
+	evmInFlight  map[string]chan struct{}
 
 	rpcMu        sync.Mutex
 	rpcReachable bool
@@ -199,22 +202,25 @@ func NewLighterClient(cfg Config) *LighterClient {
 		http: &http.Client{
 			Timeout: 8 * time.Second,
 			Transport: &http.Transport{
-				MaxIdleConns:        64,
-				MaxIdleConnsPerHost: 32,
-				IdleConnTimeout:     60 * time.Second,
+				MaxIdleConns:        128,
+				MaxIdleConnsPerHost: 64,
+				IdleConnTimeout:     90 * time.Second,
+				ForceAttemptHTTP2:   true,
 			},
 		},
-		perps:       fallbackPerps(),
-		spots:       fallbackSpots(),
-		evmTokens:   fallbackEvmTokens(cfg),
-		perpIdx:     make(map[int]int),
-		spotIdx:     make(map[int]int),
-		fundingByID: make(map[int]float64),
-		source:      "FALLBACK_SNAPSHOT",
-		candleCache: make(map[string]candleCacheEntry),
-		coreCache:   make(map[string]coreAccCacheEntry),
-		acctByIndex: make(map[int64]string),
-		evmBalCache: make(map[string]evmBalCacheEntry),
+		perps:        fallbackPerps(),
+		spots:        fallbackSpots(),
+		evmTokens:    fallbackEvmTokens(cfg),
+		perpIdx:      make(map[int]int),
+		spotIdx:      make(map[int]int),
+		fundingByID:  make(map[int]float64),
+		source:       "FALLBACK_SNAPSHOT",
+		candleCache:  make(map[string]candleCacheEntry),
+		coreCache:    make(map[string]coreAccCacheEntry),
+		acctByIndex:  make(map[int64]string),
+		evmBalCache:  make(map[string]evmBalCacheEntry),
+		coreInFlight: make(map[string]chan struct{}),
+		evmInFlight:  make(map[string]chan struct{}),
 	}
 	c.rebuildIndexesLocked()
 	return c
@@ -1306,31 +1312,73 @@ func (c *LighterClient) fetchCoreAccount(ctx context.Context, address string, fo
 		return CoreAccountSnapshot{}
 	}
 	key := strings.ToLower(address)
-	var prevEntry coreAccCacheEntry
-	hasPrev := false
 
 	c.acctMu.RLock()
 	if ent, ok := c.coreCache[key]; ok {
-		prevEntry = ent
-		hasPrev = true
-		if !forceFresh {
-			ttl := 6 * time.Second
+		if !forceFresh && !ent.ts.IsZero() {
+			age := time.Since(ent.ts)
+			freshTTL := 10 * time.Second
 			if ent.wsLive && c.stream != nil && c.stream.Connected() && c.stream.IsAccountWatched(ent.snap.AccountIndex) {
-				ttl = 45 * time.Second
+				freshTTL = 60 * time.Second
 			}
 			if !ent.snap.Found {
 				// Short negative TTL so newly funded accounts appear quickly
-				ttl = 3 * time.Second
+				freshTTL = 4 * time.Second
 			}
-			if time.Since(ent.ts) < ttl {
+			if age < freshTTL {
 				c.acctMu.RUnlock()
+				return ent.snap
+			}
+			// Stale-while-revalidate for warm found accounts (< 5m): return 0ms from hot RAM
+			// and refresh asynchronously so Telegram commands and Web pages never block on REST!
+			if ent.snap.Found && age < 5*time.Minute {
+				c.acctMu.RUnlock()
+				go func(addr string) {
+					bgCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+					defer cancel()
+					_ = c.fetchCoreAccountNetwork(bgCtx, addr)
+				}(address)
 				return ent.snap
 			}
 		}
 	}
 	c.acctMu.RUnlock()
 
-	tctx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+	return c.fetchCoreAccountNetwork(ctx, address)
+}
+
+func (c *LighterClient) fetchCoreAccountNetwork(ctx context.Context, address string) CoreAccountSnapshot {
+	key := strings.ToLower(address)
+
+	// Singleflight dedup per wallet so concurrent requests (/positions, Web tabs) share ONE REST call
+	c.acctMu.Lock()
+	if ch, busy := c.coreInFlight[key]; busy {
+		c.acctMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		c.acctMu.RLock()
+		ent, ok := c.coreCache[key]
+		c.acctMu.RUnlock()
+		if ok {
+			return ent.snap
+		}
+		return CoreAccountSnapshot{Source: "UNAVAILABLE"}
+	}
+	ch := make(chan struct{})
+	c.coreInFlight[key] = ch
+	prevEntry, hasPrev := c.coreCache[key]
+	c.acctMu.Unlock()
+
+	defer func() {
+		c.acctMu.Lock()
+		delete(c.coreInFlight, key)
+		close(ch)
+		c.acctMu.Unlock()
+	}()
+
+	tctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
 	baseURL := c.cfg.LighterAPIBase
@@ -1368,6 +1416,11 @@ func (c *LighterClient) fetchCoreAccount(ctx context.Context, address string, fo
 		c.acctByIndex[snap.AccountIndex] = key
 	}
 	c.acctMu.Unlock()
+
+	// Automatically subscribe active funded accounts to Lighter WS so positions & balances stay live in RAM 24/7
+	if snap.Found && snap.AccountIndex > 0 && c.stream != nil {
+		c.stream.PinHotAccount(key, snap.AccountIndex)
+	}
 	return snap
 }
 
@@ -1655,19 +1708,87 @@ func (c *LighterClient) fetchAllCoreAccountsURLWithErr(ctx context.Context, url,
 }
 
 // FetchEvmOnChainBalances queries Lighter EVM RPC for live native ETH and wUSDC ERC20 balances.
+// Uses stale-while-revalidate, singleflight dedup, and a circuit breaker so an unreachable or slow
+// EVM Devnet RPC NEVER stalls Telegram commands (/start, /positions) or Web portfolio loads.
 func (c *LighterClient) FetchEvmOnChainBalances(ctx context.Context, address string) EvmOnChainBalance {
 	if !evmAddrRe.MatchString(address) || c.cfg.EvmRPCURL == "" {
 		return EvmOnChainBalance{}
 	}
 	key := strings.ToLower(address)
+
 	c.acctMu.RLock()
-	if ent, ok := c.evmBalCache[key]; ok && time.Since(ent.ts) < 6*time.Second {
+	ent, hasEnt := c.evmBalCache[key]
+	failUntil := c.evmFailUntil
+	c.acctMu.RUnlock()
+
+	if hasEnt {
+		age := time.Since(ent.ts)
+		if age < 30*time.Second {
+			return ent.bal
+		}
+		// Serve warm cached value immediately (0ms) and refresh in background if RPC is healthy
+		if age < 5*time.Minute {
+			if time.Now().After(failUntil) {
+				go func(addr string) {
+					bgCtx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+					defer cancel()
+					_ = c.fetchEvmOnChainBalancesNetwork(bgCtx, addr)
+				}(address)
+			}
+			return ent.bal
+		}
+	}
+
+	// Circuit breaker: if EVM RPC is known down (either from recent balance timeout or async health probe),
+	// return immediately in 0ms instead of blocking user requests for seconds!
+	if time.Now().Before(failUntil) {
+		if hasEnt {
+			return ent.bal
+		}
+		return EvmOnChainBalance{}
+	}
+	c.rpcMu.Lock()
+	rpcChecked := !c.rpcCheckedAt.IsZero()
+	rpcUp := c.rpcReachable
+	c.rpcMu.Unlock()
+	if rpcChecked && !rpcUp {
+		if hasEnt {
+			return ent.bal
+		}
+		return EvmOnChainBalance{}
+	}
+
+	return c.fetchEvmOnChainBalancesNetwork(ctx, address)
+}
+
+func (c *LighterClient) fetchEvmOnChainBalancesNetwork(ctx context.Context, address string) EvmOnChainBalance {
+	key := strings.ToLower(address)
+
+	c.acctMu.Lock()
+	if ch, busy := c.evmInFlight[key]; busy {
+		c.acctMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		c.acctMu.RLock()
+		ent := c.evmBalCache[key]
 		c.acctMu.RUnlock()
 		return ent.bal
 	}
-	c.acctMu.RUnlock()
+	ch := make(chan struct{})
+	c.evmInFlight[key] = ch
+	prevEnt, hasPrev := c.evmBalCache[key]
+	c.acctMu.Unlock()
 
-	tctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer func() {
+		c.acctMu.Lock()
+		delete(c.evmInFlight, key)
+		close(ch)
+		c.acctMu.Unlock()
+	}()
+
+	tctx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 	defer cancel()
 
 	var ethHex, wusdcHex string
@@ -1693,12 +1814,26 @@ func (c *LighterClient) FetchEvmOnChainBalances(ctx context.Context, address str
 	}()
 	wg.Wait()
 
+	if !ethOK && !usdcOK {
+		c.acctMu.Lock()
+		c.evmFailUntil = time.Now().Add(60 * time.Second)
+		if !hasPrev {
+			c.evmBalCache[key] = evmBalCacheEntry{ts: time.Now(), bal: EvmOnChainBalance{}}
+		}
+		c.acctMu.Unlock()
+		if hasPrev {
+			return prevEnt.bal
+		}
+		return EvmOnChainBalance{}
+	}
+
 	bal := EvmOnChainBalance{
-		Reachable: ethOK || usdcOK,
+		Reachable: true,
 		Eth:       hexWeiToFloat(ethHex, 18),
 		WUsdc:     hexWeiToFloat(wusdcHex, 6),
 	}
 	c.acctMu.Lock()
+	c.evmFailUntil = time.Time{}
 	c.evmBalCache[key] = evmBalCacheEntry{ts: time.Now(), bal: bal}
 	c.acctMu.Unlock()
 	return bal

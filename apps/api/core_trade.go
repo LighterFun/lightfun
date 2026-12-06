@@ -2079,6 +2079,82 @@ func (e *Engine) ListCoreOrders(address string, limit int) []CoreOrderRecord {
 	return out
 }
 
+// GetCorePositionForMarketFast returns the active Perp or Spot position straight from the hot
+// Lighter Core account cache without blocking on EVM Devnet RPC or SQLite order/TP-SL queries.
+func (e *Engine) GetCorePositionForMarketFast(ctx context.Context, address string, marketID int, kind string) *CorePositionView {
+	if !evmAddrRe.MatchString(address) {
+		return nil
+	}
+	snap := e.lighter.FetchCoreAccount(ctx, address)
+	isSpot := strings.EqualFold(kind, "SPOT")
+	if !isSpot {
+		for _, op := range snap.Positions {
+			if op.MarketID != marketID || op.SizeBase <= 1e-10 {
+				continue
+			}
+			mark := op.AvgEntryPrice
+			if m := e.lighter.FindPerpByID(op.MarketID); m != nil && m.MarkPrice > 0 {
+				mark = m.MarkPrice
+			}
+			margin := op.AllocatedMargin
+			if margin <= 0 && op.Leverage > 0 {
+				margin = op.PositionValueUsd / op.Leverage
+			}
+			pnlPct := 0.0
+			if margin > 1e-6 {
+				pnlPct = (op.UnrealizedPnlUsd / margin) * 100
+			}
+			return &CorePositionView{
+				MarketID:         op.MarketID,
+				Symbol:           op.Symbol,
+				MarketKind:       "PERP",
+				Side:             op.Side,
+				SizeBase:         op.SizeBase,
+				EntryPrice:       op.AvgEntryPrice,
+				MarkPrice:        mark,
+				NotionalUsd:      op.PositionValueUsd,
+				MarginUsd:        margin,
+				Leverage:         op.Leverage,
+				LiquidationPrice: op.LiquidationPrice,
+				UnrealizedPnlUsd: op.UnrealizedPnlUsd,
+				RealizedPnlUsd:   op.RealizedPnlUsd,
+				UnrealizedPnlPct: pnlPct,
+				ExecutionMode:    "LIVE_LIGHTER_CORE",
+				UpdatedAt:        time.Now().UnixMilli(),
+			}
+		}
+	} else {
+		for _, a := range snap.SpotAssets {
+			if strings.EqualFold(a.Symbol, "USDC") || a.Balance <= 1e-8 {
+				continue
+			}
+			sm := e.lighter.FindSpotByBase(a.Symbol)
+			if sm == nil || sm.MarketID != marketID {
+				continue
+			}
+			val := a.Balance * sm.LastTradePrice
+			return &CorePositionView{
+				MarketID:      sm.MarketID,
+				Symbol:        sm.Symbol,
+				MarketKind:    "SPOT",
+				Side:          "SPOT",
+				SizeBase:      a.Balance,
+				EntryPrice:    sm.LastTradePrice,
+				MarkPrice:     sm.LastTradePrice,
+				NotionalUsd:   val,
+				MarginUsd:     val,
+				Leverage:      1,
+				ExecutionMode: "LIVE_LIGHTER_CORE",
+				UpdatedAt:     time.Now().UnixMilli(),
+			}
+		}
+	}
+	if e.cfg.AllowPaperTrading {
+		return e.GetCorePositionForMarket(ctx, address, marketID, kind)
+	}
+	return nil
+}
+
 // GetCorePositionForMarket returns the active Perp or Spot position for a single market if any.
 func (e *Engine) GetCorePositionForMarket(ctx context.Context, address string, marketID int, kind string) *CorePositionView {
 	port, err := e.GetCorePortfolio(ctx, address)
