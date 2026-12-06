@@ -1033,14 +1033,9 @@ func (b *Bot) renderCrossChainDepositMenu(ctx context.Context, w *TgWallet, chai
 			"",
 			"<b>Min amount: 5 USDC</b>",
 		}
-		var kb [][]tgButton
-		if destCode == "S" && chainID != "1" {
-			kb = append(kb, []tgButton{{Text: "Perps → Spot", IconID: emojiSend, CallbackData: "wsr:" + w.ID + ":P"}})
+		kb := [][]tgButton{
+			{{Text: "Back", CallbackData: "bri:" + w.ID + ":" + destCode}, {Text: "Close", CallbackData: "del"}},
 		}
-		kb = append(kb,
-			[]tgButton{{Text: "Back", CallbackData: "bri:" + w.ID + ":" + destCode}, {Text: "Bridge", CallbackData: "wbr:" + w.ID}},
-			[]tgButton{{Text: "Close", CallbackData: "del"}},
-		)
 		return strings.Join(lines, "\n"), kb
 	}
 
