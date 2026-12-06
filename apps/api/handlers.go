@@ -776,6 +776,8 @@ func NewRouter(cfg Config, eng *Engine, lighter *LighterClient, hub *EventHub, e
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		callerTgID := extractVerifiedTelegramID(r, cfg.TelegramBotToken)
+		eng.WatchDeposit(r.Context(), body.FromAddress, callerTgID, "", "Perps", res.IntentAddress)
 		writeJSON(w, http.StatusOK, res)
 	})
 

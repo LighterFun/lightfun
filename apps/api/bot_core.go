@@ -1018,6 +1018,7 @@ func (b *Bot) renderCrossChainDepositMenu(ctx context.Context, w *TgWallet, chai
 				{{Text: "Back", CallbackData: "bri:" + w.ID + ":" + destCode}},
 			}
 		}
+		b.eng.WatchDeposit(ctx, w.Address, w.TelegramID, w.Label, destLabel, res.IntentAddress)
 		walletTag := ""
 		if lbl := strings.TrimSpace(w.Label); lbl != "" {
 			walletTag = fmt.Sprintf(` "%s"`, htmlEsc(lbl))

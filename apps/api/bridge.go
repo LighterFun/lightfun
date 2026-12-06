@@ -248,6 +248,45 @@ func (c *LighterClient) CreateDepositIntent(ctx context.Context, chainID, fromAd
 	}, nil
 }
 
+// LighterBridgeRecord mirrors an item from Lighter's GET /api/v1/bridges?l1_address=... response.
+type LighterBridgeRecord struct {
+	ID                int64  `json:"id"`
+	Source            string `json:"source"`
+	SourceChainID     string `json:"source_chain_id"`
+	Amount            string `json:"amount"`
+	IntentAddress     string `json:"intent_address"`
+	Status            string `json:"status"`
+	Description       string `json:"description"`
+	CreatedAt         int64  `json:"created_at"`
+	UpdatedAt         int64  `json:"updated_at"`
+	IsExternalDeposit bool   `json:"is_external_deposit"`
+}
+
+// GetLighterBridges fetches deposit bridge history for an L1 wallet address from Lighter Core.
+func (c *LighterClient) GetLighterBridges(ctx context.Context, l1Address string) ([]LighterBridgeRecord, error) {
+	if !evmAddrRe.MatchString(l1Address) || c.cfg.LighterAPIBase == "" {
+		return nil, errors.New("valid 0x wallet address required")
+	}
+	var out struct {
+		Code    int                   `json:"code"`
+		Message string                `json:"message"`
+		Bridges []LighterBridgeRecord `json:"bridges"`
+	}
+	tctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	endpoint := c.cfg.LighterAPIBase + "/api/v1/bridges?l1_address=" + url.QueryEscape(toEIP55Address(l1Address))
+	if err := c.getJSON(tctx, endpoint, &out); err != nil {
+		return nil, err
+	}
+	if out.Code != 0 && out.Code != 200 {
+		if out.Message != "" {
+			return nil, errors.New(out.Message)
+		}
+		return nil, fmt.Errorf("bridges api error code %d", out.Code)
+	}
+	return out.Bridges, nil
+}
+
 // TransferCoreRoute moves USDC between Lighter Core Perps (route 0) and Spot (route 1).
 func (e *Engine) TransferCoreRoute(ctx context.Context, address, fromRoute, toRoute string, amountUsdc float64) (*CoreRouteTransferResult, error) {
 	return e.TransferCoreRouteForUser(ctx, 0, address, fromRoute, toRoute, amountUsdc)

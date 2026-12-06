@@ -130,6 +130,7 @@ type Engine struct {
 	webAuth    *webAuthIntentStore
 	webLaunch  *webLaunchIntentStore
 	webRoute   *webRouteIntentStore
+	deposits   *DepositWatcher
 
 	mu             sync.Mutex
 	launchLocks    sync.Map // map[string]*sync.Mutex for non-blocking per-token trade serialization
@@ -161,6 +162,18 @@ func NewEngine(cfg Config, db *sql.DB, lighter *LighterClient, hub *EventHub) *E
 		e.settlement = &CoreDirectSettlementAdapter{eng: e}
 	}
 	return e
+}
+
+func (e *Engine) AttachDepositWatcher(w *DepositWatcher) {
+	if e != nil {
+		e.deposits = w
+	}
+}
+
+func (e *Engine) WatchDeposit(ctx context.Context, address string, tgID int64, walletLabel, destBalance, intentAddr string) {
+	if e != nil && e.deposits != nil {
+		e.deposits.RegisterWatch(ctx, address, tgID, walletLabel, destBalance, intentAddr)
+	}
 }
 
 func (e *Engine) lockLaunch(launchID string) func() {

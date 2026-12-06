@@ -314,6 +314,25 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		updated_at INTEGER NOT NULL
 	) WITHOUT ROWID;
 
+	CREATE TABLE IF NOT EXISTS bridge_deposit_watches (
+		address TEXT PRIMARY KEY,
+		telegram_id INTEGER NOT NULL DEFAULT 0,
+		wallet_label TEXT NOT NULL DEFAULT '',
+		dest_balance TEXT NOT NULL DEFAULT 'Perps',
+		intent_address TEXT NOT NULL DEFAULT '',
+		last_seeded_at INTEGER NOT NULL DEFAULT 0,
+		boost_until INTEGER NOT NULL DEFAULT 0,
+		updated_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
+	CREATE TABLE IF NOT EXISTS bridge_deposits_notified (
+		bridge_id INTEGER PRIMARY KEY,
+		address TEXT NOT NULL,
+		amount_usdc REAL NOT NULL DEFAULT 0,
+		source_network TEXT NOT NULL DEFAULT '',
+		notified_at INTEGER NOT NULL
+	) WITHOUT ROWID;
+
 	CREATE TABLE IF NOT EXISTS tg_user_perps_prefs (
 		telegram_id INTEGER NOT NULL,
 		market_id INTEGER NOT NULL,

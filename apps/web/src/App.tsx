@@ -632,9 +632,17 @@ export const App: React.FC = () => {
           },
           ...prev.map((x) => ({ ...x, fresh: false })).slice(0, 11),
         ]);
+      } else if (parsed.type === "DEPOSIT_COMPLETED") {
+        const msg =
+          typeof payload.message === "string" && payload.message.trim()
+            ? payload.message.trim()
+            : `${String(payload.amountText ?? "")} USDC was deposited to your ${String(payload.balanceType ?? "Perps")} balance`.trim();
+        firePulse("buy");
+        showToast(msg, "ok");
+        window.dispatchEvent(new Event("lightfun-session-changed"));
       }
     });
-  }, [firePulse, triggerRowFlash, walletAddress]);
+  }, [firePulse, showToast, triggerRowFlash, walletAddress]);
 
   // Sync browser Back / Forward navigation with /0x..., /trade/..., /perp/..., /spot/... URLs
   useEffect(() => {

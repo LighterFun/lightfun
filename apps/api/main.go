@@ -61,6 +61,9 @@ func main() {
 		}
 	})
 	bot.Start(ctx)
+	depositWatcher := NewDepositWatcher(db, eng, lighter, hub, bot)
+	eng.AttachDepositWatcher(depositWatcher)
+	go depositWatcher.Start(ctx)
 	go PrewarmPnLCardAssets()
 	go bot.PrewarmActiveWallets(ctx)
 	if bot.emojis != nil {
