@@ -233,8 +233,13 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
     source: ChartSource;
     tf: string;
     count: number;
+    firstTime: number;
     lastTime: number;
   } | null>(null);
+  const perpRawRef = useRef<LighterCandle[]>([]);
+  const perpLoadingOlderRef = useRef(false);
+  const perpHasMoreRef = useRef(true);
+  const perpSeriesKeyRef = useRef("");
 
   const [internalSource, setInternalSource] = useState<ChartSource>("token");
   const source = controlledSource ?? internalSource;
@@ -262,10 +267,17 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
     setPerpLoading(true);
 
     const mid = perpBacking.marketId;
+    const reqKey = `${mid}:${perpTf}`;
+    perpSeriesKeyRef.current = reqKey;
+    perpLoadingOlderRef.current = false;
+    perpHasMoreRef.current = true;
+
     api
-      .marketCandles(mid, perpTf, 200)
+      .marketCandles(mid, perpTf, 500)
       .then((rows) => {
-        if (!cancelled) {
+        if (!cancelled && perpSeriesKeyRef.current === reqKey) {
+          perpRawRef.current = rows;
+          perpHasMoreRef.current = rows.length > 0;
           setPerpRawCandles(rows);
           setPerpLoading(false);
         }
@@ -281,22 +293,31 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
       const liveBar = p.candle;
       const stepMs = PERP_TF_SECONDS[perpTf] * 1000;
       setPerpRawCandles((prev) => {
-        if (prev.length === 0) return [liveBar];
+        if (prev.length === 0) {
+          perpRawRef.current = [liveBar];
+          return [liveBar];
+        }
         const last = prev[prev.length - 1];
         if (liveBar.t === last.t) {
           const next = prev.slice();
           next[next.length - 1] = liveBar;
+          perpRawRef.current = next;
           return next;
         }
         if (liveBar.t > last.t && liveBar.t <= last.t + stepMs) {
-          return [...prev, liveBar];
+          const next = [...prev, liveBar];
+          perpRawRef.current = next;
+          return next;
         }
         if (liveBar.t > last.t + stepMs) {
           // Multi-bar gap (e.g. tab sleep): refresh full contiguous tail instead of stitching a cliff.
           api
-            .marketCandles(mid, perpTf, 200)
+            .marketCandles(mid, perpTf, 500)
             .then((rows) => {
-              if (!cancelled && rows.length > 0) setPerpRawCandles(rows);
+              if (!cancelled && rows.length > 0) {
+                perpRawRef.current = rows;
+                setPerpRawCandles(rows);
+              }
             })
             .catch(() => {});
         }
@@ -309,6 +330,38 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
       unsub();
     };
   }, [source, perpBacking?.marketId, perpTf]);
+
+  const loadOlderPerpHistoryRef = useRef<() => Promise<void>>(async () => {});
+  loadOlderPerpHistoryRef.current = async () => {
+    if (source !== "perp" || !perpBacking) return;
+    if (perpLoadingOlderRef.current || !perpHasMoreRef.current) return;
+    const cur = perpRawRef.current;
+    if (cur.length === 0) return;
+    const earliestMs = cur[0]?.t ?? 0;
+    if (earliestMs <= 0) return;
+
+    const mid = perpBacking.marketId;
+    const reqKey = `${mid}:${perpTf}`;
+    if (perpSeriesKeyRef.current !== reqKey) return;
+
+    perpLoadingOlderRef.current = true;
+    try {
+      const older = await api.marketCandles(mid, perpTf, 500, earliestMs);
+      if (perpSeriesKeyRef.current !== reqKey) return;
+      const strictlyOlder = older.filter((c) => c.t > 0 && c.t < earliestMs && c.c > 0);
+      if (strictlyOlder.length === 0) {
+        perpHasMoreRef.current = false;
+        return;
+      }
+      const merged = [...strictlyOlder, ...perpRawRef.current];
+      perpRawRef.current = merged;
+      setPerpRawCandles(merged);
+    } catch {
+      // allow retry on next pan
+    } finally {
+      perpLoadingOlderRef.current = false;
+    }
+  };
 
   const tokenCandles = useMemo(
     () => buildCandles(launchId, points, TF_SECONDS[tf], totalSupply, currentMarketCap, currentPrice),
@@ -470,6 +523,20 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
     volumeSeriesRef.current = volumeSeries;
     positionPrimitiveRef.current = positionPrimitive;
 
+    let rangeRaf: number | null = null;
+    const onVisibleLogicalRangeChange = (range: { from: number; to: number } | null) => {
+      if (!range || range.from >= 160 || perpRawRef.current.length === 0) return;
+      if (rangeRaf !== null) return;
+      rangeRaf = window.requestAnimationFrame(() => {
+        rangeRaf = null;
+        const latestRange = chart.timeScale().getVisibleLogicalRange();
+        if (latestRange && latestRange.from < 160 && perpRawRef.current.length > 0) {
+          void loadOlderPerpHistoryRef.current();
+        }
+      });
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
+
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
@@ -490,6 +557,8 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
 
     return () => {
       fontDisposed = true;
+      if (rangeRaf !== null) window.cancelAnimationFrame(rangeRaf);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
       ro.disconnect();
       chart.remove();
       chartRef.current = null;
@@ -628,6 +697,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
     const ts = chart.timeScale();
     const ps = chart.priceScale("right");
     const prev = seriesStateRef.current;
+    const oldest = candles[0];
     const newest = candles[candles.length - 1];
 
     const sameContext =
@@ -637,7 +707,10 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
       prev.tf === activeTf;
 
     const canIncrementallyUpdate =
-      sameContext && candles.length >= prev.count && newest.time >= prev.lastTime;
+      sameContext &&
+      candles.length >= prev.count &&
+      oldest.time >= prev.firstTime &&
+      newest.time >= prev.lastTime;
 
     if (canIncrementallyUpdate) {
       // Only update the active/appended tail candle(s) in-place — X and Y viewports stay 100% untouched!
@@ -662,6 +735,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
         source: activeSource,
         tf: activeTf,
         count: candles.length,
+        firstTime: oldest.time,
         lastTime: newest.time,
       };
       return;
@@ -698,7 +772,18 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
       const prevSpan = Math.max(8, Math.min(220, prevLogical.to - prevLogical.from));
 
       if (prev.tf === activeTf) {
-        ts.setVisibleLogicalRange({ from: prevLogical.from, to: prevLogical.to });
+        const prepended =
+          oldest.time < prev.firstTime && candles.length > prev.count
+            ? candles.length - prev.count
+            : 0;
+        const nextFrom = prevLogical.from + prepended;
+        const nextTo = prevLogical.to + prepended;
+        ts.setVisibleLogicalRange({ from: nextFrom, to: nextTo });
+        if (prepended > 0 && nextFrom < 160 && perpHasMoreRef.current) {
+          window.requestAnimationFrame(() => {
+            void loadOlderPerpHistoryRef.current();
+          });
+        }
       } else {
         const prevLastIdx = prev.count - 1;
         const isAtLiveEdge = prevLogical.to >= prevLastIdx - 2.5;
@@ -756,6 +841,7 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
       source: activeSource,
       tf: activeTf,
       count: candles.length,
+      firstTime: oldest.time,
       lastTime: newest.time,
     };
   }, [candles, launchId, activeSource, activeTf]);

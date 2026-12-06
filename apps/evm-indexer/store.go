@@ -1013,6 +1013,10 @@ func (s *Store) GetTokenTrades(ctx context.Context, tokenAddr string, limit int)
 }
 
 func (s *Store) GetTokenCandles(ctx context.Context, tokenAddr, tf string, limit int) ([]CandleView, error) {
+	return s.GetTokenCandlesBefore(ctx, tokenAddr, tf, limit, 0)
+}
+
+func (s *Store) GetTokenCandlesBefore(ctx context.Context, tokenAddr, tf string, limit int, endTsMs int64) ([]CandleView, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 500
 	}
@@ -1027,17 +1031,35 @@ func (s *Store) GetTokenCandles(ctx context.Context, tokenAddr, tf string, limit
 		tf = "15m"
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT bucket_ms, open, high, low, close, volume_usd, trades
-		FROM (
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if endTsMs > 0 {
+		rows, err = s.pool.Query(ctx, `
 			SELECT bucket_ms, open, high, low, close, volume_usd, trades
-			FROM evm_candles
-			WHERE token_address = $1 AND tf = $2
-			ORDER BY bucket_ms DESC
-			LIMIT $3
-		) sub
-		ORDER BY bucket_ms ASC
-	`, strings.ToLower(tokenAddr), tf, limit)
+			FROM (
+				SELECT bucket_ms, open, high, low, close, volume_usd, trades
+				FROM evm_candles
+				WHERE token_address = $1 AND tf = $2 AND bucket_ms < $4
+				ORDER BY bucket_ms DESC
+				LIMIT $3
+			) sub
+			ORDER BY bucket_ms ASC
+		`, strings.ToLower(tokenAddr), tf, limit, endTsMs)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT bucket_ms, open, high, low, close, volume_usd, trades
+			FROM (
+				SELECT bucket_ms, open, high, low, close, volume_usd, trades
+				FROM evm_candles
+				WHERE token_address = $1 AND tf = $2
+				ORDER BY bucket_ms DESC
+				LIMIT $3
+			) sub
+			ORDER BY bucket_ms ASC
+		`, strings.ToLower(tokenAddr), tf, limit)
+	}
 	if err != nil {
 		return nil, err
 	}

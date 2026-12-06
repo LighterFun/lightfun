@@ -33,6 +33,7 @@ type liveCandleEntry struct {
 type hotCandleSeries struct {
 	bars         []LighterCandle // sorted ascending, continuous, up to maxHotBarsPerSeries newest bars
 	backfillDone bool
+	ramTruncated bool // true whenever SQLite holds (or may hold) bars older than bars[0]
 	lastAccess   time.Time
 }
 
@@ -164,20 +165,43 @@ func findNewestGap(rows []LighterCandle, bucketMs int64) (bool, int64) {
 }
 
 // migrateCandleStoreSchema upgrades legacy trade-only fragmented/flat SQLite candle caches
-// to schema v3 (continuous Lighter markPriceCandles OHLC + merged trade volume).
+// to schema v3 (continuous Lighter markPriceCandles OHLC + merged trade volume), and v4
+// (non-destructive: re-enables full-genesis backfill for 1m/5m/15m series previously capped at 365d).
 func (s *CandleStore) migrateCandleStoreSchema() {
 	if s == nil || s.db == nil {
 		return
 	}
 	var ver int
 	_ = s.db.QueryRow(`PRAGMA user_version`).Scan(&ver)
-	if ver >= 3 {
-		return
+	if ver < 3 {
+		_, _ = s.db.Exec(`DELETE FROM lighter_candles`)
+		_, _ = s.db.Exec(`DELETE FROM lighter_candle_sync`)
+		_, _ = s.db.Exec(`PRAGMA user_version = 3`)
+		ver = 3
+		log.Printf("candle store migrated to schema v3 (continuous mark-price OHLC + trade volume)")
 	}
-	_, _ = s.db.Exec(`DELETE FROM lighter_candles`)
-	_, _ = s.db.Exec(`DELETE FROM lighter_candle_sync`)
-	_, _ = s.db.Exec(`PRAGMA user_version = 3`)
-	log.Printf("candle store migrated to schema v3 (continuous mark-price OHLC + trade volume)")
+	if ver < 4 {
+		res, err := s.db.Exec(`
+			UPDATE lighter_candle_sync
+			SET backfill_done = 0
+			WHERE tf IN ('1m', '5m', '15m')
+			  AND backfill_done = 1
+			  AND earliest_ts > 0
+			  AND EXISTS (
+				SELECT 1 FROM lighter_candle_sync h
+				WHERE h.market_id = lighter_candle_sync.market_id
+				  AND h.tf = '1h'
+				  AND h.earliest_ts > 0
+				  AND h.earliest_ts < lighter_candle_sync.earliest_ts - 86400000
+			  )
+		`)
+		var affected int64
+		if err == nil && res != nil {
+			affected, _ = res.RowsAffected()
+		}
+		_, _ = s.db.Exec(`PRAGMA user_version = 4`)
+		log.Printf("candle store migrated to schema v4 (unlocked full-genesis backfill for %d series)", affected)
+	}
 }
 
 func (s *CandleStore) Start(ctx context.Context, enableBackfill bool) {
@@ -262,6 +286,7 @@ func (s *CandleStore) updateHotTailLocked(key candleKey, bar LighterCandle, step
 		hs.bars = append(hs.bars, cp)
 		if len(hs.bars) > maxHotBarsPerSeries {
 			hs.bars = hs.bars[len(hs.bars)-maxHotBarsPerSeries:]
+			hs.ramTruncated = true
 		}
 		hs.lastAccess = time.Now()
 	}
@@ -297,6 +322,7 @@ func (s *CandleStore) mergeHotLocked(key candleKey, incoming []LighterCandle, ma
 					merged := trimToContiguousTail(normalizeCandleContinuity(combined, bucketMs), bucketMs)
 					if len(merged) > maxHotBarsPerSeries {
 						merged = merged[len(merged)-maxHotBarsPerSeries:]
+						hs.ramTruncated = true
 					}
 					hs.bars = merged
 				}
@@ -324,6 +350,7 @@ func (s *CandleStore) mergeHotLocked(key candleKey, incoming []LighterCandle, ma
 				merged := trimToContiguousTail(normalizeCandleContinuity(combined, bucketMs), bucketMs)
 				if len(merged) > maxHotBarsPerSeries {
 					merged = merged[len(merged)-maxHotBarsPerSeries:]
+					hs.ramTruncated = true
 				}
 				hs.bars = merged
 			}
@@ -356,19 +383,22 @@ func (s *CandleStore) mergeHotLocked(key candleKey, incoming []LighterCandle, ma
 
 func (s *CandleStore) hydrateHotFromSQLite(marketID int, tf string, bucketMs int64) ([]LighterCandle, int64, bool) {
 	rows, latestTs := s.readSQLiteCandles(marketID, tf, maxHotBarsPerSeries)
+	var earliestSync int64
 	var doneInt int
 	if s.db != nil {
-		_ = s.db.QueryRow(`SELECT backfill_done FROM lighter_candle_sync WHERE market_id=? AND tf=?`, marketID, tf).Scan(&doneInt)
+		_ = s.db.QueryRow(`SELECT earliest_ts, backfill_done FROM lighter_candle_sync WHERE market_id=? AND tf=?`, marketID, tf).Scan(&earliestSync, &doneInt)
 	}
 	if len(rows) == 0 {
 		return nil, 0, doneInt != 0
 	}
 	norm := trimToContiguousTail(normalizeCandleContinuity(rows, bucketMs), bucketMs)
+	ramTruncated := len(rows) >= maxHotBarsPerSeries || (earliestSync > 0 && len(norm) > 0 && norm[0].T > earliestSync)
 	key := candleKey{marketID: marketID, tf: tf}
 	s.mu.Lock()
 	s.hot[key] = &hotCandleSeries{
 		bars:         norm,
 		backfillDone: doneInt != 0,
+		ramTruncated: ramTruncated,
 		lastAccess:   time.Now(),
 	}
 	s.mu.Unlock()
@@ -408,7 +438,10 @@ func (s *CandleStore) readHotBefore(marketID int, tf string, endTsMs int64, coun
 		return nil, false, false
 	}
 	endIdx := sort.Search(len(hs.bars), func(i int) bool { return hs.bars[i].T >= endTsMs })
-	if endIdx < countBack && !hs.backfillDone {
+	// Hot RAM keeps at most maxHotBarsPerSeries newest bars. If the requested window reaches
+	// past the left edge of RAM, ONLY treat it as complete when BOTH backfillDone is true
+	// AND RAM itself was NOT truncated (otherwise fall through to SQLite for full history!).
+	if endIdx < countBack && (!hs.backfillDone || hs.ramTruncated) {
 		s.mu.RUnlock()
 		return nil, false, false
 	}
@@ -1369,16 +1402,8 @@ func (s *CandleStore) runBackfillLoop(ctx context.Context) {
 				continue
 			}
 			if done == 0 && earliest > 0 {
-				// Walk history backward in 500-candle chunks (up to 1 year back for 1m, 3 years for 1h/1d)
-				maxLookbackMs := int64(365 * 24 * 3600 * 1000)
-				if tf == "1h" || tf == "4h" || tf == "1d" {
-					maxLookbackMs = int64(3 * 365 * 24 * 3600 * 1000)
-				}
-				cutoffMs := time.Now().UnixMilli() - maxLookbackMs
-				if earliest <= cutoffMs {
-					_, _ = s.db.Exec(`UPDATE lighter_candle_sync SET backfill_done=1 WHERE market_id=? AND tf=?`, mid, tf)
-					continue
-				}
+				// Walk history all the way back to exchange genesis (only marks backfill_done=1
+				// when Lighter Mainnet itself returns no older candles).
 				endSec := (earliest / 1000) - 1
 				if endSec > 0 {
 					_ = s.fetchAndPersistSingleflight(ctx, mid, tf, 500, endSec)

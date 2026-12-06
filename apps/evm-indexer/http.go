@@ -64,7 +64,16 @@ func NewHTTPHandler(idx *Indexer, store *Store, sse *SSEHub) http.Handler {
 			tf = "15m"
 		}
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		items, err := store.GetTokenCandles(r.Context(), resolved, tf, limit)
+		var endTsMs int64
+		if rawEnd := strings.TrimSpace(r.URL.Query().Get("endTs")); rawEnd != "" {
+			if parsed, pErr := strconv.ParseInt(rawEnd, 10, 64); pErr == nil && parsed > 0 {
+				if parsed < 1e12 {
+					parsed *= 1000
+				}
+				endTsMs = parsed
+			}
+		}
+		items, err := store.GetTokenCandlesBefore(r.Context(), resolved, tf, limit, endTsMs)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

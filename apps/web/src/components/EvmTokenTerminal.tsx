@@ -229,6 +229,33 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const candleBySecRef = useRef<Map<number, OhlcPoint>>(new Map());
+  const rawCandlesRef = useRef<EvmIndexedCandle[]>([]);
+  const loadingOlderRef = useRef(false);
+  const hasMoreHistoryRef = useRef(true);
+  const candleSourceRef = useRef<"evm" | "core">("evm");
+  const activeSeriesKeyRef = useRef("");
+  const lastChartContextRef = useRef<{
+    key: string;
+    metric: ChartMetric;
+    count: number;
+    firstTime: number;
+  } | null>(null);
+
+  // Match bridged EVM assets (e.g. WETH -> ETH, LIT -> LIT) to a live Lighter Core market as full-history fallback
+  // whenever the devnet token itself has zero DEX swap candles yet.
+  const matchedCorePerp = useMemo(() => {
+    const sym = (token?.symbol ?? "").trim().toUpperCase();
+    if (!sym) return null;
+    const alias =
+      sym === "WETH"
+        ? "ETH"
+        : sym === "WBTC"
+          ? "BTC"
+          : sym === "WSOL"
+            ? "SOL"
+            : sym;
+    return perps.find((p) => p.symbol.toUpperCase() === alias) ?? null;
+  }, [token?.symbol, perps]);
 
   const handleToggleFavorite = useCallback((key: string) => {
     setFavorites((prev) => {
@@ -317,18 +344,113 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
 
   useEffect(() => {
     let alive = true;
+    const reqKey = `${tokenAddress.toLowerCase()}:${tf}:${matchedCorePerp?.marketId ?? "none"}`;
+    activeSeriesKeyRef.current = reqKey;
+    loadingOlderRef.current = false;
+    hasMoreHistoryRef.current = true;
+    candleSourceRef.current = "evm";
+
     api
       .evmTokenCandles(tokenAddress, tf, 500)
-      .then((res) => {
-        if (alive) setCandles(res.items ?? []);
+      .then(async (res) => {
+        if (!alive || activeSeriesKeyRef.current !== reqKey) return;
+        const evmItems = res.items ?? [];
+        if (evmItems.length > 0) {
+          candleSourceRef.current = "evm";
+          hasMoreHistoryRef.current = evmItems.length >= 500;
+          rawCandlesRef.current = evmItems;
+          setCandles(evmItems);
+          return;
+        }
+        // Fallback for bridged EVM assets with 0 devnet swaps yet (e.g. WETH -> ETH, LIT -> LIT)
+        if (matchedCorePerp) {
+          const coreRows = await api.marketCandles(matchedCorePerp.marketId, tf, 500).catch(() => []);
+          if (!alive || activeSeriesKeyRef.current !== reqKey) return;
+          const mapped: EvmIndexedCandle[] = coreRows.map((c) => ({
+            t: c.t,
+            o: c.o,
+            h: c.h,
+            l: c.l,
+            c: c.c,
+            v: c.V > 0 ? c.V : c.v * c.c,
+            n: 1,
+          }));
+          candleSourceRef.current = "core";
+          hasMoreHistoryRef.current = mapped.length > 0;
+          rawCandlesRef.current = mapped;
+          setCandles(mapped);
+          return;
+        }
+        hasMoreHistoryRef.current = false;
+        rawCandlesRef.current = [];
+        setCandles([]);
       })
       .catch(() => {
-        if (alive) setCandles([]);
+        if (alive && activeSeriesKeyRef.current === reqKey) {
+          hasMoreHistoryRef.current = false;
+          rawCandlesRef.current = [];
+          setCandles([]);
+        }
       });
     return () => {
       alive = false;
     };
-  }, [tokenAddress, tf]);
+  }, [tokenAddress, tf, matchedCorePerp?.marketId]);
+
+  const loadOlderEvmHistory = useCallback(async () => {
+    if (loadingOlderRef.current || !hasMoreHistoryRef.current) return;
+    const cur = rawCandlesRef.current;
+    if (cur.length === 0) return;
+    const earliestMs = cur[0]?.t ?? 0;
+    if (earliestMs <= 0) return;
+    const reqKey = activeSeriesKeyRef.current;
+    loadingOlderRef.current = true;
+
+    try {
+      let olderItems: EvmIndexedCandle[] = [];
+      if (candleSourceRef.current === "core" && matchedCorePerp) {
+        const coreRows = await api.marketCandles(matchedCorePerp.marketId, tf, 500, earliestMs);
+        olderItems = coreRows.map((c) => ({
+          t: c.t,
+          o: c.o,
+          h: c.h,
+          l: c.l,
+          c: c.c,
+          v: c.V > 0 ? c.V : c.v * c.c,
+          n: 1,
+        }));
+      } else {
+        const res = await api.evmTokenCandles(tokenAddress, tf, 500, earliestMs);
+        olderItems = res.items ?? [];
+      }
+      if (activeSeriesKeyRef.current !== reqKey) return;
+
+      const strictlyOlder = olderItems.filter((c) => c.t > 0 && c.t < earliestMs && c.c > 0);
+      if (strictlyOlder.length === 0) {
+        hasMoreHistoryRef.current = false;
+        return;
+      }
+
+      const byTs = new Map<number, EvmIndexedCandle>();
+      for (const c of [...strictlyOlder, ...rawCandlesRef.current]) {
+        byTs.set(c.t, c);
+      }
+      const merged = Array.from(byTs.values()).sort((a, b) => a.t - b.t);
+      if (merged.length <= rawCandlesRef.current.length) {
+        hasMoreHistoryRef.current = false;
+        return;
+      }
+      rawCandlesRef.current = merged;
+      setCandles(merged);
+    } catch {
+      // ignore transient error
+    } finally {
+      loadingOlderRef.current = false;
+    }
+  }, [tokenAddress, tf, matchedCorePerp]);
+
+  const loadOlderEvmHistoryRef = useRef(loadOlderEvmHistory);
+  loadOlderEvmHistoryRef.current = loadOlderEvmHistory;
 
   // Pure push SSE subscription for live blocks, token price updates, and incoming DEX swaps
   useEffect(() => {
@@ -456,6 +578,20 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
       setHoverCandle(hit);
     });
 
+    let rangeRaf: number | null = null;
+    const onVisibleLogicalRangeChange = (range: { from: number; to: number } | null) => {
+      if (!range || range.from >= 160 || rawCandlesRef.current.length === 0) return;
+      if (rangeRaf !== null) return;
+      rangeRaf = window.requestAnimationFrame(() => {
+        rangeRaf = null;
+        const latestRange = chart.timeScale().getVisibleLogicalRange();
+        if (latestRange && latestRange.from < 160 && rawCandlesRef.current.length > 0) {
+          void loadOlderEvmHistoryRef.current();
+        }
+      });
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
+
     chartRef.current = chart;
     candleSeriesRef.current = cSeries;
     volSeriesRef.current = vSeries;
@@ -471,11 +607,14 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
     ro.observe(el);
 
     return () => {
+      if (rangeRaf !== null) window.cancelAnimationFrame(rangeRaf);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
       ro.disconnect();
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
       volSeriesRef.current = null;
+      lastChartContextRef.current = null;
     };
   }, [tokenAddress]);
 
@@ -526,17 +665,57 @@ export const EvmTokenTerminal: React.FC<EvmTokenTerminalProps> = ({
       color: c.close >= c.open ? "rgba(60, 255, 178, 0.24)" : "rgba(255, 102, 120, 0.28)",
     }));
 
+    const prevCtx = lastChartContextRef.current;
+    const curKey = `${tokenAddress.toLowerCase()}:${tf}:${candleSourceRef.current}`;
+    const prevLogical = chartRef.current?.timeScale().getVisibleLogicalRange() ?? null;
+    const firstTime = Number(chartPoints[0].time);
+
     cs.setData(cData);
     vs.setData(vData);
 
-    // Keep candles well-proportioned (avoid stretching 7 bars across the entire canvas!)
-    const visibleRight = chartPoints.length - 1 + 8;
-    const visibleLeft = Math.min(0, chartPoints.length - 48);
-    chartRef.current?.timeScale().setVisibleLogicalRange({
-      from: visibleLeft,
-      to: visibleRight,
-    });
-  }, [chartPoints, activeMetric]);
+    if (
+      prevCtx &&
+      prevCtx.key === curKey &&
+      prevLogical &&
+      chartPoints.length > prevCtx.count &&
+      firstTime < prevCtx.firstTime
+    ) {
+      // Historical bars prepended on left scroll -> preserve exact camera viewport!
+      const added = chartPoints.length - prevCtx.count;
+      const nextFrom = prevLogical.from + added;
+      const nextTo = prevLogical.to + added;
+      chartRef.current?.timeScale().setVisibleLogicalRange({
+        from: nextFrom,
+        to: nextTo,
+      });
+      if (nextFrom < 160 && hasMoreHistoryRef.current) {
+        window.requestAnimationFrame(() => {
+          void loadOlderEvmHistoryRef.current();
+        });
+      }
+    } else if (prevCtx && prevCtx.key === curKey && prevLogical) {
+      // Same series live tick or metric switch -> keep user's current pan/zoom untouched!
+      chartRef.current?.timeScale().setVisibleLogicalRange({
+        from: prevLogical.from,
+        to: prevLogical.to,
+      });
+    } else {
+      // Initial load or TF/token change -> frame newest candles cleanly
+      const visibleRight = chartPoints.length - 1 + 8;
+      const visibleLeft = Math.max(0, chartPoints.length - 96);
+      chartRef.current?.timeScale().setVisibleLogicalRange({
+        from: chartPoints.length < 48 ? Math.min(0, chartPoints.length - 48) : visibleLeft,
+        to: visibleRight,
+      });
+    }
+
+    lastChartContextRef.current = {
+      key: curKey,
+      metric: activeMetric,
+      count: chartPoints.length,
+      firstTime,
+    };
+  }, [chartPoints, activeMetric, tokenAddress, tf]);
 
   const handleCopyAddress = () => {
     const addr = token?.address || tokenAddress;

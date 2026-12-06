@@ -20,6 +20,7 @@ import { ensureWebTradingSession, hasTelegramWebAppAuth, personalSign } from "..
 import { DotMatrixIcon } from "./DotMatrixIcon";
 import { LaunchMarketCard } from "./LaunchMarketCard";
 import { MarketAvatar, preloadMarketAvatars } from "./MarketAvatar";
+import { LeverageScrubInput } from "./PerpSettingsModals";
 
 interface LaunchStudioProps {
   open: boolean;
@@ -651,12 +652,12 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-end shrink-0">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-center shrink-0">
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
                       onClick={() => setPerpDirection("LONG")}
-                      className={`h-8 text-xs font-semibold rounded-[3px] transition-colors cursor-pointer ${
+                      className={`h-9 text-xs font-semibold rounded-[3px] transition-colors cursor-pointer ${
                         perpDirection === "LONG"
                           ? "bg-[#3cffb2] text-[#032615]"
                           : "bg-white/[0.04] text-[#7e8192] hover:text-white"
@@ -667,7 +668,7 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                     <button
                       type="button"
                       onClick={() => setPerpDirection("SHORT")}
-                      className={`h-8 text-xs font-semibold rounded-[3px] transition-colors cursor-pointer ${
+                      className={`h-9 text-xs font-semibold rounded-[3px] transition-colors cursor-pointer ${
                         perpDirection === "SHORT"
                           ? "bg-[#ff335c] text-white"
                           : "bg-white/[0.04] text-[#7e8192] hover:text-white"
@@ -677,22 +678,11 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                     </button>
                   </div>
 
-                  <div>
-                    <div className="flex justify-between font-mono text-[10.5px] text-[#7e8192] mb-1">
-                      <span>Leverage</span>
-                      <span className="text-white font-semibold tabular-nums">
-                        {effectiveLeverage}x
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={1}
-                      max={maxLev}
-                      value={effectiveLeverage}
-                      onChange={(e) => setPerpLeverage(Number(e.target.value))}
-                      className="w-full accent-[#3cffb2] cursor-pointer"
-                    />
-                  </div>
+                  <LeverageScrubInput
+                    value={effectiveLeverage}
+                    maxLeverage={maxLev}
+                    onChange={setPerpLeverage}
+                  />
                 </div>
               </div>
             ) : (
@@ -846,21 +836,6 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
 
               {/* Compact Launch Summary */}
               <div className="space-y-2">
-                {isLiveCore && vaultPool && (
-                  <div className="flex items-center justify-between pb-1.5 border-b border-white/[0.06]">
-                    <span className="text-[#7e8192]">Vault Pool</span>
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded-[2px] border ${
-                        vaultPool.readyCount > 0
-                          ? "text-[#3cffb2] bg-[#3cffb2]/10 border-[#3cffb2]/30"
-                          : "text-[#f5c95c] bg-[#f5c95c]/10 border-[#f5c95c]/30"
-                      }`}
-                    >
-                      {vaultPool.readyCount} ready
-                    </span>
-                  </div>
-                )}
-
                 {mode === "EVM_PERP_BACKED" && selectedPerp && (
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[#7e8192]">Backing</span>
@@ -912,12 +887,6 @@ export const LaunchStudio: React.FC<LaunchStudioProps> = ({
                   <span className="text-[#3cffb2] font-semibold">{fmtUsd(totalTransferUsdc)}</span>
                 </div>
               </div>
-
-              {isLiveCore && vaultPool && vaultPool.readyCount === 0 && (
-                <div className="p-2 rounded-[3px] border border-[#f5c95c]/30 bg-[#f5c95c]/10 text-[10.5px] text-[#f5c95c] leading-relaxed">
-                  Vault pool has 0 pre-warmed accounts right now.
-                </div>
-              )}
             </div>
 
             {/* Pinned Deploy CTA Footer */}

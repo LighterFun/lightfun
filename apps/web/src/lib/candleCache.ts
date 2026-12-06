@@ -24,8 +24,8 @@ export interface CachedMarketDetail {
   fetchedAt: number;
 }
 
-const MAX_CACHED_SERIES = 72; // up to 12 markets x 6 TFs warm in browser RAM
-const MAX_CACHED_BARS_PER_SERIES = 3000;
+const MAX_CACHED_SERIES = 48; // up to 8 markets x 6 TFs warm in browser RAM
+const MAX_CACHED_BARS_PER_SERIES = 15000;
 const MAX_CACHED_DETAILS = 48;
 
 const seriesCache = new Map<string, CachedCandleEntry>();

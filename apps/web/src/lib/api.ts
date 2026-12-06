@@ -347,10 +347,19 @@ export const api = {
     address: string,
     tf: "1m" | "5m" | "15m" | "1h" | "4h" | "1d" = "15m",
     limit = 500,
-  ) =>
-    request<{ tf: string; items: EvmIndexedCandle[] }>(
-      `/api/evm/tokens/${encodeURIComponent(address)}/candles?tf=${encodeURIComponent(tf)}&limit=${limit}`,
-    ),
+    endTs?: number,
+  ) => {
+    const sp = new URLSearchParams({
+      tf,
+      limit: String(limit),
+    });
+    if (typeof endTs === "number" && Number.isFinite(endTs) && endTs > 0) {
+      sp.set("endTs", String(Math.floor(endTs)));
+    }
+    return request<{ tf: string; items: EvmIndexedCandle[] }>(
+      `/api/evm/tokens/${encodeURIComponent(address)}/candles?${sp.toString()}`,
+    );
+  },
 
   evmTokenHolders: (address: string, limit = 50) =>
     request<{ items: EvmIndexedHolder[] }>(

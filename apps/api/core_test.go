@@ -1135,3 +1135,60 @@ func TestTelegramBotTpSlHelpers(t *testing.T) {
 		t.Fatalf("unexpected active TP/SL lookup: tp=%+v sl=%+v", tp, sl)
 	}
 }
+
+func TestCandleStoreHotRAMTruncationFallsThroughToSQLite(t *testing.T) {
+	tmpDir := t.TempDir()
+	db, err := OpenDB(filepath.Join(tmpDir, "ram_trunc.db"))
+	if err != nil {
+		t.Fatalf("OpenDB: %v", err)
+	}
+	defer db.Close()
+
+	cfg := Config{LighterAPIBase: "http://127.0.0.1:1"}
+	lighter := NewLighterClient(cfg)
+	cs := NewCandleStore(db, lighter, NewEventHub())
+	lighter.AttachRealtime(cs, nil)
+
+	// Persist 1600 contiguous 15m bars (> maxHotBarsPerSeries = 1200) and mark backfill_done = 1
+	const totalBars = maxHotBarsPerSeries + 400
+	const bucketMs int64 = 15 * 60 * 1000
+	nowBucket := (time.Now().UnixMilli() / bucketMs) * bucketMs
+	all := make([]LighterCandle, 0, totalBars)
+	for i := 0; i < totalBars; i++ {
+		ts := nowBucket - int64(totalBars-1-i)*bucketMs
+		px := 2.0 + float64(i)*0.001
+		all = append(all, LighterCandle{T: ts, O: px, H: px + 0.01, L: px - 0.01, C: px, V: 100, Q: 200})
+	}
+	if err := cs.persistBatch(120, "15m", all, true); err != nil {
+		t.Fatalf("persistBatch: %v", err)
+	}
+
+	// Hydrate hot RAM from SQLite (holds only newest 1200 bars; ramTruncated must be true)
+	hotBars, _, done := cs.hydrateHotFromSQLite(120, "15m", bucketMs)
+	if !done || len(hotBars) != maxHotBarsPerSeries {
+		t.Fatalf("expected %d hydrated hot bars with done=true, got len=%d done=%v", maxHotBarsPerSeries, len(hotBars), done)
+	}
+
+	// Scrolling past the 1200-bar hot RAM boundary MUST fall through to SQLite and return ALL 400 older bars!
+	ramOldest := hotBars[0].T
+	older, err := cs.GetCandlesBefore(context.Background(), 120, "15m", 500, ramOldest)
+	if err != nil {
+		t.Fatalf("GetCandlesBefore across RAM boundary: %v", err)
+	}
+	if len(older) != 400 {
+		t.Fatalf("expected 400 older bars from SQLite beyond 1200-bar RAM window, got %d", len(older))
+	}
+	if older[0].T != all[0].T || older[len(older)-1].T != ramOldest-bucketMs {
+		t.Fatalf("unexpected older range: got [%d..%d] want [%d..%d]", older[0].T, older[len(older)-1].T, all[0].T, ramOldest-bucketMs)
+	}
+
+	// Partial overlap across the RAM boundary (e.g. 20 bars inside RAM + 480 in SQLite) must also return full 500 bars
+	nearBoundary := hotBars[20].T
+	spanning, err := cs.GetCandlesBefore(context.Background(), 120, "15m", 500, nearBoundary)
+	if err != nil {
+		t.Fatalf("GetCandlesBefore spanning RAM boundary: %v", err)
+	}
+	if len(spanning) != 420 {
+		t.Fatalf("expected 420 contiguous bars spanning RAM+SQLite boundary, got %d", len(spanning))
+	}
+}
