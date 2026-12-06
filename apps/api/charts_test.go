@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"image"
 	"image/color"
+	_ "image/jpeg"
 	"image/png"
 	"math"
+	"net/http"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -210,4 +213,148 @@ func TestChartYAxisDollarAlignmentWithCurrentPricePill(t *testing.T) {
 		HasChange:   true,
 		FormatValue: fmtChartPrice,
 	}, 59800-redPad, 62500+redPad, "$60,100.0", "")
+}
+
+func loadOptionalIcon(pathOrURL string) image.Image {
+	if pathOrURL == "" {
+		return nil
+	}
+	if len(pathOrURL) > 8 && (pathOrURL[:7] == "http://" || pathOrURL[:8] == "https://") {
+		c := &http.Client{Timeout: 5 * time.Second}
+		resp, err := c.Get(pathOrURL)
+		if err != nil {
+			return nil
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil
+		}
+		img, _, err := image.Decode(resp.Body)
+		if err != nil {
+			return nil
+		}
+		return img
+	}
+	raw, err := os.ReadFile(pathOrURL)
+	if err != nil {
+		return nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	return img
+}
+
+func TestRenderUnifiedPnLCards(t *testing.T) {
+	previewDir := os.Getenv("PNL_PREVIEW_DIR")
+	var litIcon, btcIcon, lfunIcon image.Image
+	if previewDir != "" {
+		_ = os.MkdirAll(previewDir, 0o755)
+		litIcon = loadOptionalIcon("https://assets.lighter.xyz/fe/token/lit.png")
+		btcIcon = loadOptionalIcon("https://assets.lighter.xyz/fe/token/btc.png")
+		lfunIcon = loadOptionalIcon(filepath.Join("..", "web", "public", "tokens", "lfun.png"))
+	}
+
+	cases := []struct {
+		name   string
+		render func() ([]byte, error)
+	}{
+		{
+			name: "pnl_perp_profit",
+			render: func() ([]byte, error) {
+				return RenderCorePnLCardPNG(&CorePositionView{
+					MarketID:         120,
+					Symbol:           "LIT",
+					MarketKind:       "PERP",
+					Side:             "LONG",
+					SizeBase:         23600,
+					EntryPrice:       2.1101,
+					MarkPrice:        4.2148,
+					NotionalUsd:      99469,
+					MarginUsd:        10000,
+					Leverage:         5,
+					UnrealizedPnlUsd: 49670,
+					UnrealizedPnlPct: 496.7,
+				}, "0x1234567890abcdef1234567890abcdef12345678", litIcon)
+			},
+		},
+		{
+			name: "pnl_perp_loss",
+			render: func() ([]byte, error) {
+				return RenderCorePnLCardPNG(&CorePositionView{
+					MarketID:         1,
+					Symbol:           "BTC",
+					MarketKind:       "PERP",
+					Side:             "SHORT",
+					SizeBase:         1.15,
+					EntryPrice:       43250,
+					MarkPrice:        44328,
+					NotionalUsd:      50977,
+					MarginUsd:        5000,
+					Leverage:         10,
+					UnrealizedPnlUsd: -1240,
+					UnrealizedPnlPct: -24.8,
+				}, "0x1234567890abcdef1234567890abcdef12345678", btcIcon)
+			},
+		},
+		{
+			name: "pnl_spot",
+			render: func() ([]byte, error) {
+				return RenderCorePnLCardPNG(&CorePositionView{
+					MarketID:         2049,
+					Symbol:           "LIT/USDC",
+					MarketKind:       "SPOT",
+					Side:             "SPOT",
+					SizeBase:         1265.95,
+					EntryPrice:       1.9748,
+					MarkPrice:        3.4282,
+					NotionalUsd:      4340,
+					UnrealizedPnlUsd: 1840,
+					UnrealizedPnlPct: 73.6,
+				}, "0x1234567890abcdef1234567890abcdef12345678", litIcon)
+			},
+		},
+		{
+			name: "pnl_lightfun",
+			render: func() ([]byte, error) {
+				return RenderPnLCardWithIconPNG(&PortfolioPosition{
+					LaunchID:          "lnch_lfun_demo",
+					Symbol:            "LFUN",
+					Name:              "LightFun",
+					Mode:              "EVM_PERP_BACKED",
+					Realm:             "LIGHTER_CORE",
+					Balance:           25_000_000,
+					PriceUsdc:         0.0001679,
+					MarketCapUsdc:     167900,
+					ValueUsdc:         4197,
+					AvgEntryPriceUsdc: 0.00003204,
+					CostBasisUsdc:     801,
+					UnrealizedPnlUsdc: 3396,
+					UnrealizedPnlPct:  424.0,
+				}, "0x1234567890abcdef1234567890abcdef12345678", lfunIcon)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		raw, err := tc.render()
+		if err != nil {
+			t.Fatalf("%s: render failed: %v", tc.name, err)
+		}
+		dec, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s: decode failed: %v", tc.name, err)
+		}
+		if dec.Bounds().Dx() != pnlCardW || dec.Bounds().Dy() != pnlCardH {
+			t.Fatalf("%s: unexpected size %dx%d, want %dx%d", tc.name, dec.Bounds().Dx(), dec.Bounds().Dy(), pnlCardW, pnlCardH)
+		}
+		if previewDir != "" {
+			outPath := filepath.Join(previewDir, tc.name+".png")
+			if err := os.WriteFile(outPath, raw, 0o644); err != nil {
+				t.Fatalf("%s: write preview failed: %v", tc.name, err)
+			}
+			t.Logf("%s saved to %s (%d bytes)", tc.name, outPath, len(raw))
+		}
+	}
 }

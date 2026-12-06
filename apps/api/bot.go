@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"image"
 	"log"
 	"math"
 	"strconv"
@@ -700,7 +701,11 @@ func (b *Bot) handlePnLCommand(ctx context.Context, chatID int64, w *TgWallet, a
 		_, _ = b.tg.sendRich(ctx, chatID, "No open position found for PNL card.", nil, nil, nil, "")
 		return
 	}
-	pngBytes, err := RenderPnLCardPNG(target, w.Address)
+	var launchIcon image.Image
+	if d, err := b.eng.GetLaunchDetail(target.LaunchID); err == nil && d != nil {
+		launchIcon = b.resolveLaunchChartAvatar(ctx, d)
+	}
+	pngBytes, err := RenderPnLCardWithIconPNG(target, w.Address, launchIcon)
 	if err != nil {
 		return
 	}
@@ -1024,7 +1029,11 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 			b.tg.answerCallback(ctx, cb.ID, "No open position", true)
 			return
 		}
-		pngBytes, err := RenderPnLCardPNG(pos, w.Address)
+		var launchIcon image.Image
+		if d, err := b.eng.GetLaunchDetail(pos.LaunchID); err == nil && d != nil {
+			launchIcon = b.resolveLaunchChartAvatar(ctx, d)
+		}
+		pngBytes, err := RenderPnLCardWithIconPNG(pos, w.Address, launchIcon)
 		if err != nil {
 			b.tg.answerCallback(ctx, cb.ID, "Render failed", true)
 			return
