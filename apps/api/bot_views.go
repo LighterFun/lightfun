@@ -1178,7 +1178,7 @@ func (b *Bot) renderTokenCard(ctx context.Context, u *TgUser, w *TgWallet, launc
 		utilRow = append(utilRow, tgButton{Text: "PNL Card", CallbackData: "pc:" + d.ID})
 	}
 	if pageURL := b.launchPageURL(d); pageURL != "" {
-		utilRow = append(utilRow, tgButton{Text: "Open Web", IconID: emojiWebsite, URL: pageURL})
+		utilRow = append(utilRow, tgButton{Text: "Open Web", IconID: emojiLightFun, URL: pageURL})
 	}
 	rows = append(rows, utilRow)
 
@@ -1258,7 +1258,7 @@ func (b *Bot) renderQuickPriceCard(ctx context.Context, d *LaunchDetail, isGroup
 		if pageURL := b.launchPageURL(d); pageURL != "" {
 			row = append(row, tgButton{
 				Text:   "Open Web",
-				IconID: emojiWebsite,
+				IconID: emojiLightFun,
 				URL:    pageURL,
 			})
 		}

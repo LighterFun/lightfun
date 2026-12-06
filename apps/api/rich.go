@@ -237,9 +237,9 @@ func resolveButtonIcon(b tgButton) (label string, iconID string) {
 		return label, emojiPNL
 	case lower == "deposit" || strings.HasPrefix(lower, "deposit "):
 		return label, emojiBridge
-	case lower == "open web" || lower == "open lightfun" || lower == "lightfun web" || lower == "market page" || lower == "trading page" || lower == "explorer" || strings.HasPrefix(lower, "open @") || strings.Contains(lower, "faucet"):
+	case lower == "market page" || lower == "trading page" || lower == "explorer" || strings.HasPrefix(lower, "open @") || strings.Contains(lower, "faucet"):
 		return label, emojiWebsite
-	case lower == "launch" || lower == "lightfun" || strings.HasPrefix(lower, "launch "):
+	case lower == "open web" || lower == "open lightfun" || lower == "lightfun web" || lower == "launch" || lower == "lightfun" || strings.HasPrefix(lower, "launch "):
 		return label, emojiLightFun
 	case lower == "add wallet" || lower == "create wallet" || lower == "import key" || lower == "import wallet" || lower == "link web wallet":
 		return label, emojiAction

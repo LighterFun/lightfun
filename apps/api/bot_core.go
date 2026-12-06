@@ -254,7 +254,7 @@ func (b *Bot) buildCorePerpGroupRows(p *LighterPerpMarket) [][]tgButton {
 	if pageURL := b.coreMarketPageURL("perp", p.Symbol, p.MarketID); pageURL != "" {
 		row = append(row, tgButton{
 			Text:   "Open Web",
-			IconID: emojiWebsite,
+			IconID: emojiLightFun,
 			URL:    pageURL,
 		})
 	}
@@ -297,7 +297,7 @@ func (b *Bot) buildCoreSpotGroupRows(s *LighterSpotMarket, spotEmojiID string) [
 	if pageURL := b.coreMarketPageURL("spot", pair, s.MarketID); pageURL != "" {
 		row = append(row, tgButton{
 			Text:   "Open Web",
-			IconID: emojiWebsite,
+			IconID: emojiLightFun,
 			URL:    pageURL,
 		})
 	}
@@ -595,7 +595,7 @@ func (b *Bot) sendCorePerpCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		if pageURL := b.coreMarketPageURL("perp", p.Symbol, p.MarketID); pageURL != "" {
 			rows = append(rows, []tgButton{{
 				Text:   "Open Web",
-				IconID: emojiWebsite,
+				IconID: emojiLightFun,
 				URL:    pageURL,
 			}})
 		}
@@ -722,7 +722,7 @@ func (b *Bot) sendCoreSpotCard(ctx context.Context, chatID, msgID int64, u *TgUs
 		if pageURL := b.coreMarketPageURL("spot", pairLabel, s.MarketID); pageURL != "" {
 			pageRow = append(pageRow, tgButton{
 				Text:   "Open Web",
-				IconID: emojiWebsite,
+				IconID: emojiLightFun,
 				URL:    pageURL,
 			})
 		}

@@ -1290,6 +1290,10 @@ func TestGroupChartButtonsPerpSpotAndLaunch(t *testing.T) {
 	bot.emojis.emojiIDs[emojiCacheKey(emojiNamespaceSpot, spotEmojiKey("LIT", "USDC"))] = "555999888777666"
 	bot.emojis.mu.Unlock()
 
+	prevLF := getActiveLightFunEmojiID()
+	setActiveLightFunEmojiID("555000111222333")
+	defer setActiveLightFunEmojiID(prevLF)
+
 	// 1. Perps group card -> [ Open Long/Short ] [ Open Web ]
 	litPerp := &LighterPerpMarket{MarketID: 24, Symbol: "LIT", MaxLeverage: 5}
 	perpRows := bot.buildCorePerpGroupRows(litPerp)
@@ -1300,14 +1304,14 @@ func TestGroupChartButtonsPerpSpotAndLaunch(t *testing.T) {
 		perpRows[0][0].URL != "https://t.me/LightFun_Bot?start=perp_24" {
 		t.Fatalf("perp button 1 mismatch: %+v", perpRows[0][0])
 	}
-	if perpRows[0][1].Text != "Open Web" || perpRows[0][1].IconID != emojiWebsite ||
+	if perpRows[0][1].Text != "Open Web" || perpRows[0][1].IconID != emojiLightFun ||
 		perpRows[0][1].URL != "http://146.0.74.171/trade/LIT" {
 		t.Fatalf("perp button 2 mismatch: %+v", perpRows[0][1])
 	}
 	perpRM := buildRichMessage("<b>LIT</b>", nil, perpRows, "")
 	perpHTML, _ := perpRM["html"].(string)
 	if !strings.Contains(perpHTML, `url="https://t.me/LightFun_Bot?start=perp_24">Open Long/Short</tg-button>`) ||
-		!strings.Contains(perpHTML, `url="http://146.0.74.171/trade/LIT"><tg-emoji emoji-id="`+emojiWebsite+`">🔗</tg-emoji> Open Web</tg-button>`) {
+		!strings.Contains(perpHTML, `url="http://146.0.74.171/trade/LIT"><tg-emoji emoji-id="555000111222333">🔥</tg-emoji> Open Web</tg-button>`) {
 		t.Fatalf("perp rich html mismatch:\n%s", perpHTML)
 	}
 
