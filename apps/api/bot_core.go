@@ -1350,15 +1350,16 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 		}
 		mid, _ := strconv.Atoi(parts[1])
 		tf := parts[2]
+		prePos := b.eng.GetCorePositionForMarketFast(ctx, w.Address, mid, "PERP")
 		rec, err := b.eng.CloseCorePositionForUser(ctx, u.TelegramID, w.Address, mid, "PERP", 100)
 		if err != nil {
 			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, "Closed "+rec.Symbol+" position", false)
-		note := fmt.Sprintf("%s Closed <b>%s</b> position (%s @ <b>%s</b>)",
-			emojiTag(emojiConfirm), htmlEsc(rec.Symbol), htmlEsc(fmtCompactUSD(rec.NotionalUsd)), htmlEsc(fmtCoreCardPrice(rec.Price)))
-		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, mid, tf, note, false, true)
+		lev, posSide, pnlUsd, pnlPct := resolvePerpCloseMeta(prePos, rec, 100)
+		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, mid, tf, "", false, true)
+		b.sendTradeConfirmation(ctx, chatID, formatPerpCloseConfirm(100, rec.Symbol, lev, posSide, rec.Price, pnlUsd, pnlPct))
 
 	case "cw": // Switch wallet right inside Perp/Spot card: cw:<walletID>:<P|S>:<mid>:<tf>
 		if len(parts) < 5 {
@@ -1467,15 +1468,23 @@ func (b *Bot) handleCoreCallback(ctx context.Context, cb *tgCallbackQuery, u *Tg
 		}
 		pct, _ := strconv.ParseFloat(parts[3], 64)
 		tf := parts[4]
+		var prePos *CorePositionView
+		if kind == "PERP" {
+			prePos = b.eng.GetCorePositionForMarketFast(ctx, w.Address, mid, "PERP")
+		}
 		rec, err := b.eng.CloseCorePositionForUser(ctx, u.TelegramID, w.Address, mid, kind, pct)
 		if err != nil {
 			b.tg.answerCallback(ctx, cb.ID, err.Error(), true)
 			return
 		}
 		b.tg.answerCallback(ctx, cb.ID, fmt.Sprintf("Closed %.0f%% %s", pct, rec.Symbol), false)
-		note := fmt.Sprintf("%s Closed %.0f%% <b>%s</b> (%s @ <b>%s</b>)",
-			emojiTag(emojiConfirm), pct, htmlEsc(rec.Symbol), htmlEsc(fmtCompactUSD(rec.NotionalUsd)), htmlEsc(fmtCoreCardPrice(rec.Price)))
-		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, mid, tf, note, false, true)
+		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, mid, tf, "", false, true)
+		if kind == "PERP" {
+			lev, posSide, pnlUsd, pnlPct := resolvePerpCloseMeta(prePos, rec, pct)
+			b.sendTradeConfirmation(ctx, chatID, formatPerpCloseConfirm(pct, rec.Symbol, lev, posSide, rec.Price, pnlUsd, pnlPct))
+		} else {
+			b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("SELL", rec.Symbol, rec.NotionalUsd))
+		}
 
 	case "ccx": // Legacy custom close %: ccx:<mid>:<P|S>:<tf>
 		if len(parts) < 4 {
@@ -1576,11 +1585,38 @@ func (b *Bot) execCorePerpOrderAndRender(ctx context.Context, cbID string, chatI
 		}
 		return
 	}
-	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("%s %s %dX ($%.0f)", rec.Side, rec.Symbol, lev, marginUsd), false)
-	note := fmt.Sprintf("%s Opened <b>%s %dX %s</b> · Notional <b>%s</b> @ <b>%s</b>",
-		emojiTag(emojiConfirm), htmlEsc(rec.Side), lev, htmlEsc(rec.Symbol),
-		htmlEsc(fmtCompactUSD(rec.NotionalUsd)), htmlEsc(fmtCoreCardPrice(rec.Price)))
-	b.renderCoreCardDirect(ctx, chatID, msgID, u, w, p.MarketID, tf, note, false, true)
+	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("%s %s %dx ($%.0f)", rec.Side, rec.Symbol, lev, marginUsd), false)
+	if msgID > 0 {
+		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, p.MarketID, tf, "", false, true)
+	}
+	b.sendTradeConfirmation(ctx, chatID, formatPerpOpenConfirm(marginUsd, rec.Symbol, lev, rec.Side, rec.Price))
+}
+
+func resolvePerpCloseMeta(prePos *CorePositionView, rec *CoreOrderRecord, pct float64) (lev int, posSide string, pnlUsd, pnlPct float64) {
+	lev = 1
+	if rec != nil {
+		if strings.EqualFold(rec.Side, "SHORT") {
+			posSide = "LONG"
+		} else {
+			posSide = "SHORT"
+		}
+		if rec.Leverage >= 1 {
+			lev = int(math.Round(rec.Leverage))
+		}
+	}
+	if prePos != nil {
+		if prePos.Leverage >= 1 {
+			lev = int(math.Round(prePos.Leverage))
+		}
+		if prePos.Side == "LONG" || prePos.Side == "SHORT" {
+			posSide = prePos.Side
+		}
+		totUsd, totPct := calcCorePosTotalPnl(prePos)
+		frac := math.Max(0, math.Min(1, pct/100.0))
+		pnlUsd = totUsd * frac
+		pnlPct = totPct
+	}
+	return lev, posSide, pnlUsd, pnlPct
 }
 
 func (b *Bot) execCoreSpotBuyAndRender(ctx context.Context, cbID string, chatID, msgID int64, u *TgUser, w *TgWallet, marketID int, amountUsd float64, tf string) {
@@ -1609,10 +1645,14 @@ func (b *Bot) execCoreSpotBuyAndRender(ctx context.Context, cbID string, chatID,
 		return
 	}
 	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("Bought %s %s", fmtQty(rec.SizeBase), s.BaseSymbol), false)
-	note := fmt.Sprintf("%s Bought <b>%s %s</b> for <b>%s</b> @ <b>%s</b>",
-		emojiTag(emojiConfirm), htmlEsc(fmtQty(rec.SizeBase)), htmlEsc(s.BaseSymbol),
-		htmlEsc(fmtCompactUSD(rec.NotionalUsd)), htmlEsc(fmtCoreCardPrice(rec.Price)))
-	b.renderCoreCardDirect(ctx, chatID, msgID, u, w, s.MarketID, tf, note, false, true)
+	if msgID > 0 {
+		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, s.MarketID, tf, "", false, true)
+	}
+	usdAmt := rec.NotionalUsd
+	if usdAmt <= 0 {
+		usdAmt = amountUsd
+	}
+	b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("BUY", s.BaseSymbol, usdAmt))
 }
 
 func (b *Bot) execCoreSpotSellPctAndRender(ctx context.Context, cbID string, chatID, msgID int64, u *TgUser, w *TgWallet, marketID int, pct float64, tf string) {
@@ -1632,8 +1672,8 @@ func (b *Bot) execCoreSpotSellPctAndRender(ctx context.Context, cbID string, cha
 		return
 	}
 	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("Sold %.0f%% %s", pct, s.BaseSymbol), false)
-	note := fmt.Sprintf("%s Sold <b>%s %s</b> for <b>%s</b> @ <b>%s</b>",
-		emojiTag(emojiConfirm), htmlEsc(fmtQty(rec.SizeBase)), htmlEsc(s.BaseSymbol),
-		htmlEsc(fmtCompactUSD(rec.NotionalUsd)), htmlEsc(fmtCoreCardPrice(rec.Price)))
-	b.renderCoreCardDirect(ctx, chatID, msgID, u, w, s.MarketID, tf, note, false, true)
+	if msgID > 0 {
+		b.renderCoreCardDirect(ctx, chatID, msgID, u, w, s.MarketID, tf, "", false, true)
+	}
+	b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("SELL", s.BaseSymbol, rec.NotionalUsd))
 }

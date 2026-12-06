@@ -1296,6 +1296,22 @@ func (b *Bot) handleCallback(ctx context.Context, cb *tgCallbackQuery) {
 		body, kb := b.renderWalletManage(ctx, u, target, "")
 		b.renderTo(ctx, chatID, msgID, body, kb)
 
+	case "wb": // Wallet-scoped bucket positions (Spot / Perps / EVM / LightFun): wb:<S|P|E|L>:<walletID>[:<page>]
+		b.clearSession(u.TelegramID)
+		if len(parts) < 3 {
+			return
+		}
+		bucket := parts[1]
+		walletID := parts[2]
+		page := 0
+		if len(parts) > 3 {
+			page, _ = strconv.Atoi(parts[3])
+		}
+		target := b.findUserWalletByID(u, w, walletID)
+		b.tg.answerCallback(ctx, cb.ID, "", false)
+		body, kb := b.renderWalletBucketView(ctx, u, w, bucket, target, page)
+		b.renderTo(ctx, chatID, msgID, body, kb)
+
 	case "wa": // Add wallet menu: Create wallet / Import key / Link web wallet
 		b.clearSession(u.TelegramID)
 		b.tg.answerCallback(ctx, cb.ID, "", false)
@@ -1790,7 +1806,10 @@ func (b *Bot) execBuyAndRender(ctx context.Context, cbID string, chatID, msgID i
 		return
 	}
 	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("Bought %s for %s", detail.Symbol, fmtWholeMoney(tr.UsdcAmount)), false)
-	b.sendTokenCard(ctx, chatID, msgID, u, w, launchID, "5m", tradeReceiptLine("BUY", detail.Symbol, tr.UsdcAmount, detail.MarketCapUsdc))
+	if msgID > 0 {
+		b.sendTokenCard(ctx, chatID, msgID, u, w, launchID, "5m", "")
+	}
+	b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("BUY", detail.Symbol, tr.UsdcAmount))
 }
 
 func (b *Bot) execSellPctAndRender(ctx context.Context, cbID string, chatID, msgID int64, u *TgUser, w *TgWallet, launchID string, pct float64) {
@@ -1812,7 +1831,10 @@ func (b *Bot) execSellPctAndRender(ctx context.Context, cbID string, chatID, msg
 	}
 	netUsdc := math.Max(0, tr.UsdcAmount-tr.FeeTotalUsdc)
 	b.tg.answerCallback(ctx, cbID, fmt.Sprintf("Sold %s for %s", detail.Symbol, fmtWholeMoney(netUsdc)), false)
-	b.sendTokenCard(ctx, chatID, msgID, u, w, launchID, "5m", tradeReceiptLine("SELL", detail.Symbol, netUsdc, detail.MarketCapUsdc))
+	if msgID > 0 {
+		b.sendTokenCard(ctx, chatID, msgID, u, w, launchID, "5m", "")
+	}
+	b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("SELL", detail.Symbol, netUsdc))
 }
 
 func parseTimeframe(s string) (string, bool) {

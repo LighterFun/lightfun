@@ -442,9 +442,15 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Back", CallbackData: fmt.Sprintf("cm:%d:%s:%d", mid, tf, lev)}}}, nil, "")
 			return
 		}
-		note := fmt.Sprintf("%s <b>%s %s</b> %s @ <b>%s</b>",
-			emojiTag(emojiConfirm), rec.Side, htmlEsc(rec.Symbol), fmtWholeMoney(rec.NotionalUsd), fmtPriceShort(rec.Price))
-		b.sendCoreTradeCard(ctx, chatID, 0, u, w, mid, tf, lev, note, false)
+		if kind == "PERP" {
+			b.sendTradeConfirmation(ctx, chatID, formatPerpOpenConfirm(amt, rec.Symbol, lev, rec.Side, rec.Price))
+		} else {
+			usdAmt := rec.NotionalUsd
+			if usdAmt <= 0 {
+				usdAmt = amt
+			}
+			b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm(rec.Side, rec.Symbol, usdAmt))
+		}
 
 	case inCoreCustomSell:
 		pct, err := parsePositiveNum(text)
@@ -462,14 +468,21 @@ func (b *Bot) handlePendingInput(ctx context.Context, chatID int64, msg *tgMessa
 			kind = "SPOT"
 		}
 		tf := p[2]
+		var prePos *CorePositionView
+		if kind == "PERP" {
+			prePos = b.eng.GetCorePositionForMarketFast(ctx, w.Address, mid, "PERP")
+		}
 		rec, err := b.eng.CloseCorePositionForUser(ctx, u.TelegramID, w.Address, mid, kind, pct)
 		if err != nil {
 			_, _ = b.tg.sendRich(ctx, chatID, htmlEsc(err.Error()), nil, [][]tgButton{{{Text: "Back", CallbackData: fmt.Sprintf("cm:%d:%s:5", mid, tf)}}}, nil, "")
 			return
 		}
-		note := fmt.Sprintf("%s Closed %.0f%% <b>%s</b> (%s @ <b>%s</b>)",
-			emojiTag(emojiConfirm), pct, htmlEsc(rec.Symbol), fmtWholeMoney(rec.NotionalUsd), fmtPriceShort(rec.Price))
-		b.sendCoreTradeCard(ctx, chatID, 0, u, w, mid, tf, 5, note, false)
+		if kind == "PERP" {
+			closeLev, posSide, pnlUsd, pnlPct := resolvePerpCloseMeta(prePos, rec, pct)
+			b.sendTradeConfirmation(ctx, chatID, formatPerpCloseConfirm(pct, rec.Symbol, closeLev, posSide, rec.Price, pnlUsd, pnlPct))
+		} else {
+			b.sendTradeConfirmation(ctx, chatID, formatSpotOrLaunchTradeConfirm("SELL", rec.Symbol, rec.NotionalUsd))
+		}
 
 	case inCoreRouteCustom:
 		amt, err := parsePositiveNum(text)

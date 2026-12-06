@@ -55,7 +55,84 @@ func isPartnerAttributionError(err error) bool {
 	return strings.Contains(low, "integrator") ||
 		strings.Contains(low, "21520") ||
 		strings.Contains(low, "21150") ||
+		strings.Contains(low, "21149") ||
+		strings.Contains(low, "not approved") ||
 		strings.Contains(low, "attribution")
+}
+
+// ensureZeroFeeIntegratorApproved submits a one-time L2-only ApproveIntegrator transaction with
+// strictly 0/0/0/0 fees so Lighter Core accepts Partner Attribution (IntegratorAccountIndex) on
+// subsequent CreateOrder calls without requiring an L1 wallet signature or Plus/Premium tier.
+func (e *Engine) ensureZeroFeeIntegratorApproved(ctx context.Context, address string, txClient *lighterclient.TxClient, keyIdx uint8, curNonce int64, force bool) (int64, bool) {
+	if e == nil || txClient == nil || e.lighter == nil {
+		return curNonce, false
+	}
+	integratorIdx := e.cfg.LighterIntegratorAccountIndex
+	acctIdx := txClient.GetAccountIndex()
+	if integratorIdx <= 0 || acctIdx <= 0 || integratorIdx == acctIdx {
+		return curNonce, false
+	}
+	cacheKey := fmt.Sprintf("%d:%d", acctIdx, integratorIdx)
+	if !force {
+		if v, ok := e.integratorApproved.Load(cacheKey); ok && v.(bool) {
+			return curNonce, true
+		}
+		if e.db != nil {
+			var approvedIdx int64
+			_ = e.db.QueryRow(`SELECT integrator_approved_index FROM lighter_api_keys WHERE address=? LIMIT 1`, strings.ToLower(strings.TrimSpace(address))).Scan(&approvedIdx)
+			if approvedIdx == integratorIdx {
+				e.integratorApproved.Store(cacheKey, true)
+				return curNonce, true
+			}
+		}
+	}
+
+	req := &lightertypes.ApproveIntegratorTxReq{
+		IntegratorAccountIndex: integratorIdx,
+		MaxPerpsTakerFee:       0,
+		MaxPerpsMakerFee:       0,
+		MaxSpotTakerFee:        0,
+		MaxSpotMakerFee:        0,
+		ApprovalExpiry:         time.Now().Add(365 * 24 * time.Hour).UnixMilli(),
+	}
+	var opts *lightertypes.TransactOpts
+	if curNonce >= 0 {
+		n := curNonce
+		opts = &lightertypes.TransactOpts{Nonce: &n}
+	}
+	txInfo, err := txClient.GetApproveIntegratorTx(req, opts)
+	if err != nil {
+		log.Printf("lighter zero-fee integrator sign failed (acct=%d -> %d): %v", acctIdx, integratorIdx, err)
+		return curNonce, false
+	}
+	if _, err := e.lighter.SendSignedTx(ctx, txInfo); err != nil {
+		if isLighterNonceError(err) {
+			e.invalidateCoreNonce(acctIdx, keyIdx)
+			curNonce = e.acquireCoreNonce(txClient, acctIdx, keyIdx)
+			if curNonce >= 0 {
+				n := curNonce
+				txInfo, err = txClient.GetApproveIntegratorTx(req, &lightertypes.TransactOpts{Nonce: &n})
+				if err == nil {
+					_, err = e.lighter.SendSignedTx(ctx, txInfo)
+				}
+			}
+		}
+		if err != nil {
+			log.Printf("lighter zero-fee integrator approve failed (acct=%d -> %d): %v", acctIdx, integratorIdx, err)
+			return curNonce, false
+		}
+	}
+	if curNonce >= 0 {
+		e.advanceCoreNonce(acctIdx, keyIdx, curNonce)
+		curNonce++
+	}
+	e.integratorApproved.Store(cacheKey, true)
+	if e.db != nil {
+		_, _ = e.db.Exec(`UPDATE lighter_api_keys SET integrator_approved_index=?, updated_at=? WHERE address=?`,
+			integratorIdx, time.Now().UnixMilli(), strings.ToLower(strings.TrimSpace(address)))
+	}
+	log.Printf("lighter zero-fee integrator approved (acct=%d -> integrator=%d)", acctIdx, integratorIdx)
+	return curNonce, true
 }
 
 // ApplyReferralCode calls Lighter's POST /api/v1/referral/use to permanently bind LightFun's

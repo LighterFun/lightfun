@@ -410,7 +410,9 @@ func OpenDB(dbPath string) (*sql.DB, error) {
 		{"launches", "evm_migration_error", "TEXT NOT NULL DEFAULT ''"},
 		{"lighter_api_keys", "referral_applied", "INTEGER NOT NULL DEFAULT 0"},
 		{"lighter_api_keys", "referral_code", "TEXT NOT NULL DEFAULT ''"},
+		{"lighter_api_keys", "integrator_approved_index", "INTEGER NOT NULL DEFAULT 0"},
 		{"token_vault_pool", "referral_applied", "INTEGER NOT NULL DEFAULT 0"},
+		{"token_vault_pool", "integrator_approved_index", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, m := range migrations {
 		if err := ensureColumn(db, m.table, m.col, m.def); err != nil {

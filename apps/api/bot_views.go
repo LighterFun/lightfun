@@ -217,6 +217,84 @@ func tradeReceiptLine(side, symbol string, usdcAmt, mcapUsdc float64) string {
 		emojiTag(emojiConfirm), verb, htmlEsc(symbol), fmtWholeMoney(usdcAmt), fmtCompactUSD(mcapUsdc))
 }
 
+func fmtTradeConfirmUSD(v float64) string {
+	v = math.Abs(v)
+	if v < 0.05 {
+		return "$0"
+	}
+	if math.Abs(v-math.Round(v)) < 0.05 {
+		return fmt.Sprintf("$%.0f", math.Round(v))
+	}
+	return fmt.Sprintf("$%.1f", v)
+}
+
+func fmtTradeConfirmPrice(v float64) string {
+	if v <= 0 {
+		return "$0"
+	}
+	switch {
+	case v >= 100:
+		return fmt.Sprintf("$%.1f", v)
+	case v >= 1:
+		s := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.4f", v), "0"), ".")
+		return "$" + s
+	default:
+		s := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.6f", v), "0"), ".")
+		return "$" + s
+	}
+}
+
+func fmtTradeConfirmPnL(pnlUsd, pnlPct float64) string {
+	usdSign := ""
+	if pnlUsd < -1e-6 {
+		usdSign = "-"
+	}
+	pctSign := ""
+	if pnlPct < -1e-6 {
+		pctSign = "-"
+	}
+	return fmt.Sprintf("PNL: %s%s (%s%.1f%%)", usdSign, fmtTradeConfirmUSD(math.Abs(pnlUsd)), pctSign, math.Abs(pnlPct))
+}
+
+func formatPerpOpenConfirm(marginUsd float64, symbol string, lev int, side string, price float64) string {
+	if lev < 1 {
+		lev = 1
+	}
+	sym := strings.SplitN(strings.TrimSpace(symbol), "/", 2)[0]
+	return fmt.Sprintf("You've opened %s %s %dx %s at %s",
+		fmtTradeConfirmUSD(marginUsd), sym, lev, strings.ToUpper(strings.TrimSpace(side)), fmtTradeConfirmPrice(price))
+}
+
+func formatPerpCloseConfirm(pct float64, symbol string, lev int, posSide string, price, realizedPnlUsd, pnlPct float64) string {
+	if lev < 1 {
+		lev = 1
+	}
+	sym := strings.SplitN(strings.TrimSpace(symbol), "/", 2)[0]
+	sideLabel := strings.ToUpper(strings.TrimSpace(posSide))
+	if sideLabel != "LONG" && sideLabel != "SHORT" {
+		sideLabel = "LONG"
+	}
+	return fmt.Sprintf("You've closed %.0f%% %s %dx %s at %s\n%s",
+		pct, sym, lev, sideLabel, fmtTradeConfirmPrice(price),
+		fmtTradeConfirmPnL(realizedPnlUsd, pnlPct))
+}
+
+func formatSpotOrLaunchTradeConfirm(side, symbol string, usdAmt float64) string {
+	verb := "bought"
+	if strings.EqualFold(strings.TrimSpace(side), "SELL") {
+		verb = "sold"
+	}
+	sym := strings.SplitN(strings.TrimSpace(symbol), "/", 2)[0]
+	return fmt.Sprintf("You've %s %s for %s", verb, sym, fmtTradeConfirmUSD(usdAmt))
+}
+
+func (b *Bot) sendTradeConfirmation(ctx context.Context, chatID int64, text string) {
+	if b == nil || b.tg == nil || strings.TrimSpace(text) == "" {
+		return
+	}
+	_, _ = b.tg.sendMessage(ctx, chatID, htmlEsc(text), nil)
+}
+
 func (b *Bot) loadUserWallets(u *TgUser, active *TgWallet) []TgWallet {
 	var wallets []TgWallet
 	if u != nil {
@@ -350,20 +428,43 @@ func (b *Bot) renderHome(ctx context.Context, u *TgUser, w *TgWallet, note strin
 // --- LIGHTER CORE POSITIONS (All Core, Perps-only, or Spot-only across all user wallets — no market explorer) ---
 
 func (b *Bot) renderLighterCoreView(ctx context.Context, u *TgUser, w *TgWallet, page int) (string, [][]tgButton) {
-	return b.renderLighterCoreFilteredView(ctx, u, w, "ALL", page)
+	return b.renderLighterCoreFilteredView(ctx, u, w, "ALL", nil, page)
 }
 
 func (b *Bot) renderLighterCorePerpsView(ctx context.Context, u *TgUser, w *TgWallet, page int) (string, [][]tgButton) {
-	return b.renderLighterCoreFilteredView(ctx, u, w, "PERP", page)
+	return b.renderLighterCoreFilteredView(ctx, u, w, "PERP", nil, page)
 }
 
 func (b *Bot) renderLighterCoreSpotView(ctx context.Context, u *TgUser, w *TgWallet, page int) (string, [][]tgButton) {
-	return b.renderLighterCoreFilteredView(ctx, u, w, "SPOT", page)
+	return b.renderLighterCoreFilteredView(ctx, u, w, "SPOT", nil, page)
 }
 
-func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *TgWallet, filterKind string, page int) (string, [][]tgButton) {
-	wallets := b.loadUserWallets(u, w)
-	multiWallet := len(wallets) > 1
+func (b *Bot) renderWalletBucketView(ctx context.Context, u *TgUser, active *TgWallet, bucket string, target *TgWallet, page int) (string, [][]tgButton) {
+	if target == nil {
+		return b.renderWallets(ctx, u, "Wallet not found.")
+	}
+	switch strings.ToUpper(strings.TrimSpace(bucket)) {
+	case "S":
+		return b.renderLighterCoreFilteredView(ctx, u, active, "SPOT", target, page)
+	case "P":
+		return b.renderLighterCoreFilteredView(ctx, u, active, "PERP", target, page)
+	case "E":
+		return b.renderLighterEvmScopedView(ctx, u, active, target, page)
+	case "L":
+		return b.renderLightFunScopedView(ctx, u, active, target, page)
+	default:
+		return b.renderWalletManage(ctx, u, target, "")
+	}
+}
+
+func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *TgWallet, filterKind string, onlyWallet *TgWallet, page int) (string, [][]tgButton) {
+	var wallets []TgWallet
+	if onlyWallet != nil {
+		wallets = []TgWallet{*onlyWallet}
+	} else {
+		wallets = b.loadUserWallets(u, w)
+	}
+	multiWallet := onlyWallet == nil && len(wallets) > 1
 
 	ports := make([]*CorePortfolio, len(wallets))
 	var wg sync.WaitGroup
@@ -454,9 +555,29 @@ func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *T
 		emptyText = "No open Spot positions yet"
 	}
 
-	addrLine := copyAddrHTML(w.Address)
+	backCB := "h"
+	headerAddr := ""
+	if w != nil {
+		headerAddr = w.Address
+	}
+	if onlyWallet != nil {
+		headerAddr = onlyWallet.Address
+		backCB = "wm:" + onlyWallet.ID
+		switch filterKind {
+		case "PERP":
+			title = fmt.Sprintf(`%s <b>Perps · "%s"</b>`, emojiTag(emojiLighter), htmlEsc(onlyWallet.Label))
+			cbPrefix = "wb:P:" + onlyWallet.ID
+		case "SPOT":
+			title = fmt.Sprintf(`%s <b>Spot · "%s"</b>`, emojiTag(emojiLighter), htmlEsc(onlyWallet.Label))
+			cbPrefix = "wb:S:" + onlyWallet.ID
+		default:
+			title = fmt.Sprintf(`%s <b>Lighter Core · "%s"</b>`, emojiTag(emojiLighter), htmlEsc(onlyWallet.Label))
+		}
+	}
+
+	addrLine := copyAddrHTML(headerAddr)
 	if multiWallet {
-		addrLine = fmt.Sprintf("%s · %d wallets", copyAddrHTML(w.Address), len(wallets))
+		addrLine = fmt.Sprintf("%s · %d wallets", copyAddrHTML(headerAddr), len(wallets))
 	}
 	lines := []string{
 		title,
@@ -562,7 +683,7 @@ func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *T
 	}
 
 	kb = append(kb, []tgButton{
-		{Text: "Back", CallbackData: "h"},
+		{Text: "Back", CallbackData: backCB},
 		{Text: "Refresh", CallbackData: fmt.Sprintf("%s:%d", cbPrefix, page)},
 		{Text: "Close", CallbackData: "del"},
 	})
@@ -572,8 +693,17 @@ func (b *Bot) renderLighterCoreFilteredView(ctx context.Context, u *TgUser, w *T
 // --- LIGHTER EVM POSITIONS (Held EVM tokens across all user wallets ONLY — no market explorer) ---
 
 func (b *Bot) renderLighterEvmView(ctx context.Context, u *TgUser, w *TgWallet, page int) (string, [][]tgButton) {
-	wallets := b.loadUserWallets(u, w)
-	multiWallet := len(wallets) > 1
+	return b.renderLighterEvmScopedView(ctx, u, w, nil, page)
+}
+
+func (b *Bot) renderLighterEvmScopedView(ctx context.Context, u *TgUser, w *TgWallet, onlyWallet *TgWallet, page int) (string, [][]tgButton) {
+	var wallets []TgWallet
+	if onlyWallet != nil {
+		wallets = []TgWallet{*onlyWallet}
+	} else {
+		wallets = b.loadUserWallets(u, w)
+	}
+	multiWallet := onlyWallet == nil && len(wallets) > 1
 
 	overviews := make([]*WalletOverview, len(wallets))
 	var wg sync.WaitGroup
@@ -611,16 +741,29 @@ func (b *Bot) renderLighterEvmView(ctx context.Context, u *TgUser, w *TgWallet, 
 		}
 	}
 
-	addrLine := copyAddrHTML(w.Address)
+	title := emojiTag(emojiLighter) + " <b>LighterEVM · Positions</b>"
+	cbPrefix := "le"
+	backCB := "h"
+	headerAddr := ""
+	if w != nil {
+		headerAddr = w.Address
+	}
+	if onlyWallet != nil {
+		title = fmt.Sprintf(`%s <b>LighterEVM · "%s"</b>`, emojiTag(emojiLighter), htmlEsc(onlyWallet.Label))
+		cbPrefix = "wb:E:" + onlyWallet.ID
+		backCB = "wm:" + onlyWallet.ID
+		headerAddr = onlyWallet.Address
+	}
+	addrLine := copyAddrHTML(headerAddr)
 	if multiWallet {
-		addrLine = fmt.Sprintf("%s · %d wallets", copyAddrHTML(w.Address), len(wallets))
+		addrLine = fmt.Sprintf("%s · %d wallets", copyAddrHTML(headerAddr), len(wallets))
 	}
 	posLine := fmt.Sprintf("Positions: <b>$%s</b>", fmtHomeAmount(totalPosVal))
 	if len(items) > 0 && math.Abs(totalPnl) > 0.04 {
 		posLine += fmt.Sprintf(" · PNL: <b>%s</b>", fmtSignedMoney(totalPnl))
 	}
 	lines := []string{
-		emojiTag(emojiLighter) + " <b>LighterEVM · Positions</b>",
+		title,
 		addrLine,
 		fmt.Sprintf("Balance: %s <b>$%s</b> wUSDC · %.4f ETH", emojiTag(emojiUSDC), fmtHomeAmount(totalWusdc), totalEth),
 		posLine,
@@ -667,17 +810,17 @@ func (b *Bot) renderLighterEvmView(ctx context.Context, u *TgUser, w *TgWallet, 
 	if totalPages > 1 {
 		var nav []tgButton
 		if page > 0 {
-			nav = append(nav, tgButton{Text: "Prev Page", CallbackData: fmt.Sprintf("le:%d", page-1)})
+			nav = append(nav, tgButton{Text: "Prev Page", CallbackData: fmt.Sprintf("%s:%d", cbPrefix, page-1)})
 		}
 		if page+1 < totalPages {
-			nav = append(nav, tgButton{Text: "Next Page", CallbackData: fmt.Sprintf("le:%d", page+1)})
+			nav = append(nav, tgButton{Text: "Next Page", CallbackData: fmt.Sprintf("%s:%d", cbPrefix, page+1)})
 		}
 		kb = append(kb, nav)
 	}
 
 	kb = append(kb, []tgButton{
-		{Text: "Back", CallbackData: "h"},
-		{Text: "Refresh", CallbackData: fmt.Sprintf("le:%d", page)},
+		{Text: "Back", CallbackData: backCB},
+		{Text: "Refresh", CallbackData: fmt.Sprintf("%s:%d", cbPrefix, page)},
 		{Text: "Close", CallbackData: "del"},
 	})
 	return strings.Join(lines, "\n"), kb
@@ -686,8 +829,17 @@ func (b *Bot) renderLighterEvmView(ctx context.Context, u *TgUser, w *TgWallet, 
 // --- LIGHTFUN POSITIONS (Held Launchpad tokens across all user wallets ONLY — no market explorer) ---
 
 func (b *Bot) renderLightFunView(ctx context.Context, u *TgUser, w *TgWallet, page int) (string, [][]tgButton) {
-	wallets := b.loadUserWallets(u, w)
-	multiWallet := len(wallets) > 1
+	return b.renderLightFunScopedView(ctx, u, w, nil, page)
+}
+
+func (b *Bot) renderLightFunScopedView(ctx context.Context, u *TgUser, w *TgWallet, onlyWallet *TgWallet, page int) (string, [][]tgButton) {
+	var wallets []TgWallet
+	if onlyWallet != nil {
+		wallets = []TgWallet{*onlyWallet}
+	} else {
+		wallets = b.loadUserWallets(u, w)
+	}
+	multiWallet := onlyWallet == nil && len(wallets) > 1
 
 	overviews := make([]*WalletOverview, len(wallets))
 	var wg sync.WaitGroup
@@ -723,16 +875,29 @@ func (b *Bot) renderLightFunView(ctx context.Context, u *TgUser, w *TgWallet, pa
 		}
 	}
 
-	addrLine := copyAddrHTML(w.Address)
+	title := emojiTag(emojiLightFun) + " <b>LightFun · Positions</b>"
+	cbPrefix := "lf"
+	backCB := "h"
+	headerAddr := ""
+	if w != nil {
+		headerAddr = w.Address
+	}
+	if onlyWallet != nil {
+		title = fmt.Sprintf(`%s <b>LightFun · "%s"</b>`, emojiTag(emojiLightFun), htmlEsc(onlyWallet.Label))
+		cbPrefix = "wb:L:" + onlyWallet.ID
+		backCB = "wm:" + onlyWallet.ID
+		headerAddr = onlyWallet.Address
+	}
+	addrLine := copyAddrHTML(headerAddr)
 	if multiWallet {
-		addrLine = fmt.Sprintf("%s · %d wallets", copyAddrHTML(w.Address), len(wallets))
+		addrLine = fmt.Sprintf("%s · %d wallets", copyAddrHTML(headerAddr), len(wallets))
 	}
 	valLine := fmt.Sprintf("Total Value: <b>$%s</b>", fmtHomeAmount(totalVal))
 	if len(items) > 0 && math.Abs(totalPnl) > 0.04 {
 		valLine += fmt.Sprintf(" · PNL: <b>%s</b>", fmtSignedMoney(totalPnl))
 	}
 	lines := []string{
-		emojiTag(emojiLightFun) + " <b>LightFun · Positions</b>",
+		title,
 		addrLine,
 		valLine,
 		"",
@@ -778,17 +943,17 @@ func (b *Bot) renderLightFunView(ctx context.Context, u *TgUser, w *TgWallet, pa
 	if totalPages > 1 {
 		var nav []tgButton
 		if page > 0 {
-			nav = append(nav, tgButton{Text: "Prev Page", CallbackData: fmt.Sprintf("lf:%d", page-1)})
+			nav = append(nav, tgButton{Text: "Prev Page", CallbackData: fmt.Sprintf("%s:%d", cbPrefix, page-1)})
 		}
 		if page+1 < totalPages {
-			nav = append(nav, tgButton{Text: "Next Page", CallbackData: fmt.Sprintf("lf:%d", page+1)})
+			nav = append(nav, tgButton{Text: "Next Page", CallbackData: fmt.Sprintf("%s:%d", cbPrefix, page+1)})
 		}
 		kb = append(kb, nav)
 	}
 
 	kb = append(kb, []tgButton{
-		{Text: "Back", CallbackData: "h"},
-		{Text: "Refresh", CallbackData: fmt.Sprintf("lf:%d", page)},
+		{Text: "Back", CallbackData: backCB},
+		{Text: "Refresh", CallbackData: fmt.Sprintf("%s:%d", cbPrefix, page)},
 		{Text: "Close", CallbackData: "del"},
 	})
 	return strings.Join(lines, "\n"), kb
@@ -1534,10 +1699,10 @@ func (b *Bot) renderWalletManage(ctx context.Context, u *TgUser, target *TgWalle
 		"",
 		"Total holdings $" + fmtHomeAmount(total),
 		"-------------",
-		"Spot: $" + fmtHomeAmount(spot),
-		"Perps: $" + fmtHomeAmount(perps),
-		"EVM: $" + fmtHomeAmount(evm),
-		"LightFun: $" + fmtHomeAmount(lightFun),
+		linkBtnHTML("Spot", "wb:S:"+target.ID+":0") + ": $" + fmtHomeAmount(spot),
+		linkBtnHTML("Perps", "wb:P:"+target.ID+":0") + ": $" + fmtHomeAmount(perps),
+		linkBtnHTML("EVM", "wb:E:"+target.ID+":0") + ": $" + fmtHomeAmount(evm),
+		linkBtnHTML("LightFun", "wb:L:"+target.ID+":0") + ": $" + fmtHomeAmount(lightFun),
 	}
 	if strings.TrimSpace(note) != "" {
 		lines = append(lines, "", htmlEsc(note))

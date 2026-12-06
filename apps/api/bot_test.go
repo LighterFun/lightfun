@@ -447,7 +447,15 @@ func TestRichMessageFormattingAndBotViews(t *testing.T) {
 
 	// /wallet single-wallet management view
 	wmTxt, wmKb := bot.renderWalletManage(ctx, u, w, "")
-	for _, want := range []string{`<b>"` + w.Label + `" wallet</b> · `, "Total holdings $", "-------------", "Spot: $", "Perps: $", "EVM: $", "LightFun: $"} {
+	for _, want := range []string{
+		`<b>"` + w.Label + `" wallet</b> · `,
+		"Total holdings $",
+		"-------------",
+		linkBtnHTML("Spot", "wb:S:"+w.ID+":0") + ": $",
+		linkBtnHTML("Perps", "wb:P:"+w.ID+":0") + ": $",
+		linkBtnHTML("EVM", "wb:E:"+w.ID+":0") + ": $",
+		linkBtnHTML("LightFun", "wb:L:"+w.ID+":0") + ": $",
+	} {
 		if !strings.Contains(wmTxt, want) {
 			t.Fatalf("/wallet view missing %q:\n%s", want, wmTxt)
 		}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -874,6 +875,8 @@ func (e *Engine) executeLiveLighterOrder(
 		return e.lighter.SendSignedTx(ctx, orderTx)
 	}
 
+	curNonce, _ = e.ensureZeroFeeIntegratorApproved(ctx, in.Address, txClient, keyIdx, curNonce, false)
+
 	txHash, err := signAndSendOrder(curNonce, true)
 	if err != nil && isLighterNonceError(err) {
 		e.invalidateCoreNonce(snap.AccountIndex, keyIdx)
@@ -882,8 +885,18 @@ func (e *Engine) executeLiveLighterOrder(
 		txHash, err = signAndSendOrder(curNonce, true)
 	}
 	if err != nil && isPartnerAttributionError(err) {
-		orderReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
-		txHash, err = signAndSendOrder(curNonce, false)
+		log.Printf("partner attribution rejected on order (acct=%d integrator=%d): %v", snap.AccountIndex, e.cfg.LighterIntegratorAccountIndex, err)
+		var ok bool
+		curNonce, ok = e.ensureZeroFeeIntegratorApproved(ctx, in.Address, txClient, keyIdx, curNonce, true)
+		if ok {
+			orderReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
+			txHash, err = signAndSendOrder(curNonce, true)
+		}
+		if err != nil && isPartnerAttributionError(err) {
+			log.Printf("partner attribution fallback without integrator (acct=%d integrator=%d): %v", snap.AccountIndex, e.cfg.LighterIntegratorAccountIndex, err)
+			orderReq.ClientOrderIndex = time.Now().UnixMicro() & ((1 << 48) - 1)
+			txHash, err = signAndSendOrder(curNonce, false)
+		}
 	}
 	if err != nil {
 		if isLighterNonceError(err) {

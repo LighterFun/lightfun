@@ -132,9 +132,10 @@ type Engine struct {
 	webRoute   *webRouteIntentStore
 	deposits   *DepositWatcher
 
-	mu             sync.Mutex
-	launchLocks    sync.Map // map[string]*sync.Mutex for non-blocking per-token trade serialization
-	ensuredBalRows sync.Map // map[string]struct{} avoids redundant SQLite INSERT OR IGNORE write locks
+	mu                 sync.Mutex
+	launchLocks        sync.Map // map[string]*sync.Mutex for non-blocking per-token trade serialization
+	ensuredBalRows     sync.Map // map[string]struct{} avoids redundant SQLite INSERT OR IGNORE write locks
+	integratorApproved sync.Map // map[string]bool ("acctIdx:integratorIdx") caches L2 zero-fee ApproveIntegrator
 
 	coreExecMu  sync.Mutex
 	coreNonces  map[string]coreNonceState
