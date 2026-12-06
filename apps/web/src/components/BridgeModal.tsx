@@ -445,6 +445,10 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({
                         )}
                       </button>
                     </div>
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="text-white font-semibold">Min amount: 5 USDC</span>
+                      <span className="text-[#8a8f9e]">Native USDC only</span>
+                    </div>
                     <p className="text-[11px] text-[#8a8f9e] leading-snug">{intent.note}</p>
                   </div>
                 ) : (

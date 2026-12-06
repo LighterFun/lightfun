@@ -1018,13 +1018,9 @@ func (b *Bot) renderCrossChainDepositMenu(ctx context.Context, w *TgWallet, chai
 				{{Text: "Back", CallbackData: "bri:" + w.ID + ":" + destCode}},
 			}
 		}
-		routeNote := res.Note
-		if destCode == "S" {
-			if chainID == "1" {
-				routeNote = "Direct L1 Bridge deposit to Lighter Spot (routeType = 1 / Spot) from your wallet " + shortAddress(w.Address)
-			} else {
-				routeNote = fmt.Sprintf("Send USDC on %s to this address — Lighter credits your Core balance automatically. With Unified Balance ON it works for Spot immediately, or tap Perps → Spot once credited.", res.NetworkName)
-			}
+		walletTag := ""
+		if lbl := strings.TrimSpace(w.Label); lbl != "" {
+			walletTag = fmt.Sprintf(` "%s"`, htmlEsc(lbl))
 		}
 		lines := []string{
 			fmt.Sprintf("%s <b>Deposit USDC · %s</b>", emojiTag(emojiBridge), htmlEsc(res.NetworkName)),
@@ -1033,8 +1029,9 @@ func (b *Bot) renderCrossChainDepositMenu(ctx context.Context, w *TgWallet, chai
 			"Send native <b>USDC</b> to:",
 			copyAddrHTML(res.IntentAddress),
 			"",
-			fmt.Sprintf("Target Lighter wallet: %s", copyAddrHTML(w.Address)),
-			htmlEsc(routeNote),
+			fmt.Sprintf("Target Lighter wallet%s: %s", walletTag, copyAddrHTML(w.Address)),
+			"",
+			"<b>Min amount: 5 USDC</b>",
 		}
 		var kb [][]tgButton
 		if destCode == "S" && chainID != "1" {
